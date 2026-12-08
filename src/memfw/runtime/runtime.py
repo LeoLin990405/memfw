@@ -2022,22 +2022,14 @@ class Runtime:
         # r22 I2: the summary counts what default ``memfw search`` shows: current
         # entries only (no superseded/expired), and with FTS catalog admission on,
         # no catalog-tombstoned memory. An unreadable catalog cannot confirm any
-        # memory id, so all are omitted (fail closed).
-        from memfw.index.readonly import catalog_tombstoned_refs
-
-        try:
-            tombstoned = catalog_tombstoned_refs(strict_readonly=True)
-            catalog_ok = True
-        except Exception:  # noqa: BLE001 - unconfirmable -> omit memory ids
-            tombstoned = None
-            catalog_ok = False
+        # memory id, so all are omitted (fail closed). r23 N1: closing shares this
+        # catalog verdict through the same helper.
+        catalog_excluded = self._catalog_memory_exclusion()
 
         def _check(item_id: str) -> bool:
             kind, target = classify_context_item_id(item_id)
             if kind == "mem":
-                if not catalog_ok:
-                    return False
-                if tombstoned is not None and f"mem:{target}" in tombstoned:
+                if catalog_excluded(target):
                     return False
                 meta = read_vault_memory_auth_meta(vault_root, target)
                 if meta is None:
@@ -2062,6 +2054,30 @@ class Runtime:
 
         return _check
 
+    @staticmethod
+    def _catalog_memory_exclusion() -> Callable[[str], bool]:
+        """One read-only catalog verdict for memory ids: ``excluded(memory_id)``.
+
+        Shared by the CLI usage summary and both closing phases (r22 I2, r23 N1)
+        so they agree with ``memfw search`` under one catalog context: the same
+        switch (``MEMFW_CATALOG_ADMIT_FTS``) and tombstone read as
+        ``search_vault``. Admission off -> nothing excluded (behaviour unchanged).
+        A catalog that cannot be read confirms nothing -> every memory id is
+        excluded (fail closed). The tombstones are read once per call; the
+        caller calls it once per phase.
+        """
+
+        from memfw.index.readonly import catalog_tombstoned_refs
+
+        try:
+            tombstoned = catalog_tombstoned_refs(strict_readonly=True)
+        except Exception:  # noqa: BLE001 - unconfirmable -> omit memory ids
+            return lambda _memory_id: True
+        if tombstoned is None:
+            return lambda _memory_id: False
+        refs = tombstoned
+        return lambda memory_id: f"mem:{memory_id}" in refs
+
     def _memory_id_visible_for_closing(
         self,
         vault_root: Path,
@@ -2073,10 +2089,14 @@ class Runtime:
         lifecycle: Lifecycle | None,
         clearance: frozenset[str] | None,
         cache: dict[str, bool],
+        catalog_excluded: Callable[[str], bool],
     ) -> bool:
         cached = cache.get(memory_id)
         if cached is not None:
             return cached
+        if catalog_excluded(memory_id):
+            cache[memory_id] = False
+            return False
         meta = read_vault_memory_auth_meta(vault_root, memory_id)
         visible = (
             meta is not None
@@ -2106,6 +2126,7 @@ class Runtime:
         lifecycle: Lifecycle | None,
         clearance: frozenset[str] | None,
         cache: dict[str, bool],
+        catalog_excluded: Callable[[str], bool],
         invisible_mem_ids: set[str],
         invisible_task_ids: set[str],
         limit: int | None = None,
@@ -2130,6 +2151,7 @@ class Runtime:
                     lifecycle=lifecycle,
                     clearance=clearance,
                     cache=cache,
+                    catalog_excluded=catalog_excluded,
                 ):
                     invisible_mem_ids.add(target)
                     continue
@@ -2421,6 +2443,8 @@ class Runtime:
                         reader.start()
                         if read_done.wait(max(0.001, remaining)) and read_result[0] is not None:
                             raw_cited, raw_used = read_result[0]
+                            # r23 N1: the history phase reads the catalog verdict once.
+                            history_catalog_excluded = self._catalog_memory_exclusion()
                             cited_ids = self._reverify_history_ids(
                                 repository,
                                 raw_cited,
@@ -2430,6 +2454,7 @@ class Runtime:
                                 lifecycle=closing_lifecycle,
                                 clearance=closing_clearance,
                                 cache=closing_cache,
+                                catalog_excluded=history_catalog_excluded,
                                 invisible_mem_ids=invisible_mem_ids,
                                 invisible_task_ids=invisible_task_ids,
                                 limit=MAX_CLOSING_CITED_IDS,
@@ -2443,6 +2468,7 @@ class Runtime:
                                 lifecycle=closing_lifecycle,
                                 clearance=closing_clearance,
                                 cache=closing_cache,
+                                catalog_excluded=history_catalog_excluded,
                                 invisible_mem_ids=invisible_mem_ids,
                                 invisible_task_ids=invisible_task_ids,
                             )
@@ -2471,6 +2497,9 @@ class Runtime:
         output_lifecycle = (
             self.configured_lifecycle(repository) if policy_name == "strict" else None
         )
+        # r23 N1: the output phase re-reads the catalog verdict the summary and
+        # search use, so a catalog-deleted memory never reaches the response.
+        output_catalog_excluded = self._catalog_memory_exclusion()
         writeback = verify_writeback_outer(
             raw_writeback,
             vault_root=repository.root,
@@ -2483,6 +2512,7 @@ class Runtime:
                 lifecycle=output_lifecycle,
                 clearance=closing_clearance,
                 cache=output_cache,
+                catalog_excluded=output_catalog_excluded,
             ),
             task_visible=lambda tid: self._task_item_visible(
                 tid, clearance=closing_clearance, vault_root=repository.root
