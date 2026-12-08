@@ -660,6 +660,20 @@
       "reason": "Docstring explains the generic macOS temporary directory alias for OKF bundles"
     },
     {
+      "path": "tests/acceptance/add-native-hooks/test_t0_golden_closed_state.py",
+      "line": 87,
+      "rule": "home_path",
+      "sha256_prefix": "3c153faf36e6",
+      "reason": "Acceptance test asserting no home path appears in output (literal pattern)"
+    },
+    {
+      "path": "tests/acceptance/add-native-hooks/test_t6_device_selfcheck.py",
+      "line": 801,
+      "rule": "home_path",
+      "sha256_prefix": "2019db1a9144",
+      "reason": "Acceptance test asserting no home path appears in output (literal pattern)"
+    },
+    {
       "path": "tests/acceptance/eval_tool_080/test_by_source.py",
       "line": 1045,
       "rule": "home_path",
