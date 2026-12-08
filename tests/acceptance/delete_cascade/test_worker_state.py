@@ -153,4 +153,3 @@ def test_an_unreadable_worker_state_fails_closed(vault: Sandbox) -> None:
     assert check.get("error") == "unreadable", (
         f"应带 error: unreadable：{check}"
     )
-

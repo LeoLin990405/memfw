@@ -30,6 +30,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -58,6 +59,9 @@ BIN_DIR = _bin_dir()
 MEMFW = BIN_DIR / "memfw"
 MEMFW_MCP = BIN_DIR / "memfw-mcp"
 MEMFW_BM25S = BIN_DIR / "memfw-adapter-bm25s"
+#: The public tailnet ingestor: of the installed adapters it is the one that
+#: stages JSON candidates from a status export the caller supplies.
+MEMFW_TAILNET = BIN_DIR / "memfw-adapter-tailnet"
 
 #: Raised when the suite cannot find the CLI it must measure.
 MISSING_BINARY = (
@@ -113,11 +117,20 @@ TIMEOUT = 300
 
 @dataclass(frozen=True)
 class Run:
-    """One finished subprocess."""
+    """One finished subprocess.
+
+    timed_out is true when the command had to be killed because it did not
+    return within the timeout it was given; rc is then -1 and the captured
+    output is whatever the process had written by then.  A test that must
+    tell "the command failed" apart from "the command never came back"
+    asserts on timed_out, never on rc alone.
+    """
 
     rc: int
     out: str
     err: str
+    timed_out: bool = False
+    elapsed: float = 0.0
 
     def json(self) -> Any:
         """stdout parsed as JSON, with a readable failure when it is not."""
@@ -163,6 +176,7 @@ class Sandbox:
         now: str | None,
         seed: str | None,
         extra_env: dict[str, str] | None = None,
+        timeout: float | None = None,
     ) -> Run:
         argv = [str(binary)]
         if now is not None:
@@ -173,15 +187,26 @@ class Sandbox:
         env = self.env()
         if extra_env:
             env.update(extra_env)
-        done = subprocess.run(
-            argv,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=TIMEOUT,
-            cwd=str(self.root),
-        )
-        return Run(done.returncode, done.stdout, done.stderr)
+        limit = TIMEOUT if timeout is None else timeout
+        started = time.monotonic()
+        try:
+            done = subprocess.run(
+                argv,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=limit,
+                cwd=str(self.root),
+            )
+        except subprocess.TimeoutExpired as exc:
+            out = exc.stdout or ""
+            err = exc.stderr or ""
+            if isinstance(out, bytes):
+                out = out.decode("utf-8", "replace")
+            if isinstance(err, bytes):
+                err = err.decode("utf-8", "replace")
+            return Run(-1, out, err, timed_out=True, elapsed=time.monotonic() - started)
+        return Run(done.returncode, done.stdout, done.stderr, elapsed=time.monotonic() - started)
 
     def memfw(
         self,
@@ -189,11 +214,15 @@ class Sandbox:
         now: str | None = None,
         seed: str | None = None,
         extra_env: dict[str, str] | None = None,
+        timeout: float | None = None,
     ) -> Run:
-        return self._run(MEMFW, list(args), now, seed, extra_env)
+        return self._run(MEMFW, list(args), now, seed, extra_env, timeout)
 
-    def bm25s(self, *args: str) -> Run:
-        return self._run(MEMFW_BM25S, list(args), None, None)
+    def bm25s(self, *args: str, timeout: float | None = None) -> Run:
+        return self._run(MEMFW_BM25S, list(args), None, None, None, timeout)
+
+    def tailnet(self, *args: str, timeout: float | None = None) -> Run:
+        return self._run(MEMFW_TAILNET, list(args), None, None, None, timeout)
 
     # -- vault construction -----------------------------------------------
 
@@ -440,6 +469,81 @@ class Sandbox:
         blocks = envelope["result"]["content"]
         text = next(block["text"] for block in blocks if block.get("type") == "text")
         return json.loads(text)
+
+    # -- public ingestor (JSON candidates) --------------------------------
+
+    def stage_tailnet_candidates(
+        self,
+        hostname: str = "synthetic-host",
+        proposal_id: str | None = None,
+    ) -> list[Path]:
+        """Stage host-fact JSON candidates through the public tailnet ingestor.
+
+        The ingestor is the public way to get a JSON candidate carrying the
+        product status "staged" into <vault>/_candidates/**.  The status export
+        it reads is synthetic: fictional host names, the reserved 100.64.0.0/10
+        range and an example.test suffix.
+        """
+
+        require_binaries(MEMFW_TAILNET.name)
+        state = self.root / "tailnet-state"
+        state.mkdir(parents=True, exist_ok=True)
+        export = self.root / "tailscale-status.json"
+        export.write_text(
+            json.dumps(
+                {
+                    "MagicDNSSuffix": "example.test",
+                    "Self": {
+                        "ID": "n-self0001",
+                        "HostName": hostname,
+                        "DNSName": "synthetic-self.example.test.",
+                        "OS": "linux",
+                        "Online": True,
+                        "TailscaleIPs": ["100.64.0.1"],
+                        "Tags": ["tag:synthetic"],
+                    },
+                    "Peer": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        args = [
+            "scan",
+            "--input",
+            str(export),
+            "--state",
+            str(state),
+            "--vault",
+            str(self.vault),
+            "--privacy",
+            "public",
+        ]
+        if proposal_id is not None:
+            args += ["--proposal-id", proposal_id]
+        run = self.tailnet(*args)
+        assert run.rc == 0, f"tailnet ingestor 暂存失败：{run}"
+        return [path for path in self.candidate_files() if path.suffix == ".json"]
+
+    def plant_json_candidate(self, mutate: Any, name: str = "cand-planted.json") -> Path:
+        """Stage one real JSON candidate, then rewrite it into the fixture.
+
+        The document keeps the shape the public ingestor produced, so it stays
+        parseable as a candidate; mutate is called with the decoded document and
+        may change its status or its metadata.  Rewriting it leaves
+        content_sha256 stale, which is the "cannot be marked" case the spec
+        names: the cascade must not rewrite it and residue must report it.
+        """
+
+        staged = self.stage_tailnet_candidates()
+        assert len(staged) == 1, f"期望恰好暂存一条 JSON 候选：{staged}"
+        document = json.loads(staged[0].read_text(encoding="utf-8"))
+        directory = staged[0].parent
+        for path in staged:
+            path.unlink()
+        mutate(document)
+        planted = directory / name
+        planted.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
+        return planted
 
     # -- file helpers -----------------------------------------------------
 
@@ -698,3 +802,104 @@ def capture_step(run: Run, sandbox: Sandbox) -> dict[str, Any]:
         "out": normalize(run.out, sandbox),
         "err": normalize(run.err, sandbox),
     }
+
+
+# ---------------------------------------------------------------------------
+# malformed candidates (the untrusted _candidates/ directory)
+# ---------------------------------------------------------------------------
+
+#: A Markdown candidate whose frontmatter aliases itself.  A YAML safe_load
+#: builds a cyclic list out of it, so a reader that follows references without a
+#: visited set or a work limit never terminates.
+CYCLIC_ALIAS_CANDIDATE = (
+    "---\n"
+    "title: Synthetic cyclic candidate\n"
+    "status: pending\n"
+    "related: &loop\n"
+    "  - *loop\n"
+    "---\n"
+    "Synthetic body text that names no memory.\n"
+)
+
+
+def write_cyclic_alias_candidate(path: Path) -> Path:
+    """Write the self-aliasing Markdown candidate at path."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(CYCLIC_ALIAS_CANDIDATE, encoding="utf-8")
+    return path
+
+
+def write_ultra_deep_json_candidate(path: Path, depth: int = 200_000) -> Path:
+    """Write a JSON candidate nested depth levels deep.
+
+    json.loads raises RecursionError on it, so a reader that only catches
+    UnicodeDecodeError and ValueError lets the exception escape to the CLI.
+    """
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write('{"a":' * depth)
+        handle.write("1")
+        handle.write("}" * depth)
+    return path
+
+
+# ---------------------------------------------------------------------------
+# host paths in command output
+# ---------------------------------------------------------------------------
+
+
+def host_path_markers(sandbox: Sandbox) -> tuple[str, ...]:
+    """Every spelling of this sandbox's own paths that must never be printed."""
+
+    markers: list[str] = []
+    for base in (sandbox.root, sandbox.home, sandbox.vault, sandbox.outside):
+        for spelling in (str(base), os.path.realpath(str(base))):
+            if spelling not in markers:
+                markers.append(spelling)
+    return tuple(markers)
+
+
+def host_paths_in(text: str, sandbox: Sandbox) -> list[str]:
+    """The sandbox paths that appear in text; empty when the output is clean."""
+
+    return [marker for marker in host_path_markers(sandbox) if marker in text]
+
+
+# ---------------------------------------------------------------------------
+# related projection: item and vector rowids
+# ---------------------------------------------------------------------------
+
+
+def related_item_rowid(db: Path, memory_id: str) -> int:
+    """The rowid of one memory item in the related projection."""
+
+    uri = "file:" + str(db) + "?mode=ro"
+    connection = sqlite3.connect(uri, uri=True)
+    try:
+        row = connection.execute(
+            "SELECT rowid FROM related_items WHERE source = 'memory' AND id = ?",
+            (memory_id,),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert row is not None, f"related_items 里应当有 {memory_id}"
+    return int(row[0])
+
+
+def related_vector_rowids(db: Path) -> set[int]:
+    """Rowids present in the vec0 vector table.
+
+    The vec0 virtual table itself needs the sqlite-vec extension to be queried,
+    but its rowids shadow table is plain SQLite, so it can be read without
+    loading the extension.
+    """
+
+    uri = "file:" + str(db) + "?mode=ro"
+    connection = sqlite3.connect(uri, uri=True)
+    try:
+        rows = connection.execute("SELECT rowid FROM related_vectors_rowids").fetchall()
+    finally:
+        connection.close()
+    return {int(row[0]) for row in rows}

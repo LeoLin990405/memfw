@@ -73,10 +73,58 @@ suite would report green while measuring nothing.
 | residue 检查范围 | residue 不写任何文件 | `test_residue_scope.py::test_residue_with_the_new_parameters_writes_no_files` | new |
 | residue 检查范围 | 关闭态 residue 与基线一致 | `test_residue_scope.py::test_the_new_parameters_are_refused_when_the_switch_is_off` | new |
 
+| 删除级联清理派生存储（审计 I-1） | bm25s 构建目录不可列 | `test_unreadable_bm25s.py::test_an_unlistable_bm25s_build_directory_fails_closed` | new |
+| 删除级联清理派生存储（审计 I-1） | 可读空构建目录对照 | `test_unreadable_bm25s.py::test_a_readable_empty_bm25s_build_directory_is_not_unreadable` | guard |
+| residue 检查范围（审计 I-2） | 公开 ingestor 暂存的 staged JSON 候选 | `test_json_candidates.py::test_a_staged_json_candidate_from_a_public_ingestor_is_not_left_pending` | new |
+| residue 检查范围（审计 I-2） | 标记不了的 staged JSON 候选 | `test_json_candidates.py::test_a_staged_json_candidate_that_cannot_be_marked_is_reported_as_residue` | new |
+| residue 检查范围（审计 I-2） | 未知状态仍算待审 | `test_json_candidates.py::test_an_unknown_json_candidate_status_is_still_pending` | new |
+| residue 检查范围（审计 I-2） | 已审结状态对照 | `test_json_candidates.py::test_a_settled_json_candidate_is_not_reported_as_residue` | guard |
+| residue 检查范围（审计 I-2） | metadata.status 也读 | `test_json_candidates.py::test_the_metadata_status_of_a_json_candidate_is_honoured` | guard |
+| 删除级联清理派生存储（审计 I-3） | 词法重建后向量错位 | `test_vector_ownership.py::test_a_vector_built_for_the_target_does_not_survive_a_lexical_rebuild` | new |
+| residue 检查范围（审计 I-3） | 向量表被 residue 计入 | `test_vector_ownership.py::test_a_vector_of_a_memory_whose_file_is_gone_is_reported_as_residue` | new |
+| 删除级联清理派生存储（审计 I-4） | catalog meta 行随删除消失 | `test_catalog_meta.py::test_the_catalog_meta_row_of_the_deleted_memory_is_gone` | new |
+| residue 检查范围（审计 I-4） | 留下的 meta 行被报为残留 | `test_catalog_meta.py::test_a_catalog_meta_row_left_behind_is_reported_as_residue` | new |
+| 删除级联清理派生存储（审计 I-5） | 循环别名 YAML 候选 | `test_malformed_candidates.py::test_a_cyclic_alias_candidate_cannot_hang_the_delete` | new |
+| residue 检查范围（审计 I-5） | 超深 JSON 候选 | `test_malformed_candidates.py::test_an_ultra_deep_json_candidate_does_not_crash_residue` | new |
+| residue 检查范围（审计 I-5） | 两个畸形候选都计数 | `test_malformed_candidates.py::test_two_malformed_candidates_are_both_counted_as_unreadable` | new |
+
 Class meanings: **new** = the behaviour this change adds, so the case is
 expected to be red on the baseline and green on the delivery commit (no xfail
 is used); **guard** = already true on the baseline, must stay true; **golden** =
 the closed-state rollback comparison, green on both.
+
+## The audit round (I-1 to I-5)
+
+These cases came from the audit of the first delivery round
+(`planner-rulings-fix-delete-derived-cascade-audit-20261207.md`).  They
+exercise only public behaviour, and each one names the audit finding it pins.
+
+- **I-1** chmods the per-vault bm25s directory to 0300, so the builds inside it
+  cannot be listed.  The control replaces the builds with one readable empty
+  build directory: "cannot be listed" has to stay distinguishable from "there
+  is nothing in it".
+- **I-2** gets a real JSON candidate from the public tailnet ingestor
+  (`memfw-adapter-tailnet scan`), which writes the product status `staged`.
+  The ingestor is asked for a host whose name is the memory token, so the
+  staged candidate genuinely names the target in its string fields without the
+  suite writing the document itself.  The status variants rewrite one staged
+  document, which leaves `content_sha256` stale; that is the "cannot be
+  marked" case the spec names, and it is what lets a `staged` candidate reach
+  residue as pending.
+- **I-3** builds with semantic vectors from the suite's own loopback embedding
+  stub, adds a memory whose id sorts before both existing ids, then rebuilds
+  without embeddings.  The lexical rebuild re-inserts `related_items` while
+  `related_vectors` keeps the old rowids, so the target's item rowid moves away
+  from the rowid its vector was written under.  The case asserts the
+  precondition explicitly: if a future build order stops moving that rowid, the
+  case fails loudly instead of quietly measuring the wrong thing.
+- **I-4** reads the catalog counters `meta` and `legacy_ids` from residue, and
+  corroborates with a read-only count of `input:mem:<id>` rows.
+- **I-5** writes two malformed files into `_candidates/`, which the ruling
+  treats as an untrusted directory: a Markdown candidate whose frontmatter
+  aliases itself, and a JSON candidate nested 200,000 levels deep.  Both the
+  delete and the residue call run under a 60 second bound, and a command that
+  does not come back is reported as a failed assertion, never as a hang.
 
 ## How the closed-state golden is built
 

@@ -1512,10 +1512,13 @@ def test_forget_residue_covers_the_new_projections(tmp_path) -> None:
     * the Markdown and JSON candidates under ``<vault>/_candidates/**``;
 
     and that each related, catalog and bm25s check carries an ``origin`` of
-    ``flag``, ``default`` or ``registered``.  A default or registered position
-    with no file is not listed as its own check, but related, catalog and
-    bm25s each keep at least one check with ``present: false`` so the caller
-    can always see the three stores were looked at.
+    ``flag``, ``default`` or ``registered``.  This case passes no path argument
+    at all, so that origin must be ``default``, and each store must be checked
+    exactly once: a second check for the same store must not be able to hide
+    behind the last one.  A default or registered position with no file is not
+    listed as its own check, but related, catalog and bm25s each keep at least
+    one check with ``present: false`` so the caller can always see the three
+    stores were looked at.
 
     Qdrant, QMD, entities and the three new explicit stores (summaries,
     handoff, okf_export) stay explicit-only and must still be absent.
@@ -1540,18 +1543,29 @@ def test_forget_residue_covers_the_new_projections(tmp_path) -> None:
         "vault",
     }, f"forget residue 的默认检查集合已变：{sorted(stores)}"
 
-    by_store = {check["store"]: check for check in checks}
+    grouped: dict[str, list[dict]] = {}
+    for check in checks:
+        grouped.setdefault(check["store"], []).append(check)
+
     for store in ("related", "catalog", "bm25s"):
-        check = by_store[store]
-        assert check["origin"] in ("flag", "default", "registered"), (
-            f"{store} 的检查应带 origin（flag/default/registered）：{check}"
+        entries = grouped.get(store, [])
+        assert len(entries) == 1, (
+            f"{store} 在不带任何路径参数时应当恰好一项检查，实际 {len(entries)} 项：{entries}"
+        )
+        check = entries[0]
+        assert check["origin"] == "default", (
+            f"这个用例没有传任何路径参数，{store} 的 origin 应为 default：{check}"
         )
         assert check["present"] is False, (
             f"这个合成 vault 没有 {store} 文件，检查应为 present: false：{check}"
         )
         assert check["residue"] is False, f"{store} 不应有残留：{check}"
 
-    assert by_store["candidates"]["residue"] is False
+    candidate_entries = grouped.get("candidates", [])
+    assert len(candidate_entries) == 1, (
+        f"candidates 应当恰好一项检查，实际 {len(candidate_entries)} 项：{candidate_entries}"
+    )
+    assert candidate_entries[0]["residue"] is False
     assert report["clean"] is True
 
     for expected in ("qdrant", "qmd", "entities", "summaries", "handoff", "okf_export"):
