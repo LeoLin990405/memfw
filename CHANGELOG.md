@@ -33,7 +33,14 @@ projections out of the vault; see the 0.4.0
 - Fleet health reads `Availability.available`. An adapter that cannot serve is
   reported unavailable with a short reason, and the summary state is degraded.
 - Fleet progress events apply the request `since` bound before the five-event
-  page is cut. The final projection checks that bound again.
+  page is cut. The final projection checks that bound again. The same
+  visibility prefilter runs when `since` is omitted, so invisible events are
+  dropped before that page is cut.
+- A progress prefilter that reaches the memory deadline still writes the
+  on-mode shadow line for that timeout.
+- A notes detail with neither `path` nor `file` is `read_error`. An outer
+  `structuredContent` of null, or any value that is not a mapping, does not
+  skip that check. SSH does not treat `structuredContent` as a wrapper.
 - Fleet and two-stage recall apply explicit adapter modes. With an explicit
   clearance, two-stage metrics count visible results. Fleet applies the request's
   visibility, lifecycle, time and status filters to mixed short-CJK adapter
@@ -163,9 +170,22 @@ projections out of the vault; see the 0.4.0
   Another process can still roll back a short write onto a line it does not
   own. The same file reached by a different symlink spelling is a different
   lock.
-- Fleet recall applies `since` to local progress events only inside the
-  50-candidate budget. An event ranked after those 50 is omitted for both a
-  small page and a 25-result page.
+- Fleet progress visibility and `since` both run inside a 50-candidate
+  budget, before the page is cut. An event ranked after those 50 is omitted.
+  More than 50 invisible events ahead of a visible one can still hide it,
+  with or without `since`, for a small page and for a 25-result page.
+- `memfw recover --apply` still exits 1 when the default cache path is a
+  symlink loop. Python 3.11 raises `RuntimeError` and Python 3.14 raises
+  `NotADirectoryError`. The pending manifest is left in place.
+- An attachment `.live` lease that cannot be read, for example mode 000,
+  keeps a finished private index from being removed, with no age cap. An
+  unreadable lease is not treated as expired. That is intentional.
+- On-mode shadow failures recorded between drains are not capped. Each
+  failed log appends one entry, so 500 failures leave 500 entries until the
+  next drain.
+- A remote notes detail must include `path` or `file`. A payload that omits
+  both fails the read. The payload shape from a real notes server was not
+  checked.
 - A vault.yaml reader can still accept a mixed generation when one writer
   replaces the path and a second writer, which already holds the old inode,
   writes through that old descriptor and restores mtime. That takes two
