@@ -47,6 +47,26 @@ projections out of the vault; see the 0.4.0
   `deployed` status; `mem:<id>` inside any JSON string counts as a reference; a file that
   cannot be scanned within bounds counts as `unreadable`), and takes `--worker-state`
   (summaries are reported as retained), `--handoff-dir` and `--okf-export` (repeatable).
+- Fail closed when a derived store cannot be inspected: a default or recorded related or
+  catalog file whose directory cannot be searched (or that fails with another OS error), and a
+  `<cache root>/derived/<vault key>.json` registry that cannot be read or parsed, fail the
+  cascade step (the one stderr line names `related` / `catalog`) and are reported by
+  `forget residue` as `error: "unverified"` with a fixed `reason`: `permission_denied`,
+  `os_error` or `parse_error` (exit 1, JSON on stdout, nothing on stderr, alike on Python 3.11
+  and 3.14). A missing file (`ENOENT`) is still "no file".
+- Candidate status: the writer's top-level `status` decides; `metadata.status` is read only
+  when there is no top-level `status`, and a disagreement between the two counts as pending
+  (Markdown and JSON alike). A candidate counts as marked only when its `target_deleted` list
+  names the deleted memory. `mem:<id>` inside a Markdown frontmatter string (a title, a
+  comma-separated list, `{ref: "mem:<id>#L3"}`) counts as a reference.
+- `forget residue` reports `.tmp-*` directories a killed bm25s build left in the vault's index
+  directory (residue when their `docs.json` lists the memory or is missing or unreadable;
+  remedy "remove the leftover bm25s temporary directory, then rebuild"); neither the cascade
+  nor the check removes them.
+- The vault key (`~/.local/share/memfw/<kind>/<key>.sqlite3`, the bm25s adapter's index
+  directory, the derived-store registry) is computed from the vault path in the file system's
+  stored letter case, in memfw and in `memfw-adapter-bm25s` alike, so a vault named in another
+  letter case on a case-insensitive volume (APFS, HFS+) is the same vault.
 - Candidate files are treated as untrusted: a file under `_candidates/` larger than 4 MiB, a
   YAML cycle, alias bomb or merge key (`<<`), or deeply nested JSON is reported as unreadable
   instead of hanging a delete or crashing `forget residue`.
@@ -65,6 +85,14 @@ projections out of the vault; see the 0.4.0
   remove the file and rebuild it with `memfw memory-related-build --embedding-url`.
 - One candidate file that cannot be scanned makes every `forget residue` report `candidates`
   as unreadable residue until the file is fixed or removed.
+- Vault key: for a vault path already in its stored spelling the key is unchanged. A vault
+  used through another letter case on a case-insensitive volume now uses the key of its stored
+  spelling; projections, bm25s builds and registry files written under the old key are no
+  longer read (the cascade and `forget residue` still clean and check the old-key bm25s
+  directory, usage and corroboration files and registry when the vault is named in that same
+  spelling). Rebuild them, then delete the old-key files.
+- Candidates marked for another memory (`target_deleted` without this id) now count as
+  pending for this memory and are marked again (the id is appended to `target_deleted`).
 - Not cascaded, only checked: conversation summaries, handoff packs, OKF export directories,
   Qdrant and QMD (external), a bm25s index built with a custom `--data-dir`, a catalog built
   directly with `memfw-catalog` outside `memfw catalog build`, JSON candidate packs without a
@@ -84,6 +112,13 @@ projections out of the vault; see the 0.4.0
 - The vector owner rows trust the related file: an owner row edited by hand to name another
   memory (digest unchanged) makes a delete keep the original memory's vector. A closed
   (superseded) memory's vector is not counted by `forget residue` after a lexical rebuild.
+- Candidate scan scope: only lower-case `.md` and `.json` files are read; files whose name
+  starts with `.` are skipped while directories whose name starts with `.` are walked; other
+  extensions (`.MD`, `.yaml`, `.jsonl`) are not read. No memfw writer produces those.
+- A projection, bm25s build or registry file written under a vault key from a third letter
+  case spelling before this release (neither the stored spelling nor the spelling a later
+  delete uses) is neither cleaned nor checked. An unmounted volume holding a recorded store
+  reads as "no file" (`ENOENT`), not `unverified`.
 - Only the CLI entry points print the stderr line; deletes through MCP, HTTP or budget
   enforcement outside the CLI cascade the same way but report a failed step only in the
   debug log (run `memfw forget residue <id>` to check).

@@ -633,8 +633,9 @@ order and scores are unchanged). An empty answer says which kind of empty it is
   checks, read-only, that a forgotten memory is gone from the FTS index, those projections,
   the staged candidates and (optionally) the entity projection, a handoff directory
   (`--handoff-dir`) and OKF exports (`--okf-export`), and names the remedy for each store that
-  still has it; a conversation worker state (`--worker-state`) whose summaries mention it is
-  reported as `retained`, not residue.
+  still has it; a store it cannot inspect (a directory it may not search, an unreadable
+  registry) is `unverified` with a fixed `reason`, never clean; a conversation worker state
+  (`--worker-state`) whose summaries mention it is reported as `retained`, not residue.
 - **Human gate.** `permissions: propose_then_confirm` is the vault default: agents propose, a
   person applies (`candidate-apply`, `update`, `supersede`).
 - **Fail closed.** Under the `strict` policy, privacy (`privacy:`, `sensitivity:`) and
