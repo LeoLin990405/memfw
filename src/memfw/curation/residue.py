@@ -129,6 +129,14 @@ OTHER_KEY_REMEDY: Final = (
     "(written before the upgrade under another spelling of the vault path), remove or "
     "rebuild it; if it belongs to another vault (a copy), delete the memory there"
 )
+#: Remedy of a registry kept aside as ``<key>.json.corrupt-*`` that cannot be read.
+REGISTRY_BACKUP_REMEDY: Final = (
+    "the derived-store registry backup in detail (in the derived/ directory of the memfw "
+    "cache) could not be read, so the stores it lists were not checked: repair it or make "
+    "it readable and run forget residue again (its stores are then checked and reported "
+    "with their own remedies); or, once you know none of the stores it lists still holds "
+    "the memory, remove the backup (they are then no longer checked)"
+)
 #: Remedy of a store under another vault key that could not be read.
 OTHER_KEY_UNVERIFIED_REMEDY: Final = (
     "a store under another vault key (detail; none when its directory could not be "
@@ -623,7 +631,7 @@ def _strict_located(
     store: str,
     flag: Path | str | None,
     default: Path,
-    registered: tuple[list[Path], str | None],
+    registered: derived.RegistryScan,
     check: Callable[..., StoreCheck],
 ) -> list[StoreCheck]:
     """The checks of one store with a default and registered files (related, catalog).
@@ -636,7 +644,7 @@ def _strict_located(
     once (device and inode).
     """
 
-    paths, registry_reason = registered
+    paths, registry_reason, backup = registered
     out: list[StoreCheck] = []
     seen: set[object] = set()
     if flag is not None:
@@ -673,7 +681,13 @@ def _strict_located(
         out.append(StoreCheck(store=store, present=False, origin="default"))
     if registry_reason is not None:
         derived_read.note(store, registry_reason)
-        out.append(_unverified(store, "registered", registry_reason))
+        unverified = _unverified(store, "registered", registry_reason)
+        if backup is not None:
+            # Audit g3-r4 M-4: a rebuild (the store's own remedy) never touches
+            # a kept-aside registry, so it never cleared this.
+            unverified.detail = f"registry backup {backup}"
+            unverified.remedy = REGISTRY_BACKUP_REMEDY
+        out.append(unverified)
     return out
 
 
@@ -941,7 +955,7 @@ def _cascade_checks(
             "related",
             related_db,
             root / DEFAULT_RELATED_NAME,
-            derived.registered_scan(root, "related", home=home),
+            derived.registry_scan(root, "related", home=home),
             lambda path, follow=False: _strict_related(path, memory_id, state, follow=follow),
         )
     )
@@ -1011,7 +1025,7 @@ def _cascade_checks(
             "catalog",
             catalog_db,
             root / derived.CATALOG_DEFAULT,
-            derived.registered_scan(root, "catalog", home=home),
+            derived.registry_scan(root, "catalog", home=home),
             lambda path, follow=False: _strict_catalog(path, memory_id, gone, follow=follow),
         )
     )

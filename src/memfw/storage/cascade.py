@@ -91,7 +91,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
 from urllib.parse import quote
 
 import yaml
@@ -486,21 +486,34 @@ def _corrupt_registries(registry: Path) -> list[Path]:
     return [registry.parent / entry.name for entry in listing if entry.name.startswith(prefix)]
 
 
-def registered_scan(
-    root: Path | str, kind: str, *, home: Path | None = None
-) -> tuple[list[Path], str | None]:
-    """``(paths, reason)``: absolute paths registered for ``kind``, and the
-    ``reason`` code when a registry file exists but could not be used (then
-    the list may be incomplete); ``None`` when every registry was read."""
+class RegistryScan(NamedTuple):
+    """What :func:`registry_scan` found for one kind."""
+
+    #: Absolute paths registered for the kind (deduplicated, in order).
+    paths: list[Path]
+    #: Reason code when a registry file (or entry) could not be used; the
+    #: list may then be incomplete. None when every registry was read.
+    reason: str | None
+    #: File names (no directory) of the registries kept aside as
+    #: ``<registry>.corrupt-*`` that could not be read, when they are the only
+    #: thing that could not be used (``reason`` is then the code of the
+    #: first); else None.
+    backup: str | None
+
+
+def registry_scan(root: Path | str, kind: str, *, home: Path | None = None) -> RegistryScan:
+    """:func:`registered_scan`, also naming an unreadable kept-aside registry."""
 
     try:
         registries = derived_read.attempt(
             lambda: _registry_read_paths(root, home=home), location=True
         )
     except derived_read.Unverified as exc:
-        return [], exc.reason
+        return RegistryScan([], exc.reason, None)
     out: list[Path] = []
     reason: str | None = None
+    backups: list[str] = []
+    other_failure = False
     for registry in registries:
         sources = [registry]
         try:
@@ -510,11 +523,16 @@ def registered_scan(
             sources += _corrupt_registries(registry)
         except derived_read.Unverified as exc:
             reason = reason or exc.reason
+            other_failure = True
         values: list[str] = []
         for source in sources:
             try:
                 values += _read_registry(source, strict=True).get(kind, [])
             except RegistryUnreadable as exc:
+                if source is registry:
+                    other_failure = True
+                else:
+                    backups.append(source.name)
                 reason = reason or exc.reason
         for value in values:
             try:
@@ -523,10 +541,23 @@ def registered_scan(
                 candidate = derived_read.plain_absolute(value)
             except derived_read.Unverified as exc:
                 reason = reason or exc.reason
+                other_failure = True
                 continue
             if candidate not in out:
                 out.append(candidate)
-    return out, reason
+    backup = ", ".join(backups) if backups and not other_failure else None
+    return RegistryScan(out, reason, backup)
+
+
+def registered_scan(
+    root: Path | str, kind: str, *, home: Path | None = None
+) -> tuple[list[Path], str | None]:
+    """``(paths, reason)``: absolute paths registered for ``kind``, and the
+    ``reason`` code when a registry file exists but could not be used (then
+    the list may be incomplete); ``None`` when every registry was read."""
+
+    scan = registry_scan(root, kind, home=home)
+    return scan.paths, scan.reason
 
 
 def registered_stores(root: Path | str, kind: str, *, home: Path | None = None) -> list[Path]:
@@ -1794,6 +1825,8 @@ __all__ = [
     "probe",
     "projection_paths",
     "registered_scan",
+    "registry_scan",
+    "RegistryScan",
     "vault_keys",
     "bm25s_builds",
     "bm25s_scan",

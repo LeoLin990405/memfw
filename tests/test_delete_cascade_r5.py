@@ -269,3 +269,28 @@ def test_unknown_user_in_flag_is_one_line_not_a_traceback(
     store = option.removeprefix("--").removesuffix("-db")
     (flagged,) = [c for c in report["checks"] if c["store"] == store and c.get("origin") == "flag"]
     assert (flagged["error"], flagged["reason"]) == ("unreadable", "os_error"), flagged
+
+
+def test_unreadable_backup_names_itself_and_its_remedy(tmp_path: Path, home: Path) -> None:
+    """M-4: an unreadable ``.corrupt-*`` backup said ``memfw memory-related-build``
+    (which never touches it) and gave no detail."""
+
+    repository = _vault(tmp_path)
+    registry = cascade.registry_path(repository.root)
+    registry.parent.mkdir(parents=True)
+    backup = registry.with_name(registry.name + cascade.REGISTRY_CORRUPT_INFIX + "20261208T000000Z")
+    backup.write_text("{not json")
+    assert _memfw_cli(home, "delete", TARGET, "-r", str(repository.root), "--apply").returncode == 0
+    result = _memfw_cli(home, "forget", "residue", TARGET, "-r", str(repository.root))
+    assert result.returncode == 1
+    report = json.loads(result.stdout)
+    for store in ("related", "catalog"):
+        (check,) = [
+            c for c in report["checks"] if c["store"] == store and c.get("origin") == "registered"
+        ]
+        assert (check["error"], check["reason"]) == ("unverified", "parse_error")
+        assert check["detail"] == f"registry backup {backup.name}", check
+        assert (
+            "memory-related-build" not in check["remedy"] and "remove the backup" in check["remedy"]
+        )
+    assert str(tmp_path) not in result.stdout
