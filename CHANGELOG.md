@@ -32,7 +32,9 @@ projections out of the vault; see the 0.4.0
   Callers decide on `ok` or the exit code (1 when either array is non-empty).
   Parametrized cases appear as `test[p<n>]`, never with their parameter text.
   `--disable <channel> --reason <text>` switches one channel off and records
-  the reason. No product code changes.
+  the reason. The child pytest gets 3600 seconds by default (a loaded run
+  took over 1800); `--timeout <seconds>` overrides it, and a run that does not
+  finish in time exits 3 with no report. No product code changes.
 - `zero_flip` gate for the eval tool: every question the baseline got right
   must stay right; flipped question ids are listed.
   `python -m eval.tool.tuning zero-flip --baseline <run> --candidate <run>`

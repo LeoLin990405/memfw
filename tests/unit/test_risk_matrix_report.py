@@ -278,6 +278,55 @@ def test_usage_errors(argv: list[str], tmp_path: Path) -> None:
     assert "usage error" in err
 
 
+def test_default_timeout_is_one_hour() -> None:
+    """A loaded py3.14 run took 1892.94 s, over the old 1800 s default (N1)."""
+
+    assert rm.DEFAULT_TIMEOUT == 3600.0
+    assert rm._parser().parse_args([]).timeout == 3600.0
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [([], 3600.0), (["--timeout", "7200"], 7200.0), (["--timeout", "0.5"], 0.5)],
+)
+def test_timeout_reaches_run_suite(
+    extra: list[str], expected: float, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[float] = []
+
+    def fake_run_suite(suite: Path, disabled: Any, *, timeout: float, quiet: bool) -> Any:
+        seen.append(timeout)
+        raise RuntimeError("pytest_timeout")
+
+    monkeypatch.setattr(rm, "run_suite", fake_run_suite)
+    code, out, err = _main(["--suite", str(tmp_path), "--quiet", *extra])
+    assert seen == [expected]
+    assert code == rm.EXIT_RUNNER
+    assert out == ""
+    assert "risk matrix: pytest_timeout" in err
+
+
+def test_explicit_timeout_stops_a_slow_child(tmp_path: Path) -> None:
+    suite = _suite(
+        tmp_path / "suite",
+        {
+            "test_slow.py": """
+                import time
+
+                import pytest
+
+                @pytest.mark.risk_channel("R1")
+                def test_slow():
+                    time.sleep(30)
+            """
+        },
+    )
+    code, out, err = _main(["--suite", str(suite), "--quiet", "--timeout", "1"])
+    assert code == rm.EXIT_RUNNER
+    assert out == ""
+    assert "risk matrix: pytest_timeout" in err
+
+
 # --------------------------------------------------------------------------- contract
 
 

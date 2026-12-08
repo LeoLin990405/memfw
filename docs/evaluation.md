@@ -510,6 +510,11 @@ the marker contract appears in both. An empty enabled channel appears only in
 Exit codes: 0 clean, 1 new failures or contract problems, 2 usage error,
 3 the child pytest did not finish.
 
+The child pytest gets 3600 seconds by default. A py3.14 run on a loaded
+machine took 1892.94 s, over the earlier 1800 s default, and exited 3 with no
+report. `--timeout <seconds>` overrides the default; CI still passes it
+explicitly. A timeout fails closed: exit 3, no report, never a green run.
+
 Only the JSON report on stdout (and the `--json` file) is scrubbed. Without
 `--quiet` the child pytest's own output is copied to stderr as it is, with
 full node ids and assertion messages; pass `--quiet` where stderr is
