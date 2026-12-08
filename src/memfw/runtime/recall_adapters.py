@@ -77,11 +77,7 @@ class RecallConfigError(RecallAdapterError):
     public_code: Final = "config_error"
 
     def __init__(
-        self,
-        code: str,
-        *,
-        diagnostic: str | None = None,
-        message: str | None = None,
+        self, code: str, *, diagnostic: str | None = None, message: str | None = None,
     ) -> None:
         super().__init__(code, message=message)
         self.diagnostic = code if diagnostic is None else diagnostic
@@ -90,18 +86,16 @@ class RecallConfigError(RecallAdapterError):
 #: Adapter codes raised while reading an entry, before the provider runs.
 #: CLI, native MCP, and Fleet map this set to ``config_error``. A later
 #: diagnostic, including ``bad_fts_term_fallback``, keeps its own message.
-PUBLIC_LOAD_CODES: Final = frozenset(
-    {
-        "bad_config",
-        "bad_entry",
-        "bad_factory",
-        "reserved_option",
-        "not_importable",
-        "factory_error",
-        "not_a_provider",
-        "duplicate_name",
-    }
-)
+PUBLIC_LOAD_CODES: Final = frozenset({
+    "bad_config",
+    "bad_entry",
+    "bad_factory",
+    "reserved_option",
+    "not_importable",
+    "factory_error",
+    "not_a_provider",
+    "duplicate_name",
+})
 
 
 def public_config_token(exc: RecallAdapterError) -> str | None:
@@ -174,7 +168,7 @@ def _raw_failure_name(item: Any, idx: int) -> str:
 
     if isinstance(item, Mapping):
         name = _configured_source(item.get("source"))
-        if name is not None and name not in _RESERVED_FALLBACK_NAMES:
+        if name is not None and name not in _RESERVED_FALLBACK_NAMES and name != "manual":
             return name
     return f"adapter_{idx}"
 
@@ -209,6 +203,7 @@ def _isolated_failure_name(
         and configured
         and configured not in names
         and configured not in _RESERVED_FALLBACK_NAMES
+        and configured != "manual"
     ):
         return configured
     if module is not None:

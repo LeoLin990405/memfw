@@ -24,14 +24,14 @@ Optional, off-by-default external recall adapter for `memfw`. Syncs notebook and
 
 未配置本适配器时，`memfw` 不会导入本包，兼容 `recall` 与 `tools/list` 行为与 `release/0.8.1` 基线保持逐字节一致。
 
-在 `<vault-root>/vault.yaml` 的 `runtime.recall.adapters` 下添加（所有路径与链接请替换为本机实际值）。来源身份是这一项上的 `source: notebooks`。缺了这个字段时，核心不会把包自己报的名字当成 `notebooks`。
+在 `<vault-root>/vault.yaml` 的 `runtime.recall.adapters` 下添加（所有路径与链接请替换为本机实际值）。来源身份是适配器声明的 `SPEC.source_name`（`notebooks`）。`source` 可以省略；省略时健康项以这个声明名运行。写了就必须是 `notebooks`。
 
 ```yaml
 runtime:
   recall:
     adapters:
       - factory: "memfw_adapter_notebook_catalog:factory"
-        source: notebooks          # 身份只认这个字段 / identity is this field only
+        source: notebooks          # 可省略；写了必须与声明名一致 / optional; must match declaration
         timeout_s: 2.0             # 可选 / optional；不填时沿用 0.8.1 外部来源默认超时
         options:
           snapshot_dir: "<snapshot-dir>"

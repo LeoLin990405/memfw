@@ -4719,23 +4719,25 @@ class FleetCompatEngine:
         return bool(allowed) and name not in allowed
 
     def _pointer_public_name(self, adapter: LoadedAdapter) -> str | None:
-        """Declared ``SPEC.source_name`` is the public id. Config cannot rename it."""
+        """Declared ``SPEC.source_name`` is the public id. Config cannot rename it.
 
+        A written ``source`` is not an identity when the adapter declared none.
+        Self-reporting a built-in name (``manual`` included) returns ``None`` so
+        the caller degrades that item as ``adapter_<index>`` and does not run
+        it. Self-reporting ``notebooks`` without a declaration runs as
+        ``adapter_<index>`` instead of the declared catalog name.
+        """
+
+        blocked = _POINTER_RESERVED_NAMES | {"manual"}
         declared = adapter.declared_source
-        if isinstance(declared, str) and declared and declared not in _POINTER_RESERVED_NAMES:
+        if isinstance(declared, str) and declared and declared not in blocked:
             return declared
-        configured = adapter.source
-        if isinstance(configured, str) and configured and configured not in _POINTER_RESERVED_NAMES:
-            return configured
         raw = getattr(adapter.provider, "name", None)
-        if (
-            isinstance(raw, str)
-            and raw
-            and raw != "notebooks"
-            and raw not in _POINTER_RESERVED_NAMES
-        ):
+        if isinstance(raw, str) and raw in blocked:
+            return None
+        if isinstance(raw, str) and raw and raw != "notebooks" and raw not in blocked:
             return raw
-        return None
+        return f"adapter_{adapter.index}"
 
     def _begin_pointer_adapters(
         self,
@@ -4755,10 +4757,16 @@ class FleetCompatEngine:
         config = vault_yaml.config if isinstance(vault_yaml.config, Mapping) else {}
         indexed, parse_failed = parse_entries_isolated(config)
         # An allowlisted-out source is not loaded and is not a fault.
+        # A written ``source`` is not the identity of an undeclared adapter, so
+        # keep the entry when ``adapter_<index>`` itself is on the allowlist.
         visible = [
             (idx, entry)
             for idx, entry in indexed
-            if not (entry.source and self._source_excluded(entry.source))
+            if not (
+                entry.source
+                and self._source_excluded(entry.source)
+                and self._source_excluded(f"adapter_{idx}")
+            )
         ]
         parse_failed = tuple(
             item for item in parse_failed if not self._source_excluded(item.name)
