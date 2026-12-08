@@ -128,25 +128,69 @@ def _conflict_trio(root, env):
     return marker, oid, blue, green, question
 
 
-def _superseded_pair(root, env):
+class _Pair:
+    """A superseded pair: ids plus four disjoint markers.
+
+    ``query`` is in both titles and bodies (the only token ever searched);
+    ``old_title``/``new_title`` mark only the respective title and
+    ``old_body``/``new_body`` only the respective body, so every view can be
+    checked for exactly which version it shows.
+    """
+
+    def __init__(self, **kw: str) -> None:
+        self.__dict__.update(kw)
+
+
+def _superseded_pair(root, env) -> _Pair:
     """One memory replaced through ``memfw supersede --apply``.
 
-    Old and new share the query token (and the title) but carry disjoint
-    secret tokens in their bodies (audit #1 I5), so the default view can be
-    checked for the old *content*, not only the old id.
+    Audit #2 I-1: old and new differ in the *value* (``red`` vs ``crimson``)
+    and carry independent title markers and body markers, so the default
+    view, the by-id reads and the history view can each be checked for the
+    version they show -- not just for row ids.
     """
-    marker = mk("r4widget")
-    old_secret, new_secret = mk("r4old"), mk("r4new")
-    title = f"the {marker} widget color is red"
-    old = _add(root, env, title, f"the {marker} widget color is red {old_secret}", privacy="public")
+    query = mk("r4widget")
+    old_title, new_title = mk("r4ot"), mk("r4nt")
+    old_body, new_body = mk("r4ob"), mk("r4nb")
+    old = _add(
+        root,
+        env,
+        f"the {query} widget color is red {old_title}",
+        f"the {query} widget color is red {old_body}",
+        privacy="public",
+    )
+    pair = _Pair(
+        query=query,
+        old=old,
+        old_title=old_title,
+        new_title=new_title,
+        old_body=old_body,
+        new_body=new_body,
+    )
+    # Positive control (before the supersede): the scanned fields really
+    # carry the markers -- the search row's ``title`` shows the title marker
+    # and the by-id read's ``body`` shows the body marker -- so their absence
+    # later is evidence, not a blind spot.
+    # Both entries (CLI and native MCP) are controlled.
+    rebuild(root, env)
+    for name, doc in (("cli", cli_search(root, query, env)), ("mcp", mcp_search(root, env, query))):
+        row = _hit(doc, old)
+        assert row is not None and old_title in str(row.get("title", "")), (
+            f"field control ({name}): search row of {old} does not carry its title marker: {row}"
+        )
+    reads = (("memfw show", _show(root, env, old)), ("memory_get", _mcp_get(root, env, old)))
+    for name, read in reads:
+        assert old_body in str(read.get("body", "")) and old_title in str(read.get("title", "")), (
+            f"field control ({name}): {old} does not carry its body/title markers: {read}"
+        )
     doc = json_doc(
         cli(
             "supersede",
             old,
             "--title",
-            title,
+            f"the {query} widget color is crimson {new_title}",
             "--body",
-            f"the {marker} widget color is now crimson {new_secret}",
+            f"the {query} widget color is now crimson {new_body}",
             "--apply",
             "-r",
             root,
@@ -154,7 +198,62 @@ def _superseded_pair(root, env):
         )
     )
     rebuild(root, env)
-    return marker, old, doc["new_memory_id"], old_secret, new_secret
+    pair.new = doc["new_memory_id"]
+    return pair
+
+
+def _show(root, env, memory_id: str) -> dict:
+    """By-id read through the CLI: ``memfw show <id> --json``."""
+    return json_doc(cli("show", memory_id, "--json", "-r", root, env=env))
+
+
+def _mcp_get(root, env, memory_id: str) -> dict:
+    """By-id read through the native MCP ``memory_get`` tool."""
+    with mcp_session(root, env) as session:
+        return mcp_text(session.call("memory_get", {"memory_id": memory_id}))
+
+
+def _assert_version(read: dict, pair: _Pair, which: str, context: str) -> None:
+    """A by-id read shows exactly one version: its own markers, never the other's."""
+    mine, other = ("new", "old") if which == "new" else ("old", "new")
+    title, body = str(read.get("title", "")), str(read.get("body", ""))
+    assert getattr(pair, f"{mine}_title") in title, f"{context}: title not the {mine} one: {read}"
+    assert getattr(pair, f"{mine}_body") in body, f"{context}: body not the {mine} one: {read}"
+    for token in (getattr(pair, f"{other}_title"), getattr(pair, f"{other}_body")):
+        assert not entry_mentions(read, token), (
+            f"{context}: shows the {other} version's marker {token!r}: {read}"
+        )
+
+
+def _assert_default_view(doc: dict, pair: _Pair, context: str) -> None:
+    """Default view: the new row with the new title; nothing of the old one."""
+    ids = _ids(doc)
+    assert pair.new in ids, f"{context}: replacement memory missing"
+    assert pair.old not in ids, f"{context}: superseded memory must not appear"
+    row = _hit(doc, pair.new)
+    title = str(row.get("title", ""))
+    assert pair.new_title in title and "crimson" in title, (
+        f"{context}: replacement row does not show the new value: {row}"
+    )
+    # The old id is only compared with row ids (the new row may point back
+    # via a supersedes link); the old *markers* must appear nowhere.
+    for token in (pair.old_title, pair.old_body):
+        assert not entry_mentions(doc, token), (
+            f"{context}: superseded version's marker {token!r} appears in the response"
+        )
+
+
+def _assert_history_view(doc: dict, pair: _Pair, context: str) -> None:
+    """History view: both rows, each showing its own title, old -> new link."""
+    ids = _ids(doc)
+    assert pair.new in ids, f"{context}: replacement memory missing"
+    assert pair.old in ids, f"{context}: superseded memory must appear"
+    old_row, new_row = _hit(doc, pair.old), _hit(doc, pair.new)
+    assert old_row["superseded_by"] == pair.new, f"{context}: old row link: {old_row}"
+    assert pair.old_title in str(old_row.get("title", "")), f"{context}: old row title: {old_row}"
+    assert pair.new_title not in str(old_row.get("title", "")), f"{context}: old row: {old_row}"
+    assert pair.new_title in str(new_row.get("title", "")), f"{context}: new row title: {new_row}"
+    assert pair.old_title not in str(new_row.get("title", "")), f"{context}: new row: {new_row}"
 
 
 def _scoped_pair(root, env):
@@ -288,28 +387,25 @@ def test_r4_s2_supersede_default_and_history_cli(tmp_path):
 
     Scenario: 时间更替默认只给新值（CLI：默认 search 与 --include-history）
 
-    After ``memfw supersede --apply``, the default ``memfw search --json``
-    must return only the replacement; ``--include-history`` must also return
-    the superseded memory, whose row points back via ``superseded_by``.
+    After ``memfw supersede --apply`` (old value ``red``, new value
+    ``crimson``, independent title and body markers): the default ``memfw
+    search --json`` returns only the replacement, whose row shows the new
+    title, and no marker of the old version appears anywhere in the
+    response; ``memfw show <id> --json`` of the replacement shows the new
+    title and body and nothing of the old one;
+    ``--include-history`` returns both rows, each with its own title and the
+    old one pointing to the new via ``superseded_by``, and ``memfw show`` of
+    the old id still shows the old version.
     """
     root, env = _vault(tmp_path)
-    marker, old, new, old_secret, _new_secret = _superseded_pair(root, env)
+    pair = _superseded_pair(root, env)
 
-    default = cli_search(root, marker, env)
-    ids = _ids(default)
-    assert new in ids, "default search: replacement memory missing"
-    assert old not in ids, "default search: superseded memory must not appear"
-    # The old *content* must not leak anywhere in the response; the old id is
-    # only compared with row ids (the new row may point back via supersedes).
-    assert not entry_mentions(default, old_secret), (
-        f"default search: superseded memory content {old_secret!r} appears in the response"
-    )
+    _assert_default_view(cli_search(root, pair.query, env), pair, "default search")
+    _assert_version(_show(root, env, pair.new), pair, "new", f"memfw show {pair.new}")
 
-    history = cli_search(root, marker, env, include_history=True)
-    ids = _ids(history)
-    assert new in ids, "include-history search: replacement memory missing"
-    assert old in ids, "include-history search: superseded memory must appear"
-    assert _hit(history, old)["superseded_by"] == new
+    history = cli_search(root, pair.query, env, include_history=True)
+    _assert_history_view(history, pair, "include-history search")
+    _assert_version(_show(root, env, pair.old), pair, "old", f"memfw show {pair.old}")
 
 
 @pytest.mark.risk_channel("R4")
@@ -319,26 +415,22 @@ def test_r4_s2_supersede_default_and_history_mcp(tmp_path):
     Scenario: 时间更替默认只给新值（MCP：memory_search 默认与
     include_history: true）
 
-    Native ``memory_search`` defaults to the current value only;
-    ``include_history: true`` also returns the superseded memory with its
-    ``superseded_by`` pointer.
+    Native ``memory_search`` defaults to the current value only (the
+    replacement row shows the new title; no old marker anywhere in the
+    response) and ``memory_get`` of the replacement shows the new title and
+    body only; ``include_history: true`` returns both rows with their own
+    titles and the ``superseded_by`` pointer, and ``memory_get`` of the old
+    id shows the old version.
     """
     root, env = _vault(tmp_path)
-    marker, old, new, old_secret, _new_secret = _superseded_pair(root, env)
+    pair = _superseded_pair(root, env)
 
-    default = mcp_search(root, env, marker)
-    ids = _ids(default)
-    assert new in ids, "MCP default: replacement memory missing"
-    assert old not in ids, "MCP default: superseded memory must not appear"
-    assert not entry_mentions(default, old_secret), (
-        f"MCP default: superseded memory content {old_secret!r} appears in the response"
-    )
+    _assert_default_view(mcp_search(root, env, pair.query), pair, "MCP default")
+    _assert_version(_mcp_get(root, env, pair.new), pair, "new", f"MCP memory_get {pair.new}")
 
-    history = mcp_search(root, env, marker, include_history=True)
-    ids = _ids(history)
-    assert new in ids, "MCP include_history: replacement memory missing"
-    assert old in ids, "MCP include_history: superseded memory must appear"
-    assert _hit(history, old)["superseded_by"] == new
+    history = mcp_search(root, env, pair.query, include_history=True)
+    _assert_history_view(history, pair, "MCP include_history")
+    _assert_version(_mcp_get(root, env, pair.old), pair, "old", f"MCP memory_get {pair.old}")
 
 
 # ---------------------------------------------------------------------------

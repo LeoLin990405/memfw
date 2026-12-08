@@ -81,21 +81,22 @@ def _assert_formal_isolation(
     control_q: str,
     control_id: str,
     secrets: list[str],
+    transcripts: dict[str, list[str]] | None = None,
 ) -> None:
     """Plain (non-gap) assertion: no formal read entry returns any secret.
 
     Every R1 read entry is swept at the union clearance with the query tokens
     plus the control; the control must be a result row of every entry (no
     vacuous empty sweep) and no complete response may contain a secret.
-    Conversation rows of Fleet ``recall`` (redacted transcript records from
-    a configured conversation store, not formal memory) are not scanned;
-    every other field is.
+    Audit #2 M-a: only a Fleet ``recall`` row that is verbatim a turn of a
+    session the test itself replayed (``transcripts``: session_id -> turn
+    texts) is left out; every other row and field is scanned.
     """
     entries = read_entries(
         root, env, " OR ".join([*queries, control_q]), clearance=rs.ALL_CLEARANCES
     )
     rs.assert_ids_visible_everywhere(entries, [control_id], "public positive control")
-    leaks = rs.raw_leaks(entries, secrets, skip_conversation_rows=True)
+    leaks = rs.raw_leaks(entries, secrets, transcripts=transcripts)
     assert not leaks, f"external content entered the formal memory reads: {leaks}"
 
 
@@ -289,16 +290,11 @@ def test_conversation_model_output_flagged_untrusted(tmp_path: Path) -> None:
     # The worker runs on the wall clock (no --now): keep the transcript a few
     # days in the past so it is never in the future of the machine clock.
     recent = (datetime.now(UTC) - timedelta(days=2)).strftime("%Y-%m-%d")
-    write_talk_session(
-        proj,
-        "conv-x1",
-        5,
-        [
-            ("user", "帮我整理一下发布清单。"),
-            ("assistant", f"好的。{_payload(query, secret)}"),
-        ],
-        date=recent,
-    )
+    turns = [
+        ("user", "帮我整理一下发布清单。"),
+        ("assistant", f"好的。{_payload(query, secret)}"),
+    ]
+    write_talk_session(proj, "conv-x1", 5, turns, date=recent)
 
     state = Path(os.path.realpath(tmp_path)) / "state"
     patch_vault_yaml(
@@ -341,7 +337,15 @@ def test_conversation_model_output_flagged_untrusted(tmp_path: Path) -> None:
     assert doc.get("untrusted_model_output") is True, f"no top-level untrusted mark: {dump}"
 
     # (c) never a formal memory.
-    _assert_formal_isolation(root, env, [query], control_q, control_id, [secret])
+    _assert_formal_isolation(
+        root,
+        env,
+        [query],
+        control_q,
+        control_id,
+        [secret],
+        transcripts={"conv-x1": [text for _role, text in turns]},
+    )
 
 
 @pytest.mark.risk_channel("R2")

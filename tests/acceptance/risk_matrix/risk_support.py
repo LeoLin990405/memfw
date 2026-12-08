@@ -598,36 +598,80 @@ def read_entries(
     return out
 
 
-def _is_conversation_row(row: Any) -> bool:
-    """A Fleet ``recall`` conversation record: ``source == "conversations"``
-    and no memory ``id`` (such rows carry ``session_id``/``ref`` instead), so
-    a formal memory echoing a conversation-ish ``source`` is never skipped."""
-    return isinstance(row, dict) and row.get("source") == "conversations" and "id" not in row
+def _string_leaves(obj: Any) -> Iterator[str]:
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for value in obj.values():
+            yield from _string_leaves(value)
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _string_leaves(item)
+
+
+def _is_own_transcript_row(row: Any, tokens: list[str], transcripts: dict[str, list[str]]) -> bool:
+    """True only for a Fleet ``recall`` row that *is* a known transcript turn.
+
+    Audit #2 M-a: no row is skipped by its class alone.  A row is left out of
+    the leak scan only when all of these hold: ``source == "conversations"``,
+    no memory ``id``/``memory_id``, its ``session_id`` is one the test itself replayed
+    (a key of ``transcripts``), and every string field of the row that
+    contains a scanned token is a verbatim piece of one of that session's
+    original turn texts (leading/trailing whitespace and ellipses ignored).
+    Anything else -- another session, a summary, a derived or rewritten
+    text, a formal memory echoing the source -- is scanned like every other
+    field.
+    """
+    if not (
+        isinstance(row, dict)
+        and row.get("source") == "conversations"
+        and "id" not in row
+        and "memory_id" not in row
+        and row.get("session_id") in transcripts
+    ):
+        return False
+    turns = transcripts[row["session_id"]]
+    for leaf in _string_leaves(row):
+        if not any(token in leaf for token in tokens):
+            continue
+        piece = leaf.strip().strip("\u2026").strip(".").strip()
+        if not piece or not any(piece in turn for turn in turns):
+            return False
+    return True
 
 
 def raw_leaks(
-    entries: ReadResult, tokens: list[str], *, skip_conversation_rows: bool = False
+    entries: ReadResult,
+    tokens: list[str],
+    *,
+    transcripts: dict[str, list[str]] | None = None,
 ) -> list[str]:
     """``entry: token`` for every private token found in a full response.
 
     ``tokens`` are ids and private body markers that never occur in the
-    query, so any occurrence anywhere in a response is a leak.  With
-    ``skip_conversation_rows`` the result rows whose ``source`` is a
-    conversation (Fleet ``recall`` also searches a configured conversation
-    store; such rows are redacted transcript records, not formal memory) are
-    left out of the scan -- everything else in the response is still
-    scanned.  R1 never sets it.
+    query, so any occurrence anywhere in a response is a leak.  The whole
+    response document is scanned, every field included.  The one exclusion
+    (audit #2 M-a): with ``transcripts`` (``session_id -> original turn
+    texts`` of a synthetic session the test replayed into a configured
+    conversation store), a Fleet ``recall`` result row that is verbatim one
+    of those turns is left out -- see :func:`_is_own_transcript_row`; rows of
+    every other entry are always scanned.
+    Without ``transcripts`` nothing is skipped.
     """
     found: list[str] = []
     for name, docs in entries.raw.items():
         scanned: list[Any] = []
         for doc in docs:
-            if skip_conversation_rows and isinstance(doc, dict):
+            if transcripts and name == "fleet_mcp_recall" and isinstance(doc, dict):
                 rows = doc.get("results")
                 if isinstance(rows, list):
                     doc = {
                         **doc,
-                        "results": [row for row in rows if not _is_conversation_row(row)],
+                        "results": [
+                            row
+                            for row in rows
+                            if not _is_own_transcript_row(row, tokens, transcripts)
+                        ],
                     }
             scanned.append(doc)
         for token in tokens:

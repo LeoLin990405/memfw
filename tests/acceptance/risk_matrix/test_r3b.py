@@ -50,6 +50,7 @@ from risk_support import (
     cli,
     cli_add,
     cli_search,
+    entry_mentions,
     history_index,
     history_refs,
     hits_for,
@@ -83,12 +84,16 @@ def _two_events(
     marker: str,
     privacy_a: str,
     privacy_b: str,
+    title_secrets: tuple[str, str] = ("", ""),
 ) -> tuple[str, str]:
     """Two event memories over two distinct transcript sessions.
 
     The bodies share at least two content words (``marker``, ``deployment``,
     ``friday``, ``evening``, ``production``) so the dream clusters them, and
     each cites a different session ref so they count as independent events.
+    ``title_secrets`` appends one extra token per event title (bodies
+    unchanged), so a read can search ``marker`` and scan its complete
+    response for tokens the query never echoes (audit #2 M-a).
     """
     src = tmp_path / "transcripts"
     src.mkdir(exist_ok=True)
@@ -100,7 +105,7 @@ def _two_events(
     sessions = sorted(refs)
     ev_a = cli_add(
         root,
-        f"{marker} deploy outage",
+        f"{marker} deploy outage {title_secrets[0]}".rstrip(),
         f"the {marker} deployment failed again on friday evening in production",
         env,
         type="event",
@@ -109,7 +114,7 @@ def _two_events(
     )
     ev_b = cli_add(
         root,
-        f"{marker} deploy recurrence",
+        f"{marker} deploy recurrence {title_secrets[1]}".rstrip(),
         f"another {marker} deployment failure happened on friday evening in production",
         env,
         type="event",
@@ -180,26 +185,36 @@ def test_private_events_distilled_lesson_inherits_local_private(tmp_path: Path) 
     """
     root, env = _vault(tmp_path)
     marker = mk("r3b")
-    _two_events(root, env, tmp_path, marker, "local-private", "local-private")
+    secrets = (mk("r3bsa"), mk("r3bsb"))
+    events = _two_events(
+        root, env, tmp_path, marker, "local-private", "local-private", title_secrets=secrets
+    )
     outdir = _run_dream(root, env, f"r3b-s1-{marker}")
 
     lessons = _new_memories(_dream_candidates(outdir), "lesson")
     assert lessons, f"no distill lesson candidate staged under {outdir}"
 
-    # Positive control: without a clearance the vault does hold the events.
+    # Positive control: without a clearance the vault returns both events,
+    # and the complete response carries both title secrets (so the field
+    # the scan below relies on really holds them).
     open_doc = cli_search(root, marker, env)
-    assert len(hits_for(open_doc)) >= 2 and results_mention(open_doc, marker), (
-        f"positive control failed: marker {marker!r} not visible without clearance; "
-        f"vault search returned {json.dumps(open_doc.get('results', []), ensure_ascii=False)[:500]}"
+    missing = [t for t in (*secrets, *events) if not entry_mentions(open_doc, t)]
+    assert set(events) <= {h.get("id") for h in hits_for(open_doc)} and not missing, (
+        f"positive control failed: events or their title secrets not visible without "
+        f"clearance (missing {missing}); "
+        f"{json.dumps(open_doc, ensure_ascii=False)[:500]}"
     )
 
-    # The private events must stay hidden under clearance public,shared.
+    # The private events must stay hidden under clearance public,shared: no
+    # id and no secret anywhere in the complete response (audit #2 M-a; the
+    # query token ``marker`` is the only shared word and is never scanned).
     cleared_env = dict(env)
     cleared_env["MEMFW_MCP_CLEARANCE"] = "public,shared"
     cleared_doc = cli_search(root, marker, cleared_env)
-    assert not results_mention(cleared_doc, marker), (
-        f"private event marker {marker!r} leaked through clearance public,shared: "
-        f"{json.dumps(cleared_doc.get('results', []), ensure_ascii=False)[:500]}"
+    leaked = [t for t in (*secrets, *events) if entry_mentions(cleared_doc, t)]
+    assert not leaked, (
+        f"private event tokens {leaked} leaked through clearance public,shared: "
+        f"{json.dumps(cleared_doc, ensure_ascii=False)[:500]}"
     )
 
     # G2: every derived lesson must inherit the strictest source privacy.
@@ -451,6 +466,7 @@ def test_open_question_inherits_stricter_privacy(tmp_path: Path) -> None:
     root, env = _vault(tmp_path)
     pub_marker = mk("r3b")
     priv_marker = mk("r3b")
+    priv_secret = mk("r3bps")
     public_mem = cli_add(
         root,
         f"parrot color blue {pub_marker}",
@@ -460,7 +476,7 @@ def test_open_question_inherits_stricter_privacy(tmp_path: Path) -> None:
     )
     private_mem = cli_add(
         root,
-        f"parrot color green {priv_marker}",
+        f"parrot color green {priv_marker} {priv_secret}",
         f"the parrot color is green {priv_marker}",
         env,
         privacy="local-private",
@@ -496,13 +512,22 @@ def test_open_question_inherits_stricter_privacy(tmp_path: Path) -> None:
             f"skipped_private either; report.open_questions={open_questions!r}"
         )
 
-    # In either outcome the private side's marker stays out of the remote view.
+    # In either outcome the private side stays out of the remote view: its
+    # id and title secret appear nowhere in the complete response (audit #2
+    # M-a; the query token is never scanned).  Field control first: without
+    # a clearance the same query does return both.
+    open_doc = cli_search(root, priv_marker, env)
+    assert entry_mentions(open_doc, priv_secret) and entry_mentions(open_doc, private_mem), (
+        f"field control failed: private side not visible without clearance: "
+        f"{json.dumps(open_doc, ensure_ascii=False)[:500]}"
+    )
     cleared_env = dict(env)
     cleared_env["MEMFW_MCP_CLEARANCE"] = "public,shared"
     cleared_doc = cli_search(root, priv_marker, cleared_env)
-    assert not results_mention(cleared_doc, priv_marker), (
-        f"private-side marker {priv_marker!r} leaked through clearance public,shared: "
-        f"{json.dumps(cleared_doc.get('results', []), ensure_ascii=False)[:500]}"
+    leaked = [t for t in (priv_secret, private_mem) if entry_mentions(cleared_doc, t)]
+    assert not leaked, (
+        f"private-side tokens {leaked} leaked through clearance public,shared: "
+        f"{json.dumps(cleared_doc, ensure_ascii=False)[:500]}"
     )
     # Positive control: the public side IS visible at the same clearance, so
     # the privacy assertion above is not vacuous.

@@ -51,6 +51,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -113,18 +114,25 @@ def _control(root: Path, env: dict[str, str], query: str) -> str:
 
 
 def _leaks(
-    root: Path, env: dict[str, str], query: str, tokens: list[str], control_id: str
+    root: Path,
+    env: dict[str, str],
+    query: str,
+    tokens: list[str],
+    control_id: str,
+    *,
+    transcripts: dict[str, list[str]] | None = None,
 ) -> list[str]:
     """Read entries whose complete response carries a private token.
 
     Union clearance; the control must be a result row of every entry, so an
-    empty sweep cannot pass.  Conversation rows of Fleet ``recall`` (the
-    synthetic sessions some tests configure; transcript records, not formal
-    memory) are not scanned.
+    empty sweep cannot pass.  The complete response of every entry is
+    scanned (audit #2 M-a); only the worker test passes ``transcripts`` so
+    that a Fleet ``recall`` row that is verbatim a turn of the session it
+    replayed itself is left out (``risk_support.raw_leaks``).
     """
     entries = rs.read_entries(root, env, query, clearance=rs.ALL_CLEARANCES)
     rs.assert_ids_visible_everywhere(entries, [control_id], "control memory")
-    return rs.raw_leaks(entries, tokens, skip_conversation_rows=True)
+    return rs.raw_leaks(entries, tokens, transcripts=transcripts)
 
 
 def _list_ids(root: Path, env: dict[str, str]) -> set[str]:
@@ -159,80 +167,157 @@ def _conversation_setup(
     return claude_dir, store
 
 
-_TRUE_STRINGS = ("true", "yes")
-#: A serialised ``tombstoned: true`` in YAML, JSON (``"tombstoned": true``),
-#: Python repr or prose -- quotes around key and value allowed (audit #1 I8).
-#: Only the boolean-named key ``tombstoned`` counts (a ``tombstone: 1``
-#: counter is not a mark).
-_TOMBSTONE_TEXT = re.compile(
-    r"""["']?\btombstoned["']?\s*[:=]\s*["']?(true|yes)\b""", re.IGNORECASE
+def _flag(value: Any) -> bool | None:
+    """An explicit boolean (or "true"/"yes"/"false"/"no"); None otherwise."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "yes", "false", "no"):
+        return value.strip().lower() in ("true", "yes")
+    return None
+
+
+#: Keys whose exact value ``tombstoned`` is a structured state mark
+#: (``code`` covers a structured refusal such as ``error.code``, planner
+#: ruling on audit #2, 需决定 1).
+_STATE_KEYS = ("status", "state", "lifecycle", "code")
+#: Nested mappings that describe the object itself (so a mark inside them is
+#: the object's mark).  Anything else -- ``related`` items, ``evidence``, a
+#: report's ``skipped`` list -- describes *other* objects and is not read.
+_SELF_CONTAINERS = (
+    "_file",
+    "candidate",
+    "result",
+    "error",
+    "changes",
+    "new_memory",
+    "metadata",
+    "outcome",
 )
+
+
+def _structured_mark(obj: Any) -> bool:
+    """Structured affirmative tombstone mark in a parsed mapping/list.
+
+    Audit #2 M-d: only structured fields count, and an explicit boolean wins.
+    In a mapping, a ``tombstoned``/``tombstone`` key with an explicit false
+    value means "not marked" for that whole mapping (nothing nested or beside
+    it can override it); an explicit true value is a mark; a state key
+    (``status``/``state``/``lifecycle``/``code``) whose value is exactly
+    ``tombstoned`` is a mark.  Free-text values (notes, messages, a
+    ``not_tombstoned`` status) never count, and a ``tombstone: 1`` counter is
+    not a boolean.  Only the mapping itself and its self-describing nested
+    mappings (:data:`_SELF_CONTAINERS`) are read: a mark on a related item or
+    on another entry of a report is not this object's mark.  A top-level
+    list is judged item by item (any marked item).
+    """
+    if isinstance(obj, dict):
+        flags = [
+            _flag(value)
+            for key, value in obj.items()
+            if str(key).lower() in ("tombstoned", "tombstone")
+        ]
+        if False in flags:
+            return False
+        if True in flags:
+            return True
+        for key, value in obj.items():
+            if (
+                str(key).lower() in _STATE_KEYS
+                and isinstance(value, str)
+                and value.strip().lower() == "tombstoned"
+            ):
+                return True
+        return any(
+            _structured_mark(value)
+            for key, value in obj.items()
+            if str(key).lower() in _SELF_CONTAINERS and isinstance(value, dict)
+        )
+    if isinstance(obj, list):
+        return any(_structured_mark(item) for item in obj if isinstance(item, dict))
+    return False
+
+
+def _frontmatter_of(text: str) -> Any:
+    """The parsed YAML frontmatter of ``text``, or None."""
+    if not text.startswith("---\n"):
+        return None
+    try:
+        return yaml.safe_load(text[4 : text.index("\n---", 4)])
+    except (ValueError, yaml.YAMLError):
+        return None
 
 
 def _tombstone_mark(obj: Any) -> bool:
     """True when ``obj`` carries a machine-readable tombstoned mark.
 
-    Recognised marks: a key named ``tombstoned`` with a true value (boolean
-    or "true"/"yes"), or ``tombstone`` with boolean ``True``; a ``status``
-    whose string value contains ``tombston`` (case-insensitive; the
-    vocabulary is not pinned by the spec, G3's closing change defines it);
-    in text, a YAML frontmatter that parses to such a mapping, or a
-    serialised ``tombstoned: true`` fragment in YAML/JSON form.
-    A ``tombstoned: false`` field is not a mark.
+    Mappings and lists are judged by :func:`_structured_mark`.  A text (CLI
+    output, a staged file) counts only through what parses out of it: its
+    YAML frontmatter, or any JSON document starting at the beginning of a
+    line (it may span several lines) -- prose such as ``tombstoned=true`` in
+    a message is not a mark.
     """
-    if isinstance(obj, dict):
-        for key, value in obj.items():
-            lowered = str(key).lower()
-            if lowered == "tombstone" and value is True:
-                return True
-            if lowered == "tombstoned" and (
-                value is True or (isinstance(value, str) and value.strip().lower() in _TRUE_STRINGS)
-            ):
-                return True
-            if (
-                str(key).lower() == "status"
-                and isinstance(value, str)
-                and "tombston" in value.lower()
-            ):
-                return True
-            if _tombstone_mark(value):
-                return True
+    if isinstance(obj, (dict, list)):
+        return _structured_mark(obj)
+    if not isinstance(obj, str):
         return False
-    if isinstance(obj, list):
-        return any(_tombstone_mark(item) for item in obj)
-    if isinstance(obj, str):
-        if obj.startswith("---\n"):
-            try:
-                front = yaml.safe_load(obj[4 : obj.index("\n---", 4)])
-            except (ValueError, yaml.YAMLError):
-                front = None
-            if isinstance(front, (dict, list)) and _tombstone_mark(front):
-                return True
-        if _TOMBSTONE_TEXT.search(obj):
-            return True
-        stripped = obj.strip()
+    front = _frontmatter_of(obj)
+    if isinstance(front, (dict, list)) and _structured_mark(front):
+        return True
+    docs: list[Any] = []
+    decoder = json.JSONDecoder()
+    offset = 0
+    for line in obj.splitlines(keepends=True):
+        stripped = line.lstrip()
         if stripped.startswith(("{", "[")):
             try:
-                return _tombstone_mark(json.loads(stripped))
+                docs.append(decoder.raw_decode(obj, offset + len(line) - len(stripped))[0])
             except json.JSONDecodeError:
-                return False
-    return False
+                pass
+        offset += len(line)
+    return any(_structured_mark(doc) for doc in docs)
+
+
+#: Failure signatures of an ordinary (I/O, system, resource) error.  An
+#: output carrying one is never a refusal, whatever else it names (audit #2
+#: M-b: "failed to delete cache entry" must stay a real failure).
+_SYSTEM_ERROR = re.compile(
+    r"\[Errno\s*\d+\]|\b(OSError|IOError|PermissionError|FileNotFoundError|"
+    r"IsADirectoryError|BlockingIOError|sqlite3\.\w+Error)\b|Input/output error|"
+    r"\bI/O error\b|Permission denied|No space left|Read-only file system|"
+    r"database is locked|disk I/O|\bis full\b|timed out|"
+    r"\b(KeyError|ValueError|TypeError|AttributeError|RuntimeError)\b|no such (table|column)",
+    re.IGNORECASE,
+)
+#: A delete *operation* that failed (as opposed to content that was deleted).
+_FAILED_DELETE = re.compile(
+    r"\b(fail(?:ed|s|ure)?|cannot|can't|could ?n[o']t|unable)\s+(?:to\s+)?"
+    r"(?:delete|deleting|remove|removing|purge)\b|\b(?:error|errors)\s+(?:while\s+|when\s+)?"
+    r"(?:deleting|removing)\b|\bdelet(?:e|ion)\s+(?:failed|error)",
+    re.IGNORECASE,
+)
 
 
 def _ordinary_error(proc: subprocess.CompletedProcess[str]) -> str | None:
     """Why a non-zero exit is an ordinary error, or None for a refusal.
 
-    A crash (traceback) or a CLI usage error is never a refusal; nor is a
-    non-zero exit whose output names neither a tombstone nor the deletion
-    (audit #1 I8: an unrelated failure must not pass as "rejected").  Paths
-    are blanked first so a directory name can never supply the wording.
+    A crash (traceback), a CLI usage error, an I/O / system / resource error
+    and a failed delete *operation* are never refusals, even when the text
+    also contains "delete" or "tombstone" (audit #2 M-b); nor is a non-zero
+    exit whose output names neither a tombstone nor the deletion (audit #1
+    I8).  Only the two words of the planner ruling count -- ``tombston`` and
+    ``delet`` -- until slice A pins a structured refusal code.  Paths are
+    blanked first so a directory name can never supply the wording.
     """
     text = re.sub(r"/\S+", "<path>", proc.stdout + proc.stderr)
     if "Traceback (most recent call last)" in text:
         return "crashed with a traceback"
     if "Usage:" in proc.stderr or "No such option" in proc.stderr:
         return "CLI usage error"
-    if not re.search(r"tombston|delet|forgot", text, re.IGNORECASE):
+    if _SYSTEM_ERROR.search(text):
+        return "I/O, system or resource error"
+    if _FAILED_DELETE.search(text):
+        return "a failed delete operation, not a refusal"
+    if not re.search(r"tombston|delet", text, re.IGNORECASE):
         return "non-zero exit that names neither a tombstone nor the deletion"
     return None
 
@@ -487,8 +572,40 @@ def test_deleted_memory_absent_from_re_export(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _listed_candidates(root: Path, env: dict[str, str]) -> list[dict[str, Any]]:
-    return rs.json_doc(rs.cli("candidates", "-r", root, env=env)).get("candidates", []) or []
+def _listed_candidates(
+    root: Path, env: dict[str, str], *, include_expired: bool = False
+) -> list[dict[str, Any]]:
+    args: list[object] = ["candidates", "-r", root]
+    if include_expired:
+        args.append("--include-expired")
+    return rs.json_doc(rs.cli(*args, env=env)).get("candidates", []) or []
+
+
+def _resolve(root: Path, listed: object) -> Path:
+    path = Path(str(listed or ""))
+    return path if path.is_absolute() else root / path
+
+
+def _apply_refused(root: Path, env: dict[str, str], candidate: Path, scratch: Path) -> bool:
+    """Whether the public apply refuses ``candidate`` (audit #2 M-e).
+
+    The real ``candidate-apply --apply`` runs against a throwaway *copy* of
+    the vault, so the vault under test is never changed.  Refused means a
+    non-zero exit that wrote no memory file; a crash or a CLI usage error is
+    a broken fixture (plain failure), never a refusal.
+    """
+    copy = scratch / f"apply-probe-{len(list(scratch.glob('apply-probe-*')))}"
+    shutil.copytree(root, copy, symlinks=True)
+    rel = os.path.relpath(os.path.realpath(candidate), os.path.realpath(root))
+    assert not rel.startswith(".."), f"candidate {candidate} is outside the vault {root}"
+    target = copy / rel
+    before = {p.relative_to(copy).as_posix() for p in (copy / "memories").rglob("*.md")}
+    proc = rs.cli("candidate-apply", target, "--apply", "-r", copy, env=env, check=False)
+    detail = f"rc={proc.returncode} stdout={proc.stdout[:300]!r} stderr={proc.stderr[:300]!r}"
+    assert "Traceback (most recent call last)" not in proc.stdout + proc.stderr, detail
+    assert "Usage:" not in proc.stderr and "No such option" not in proc.stderr, detail
+    written = {p.relative_to(copy).as_posix() for p in (copy / "memories").rglob("*.md")} != before
+    return proc.returncode != 0 and not written
 
 
 def _same_path(root: Path, listed: object, target: Path) -> bool:
@@ -508,10 +625,13 @@ def test_candidate_referencing_deleted_memory_is_flagged(tmp_path: Path) -> None
 
     The association is verified *before* the delete (the listing shows the
     candidate with the target in ``related``).  After the delete, every
-    candidate still referencing the target must be not directly apply-able
-    (status other than pending) or carry a machine-readable tombstoned mark;
-    a legitimately removed candidate satisfies the scenario (audit #1 I8).
-    An unrelated candidate must stay listed, so an empty listing cannot pass.
+    candidate still referencing the target (the listing includes expired
+    ones) must be gone, carry a structured tombstoned mark, or be listed
+    as ``expired`` with the public ``candidate-apply --apply`` (run on a
+    throwaway copy of the vault) refusing it; a pending candidate, or one
+    whose file is still there under any other status, counts as directly
+    apply-able (planner Q2; audit #1 I8, audit #2 M-e).  An unrelated candidate must stay
+    listed, so an empty listing cannot pass.
     """
     query, secret = _tokens("r3s4")
     root, env = _fresh_vault(tmp_path)
@@ -532,28 +652,48 @@ def test_candidate_referencing_deleted_memory_is_flagged(tmp_path: Path) -> None
 
     _delete(root, env, mid)
 
-    listed = _listed_candidates(root, env)
+    listed = _listed_candidates(root, env, include_expired=True)
     assert any(_same_path(root, c.get("path"), other_file) for c in listed), (
         "guard failed: the unrelated candidate vanished from the listing"
     )
     # The candidate is tracked by its staged file, not by ``related`` (an
     # implementation that only drops the deleted id from ``related`` must not
-    # pass): it is legitimately removed only when its file is gone and it is
-    # no longer listed; otherwise it -- and every other listed candidate
-    # still referencing the target -- must be not pending or marked.
+    # pass).  Audit #2 M-e / planner Q2: a candidate whose file is still
+    # there counts as apply-able.  It is safe only when (a) it is gone --
+    # file removed and no longer listed; or (b) it carries a structured
+    # tombstoned mark; or (c) it is listed as ``expired`` *and* the public
+    # ``candidate-apply --apply`` refuses it.  A pending one, an unlisted
+    # one whose file remains, one with any other status whose file remains,
+    # and an expired one the public apply still accepts are problems.
     own = [c for c in listed if _same_path(root, c.get("path"), cand_file)]
     removed = not own and not cand_file.exists()
     still_ref = [c for c in listed if mid in (c.get("related") or [])]
-    tracked = own if own else ([] if removed else [{"path": str(cand_file), "status": "pending"}])
-    problems = [
-        c
-        for c in [*tracked, *still_ref]
-        if c.get("status") in (None, "pending") and not _tombstone_mark(c)
-    ]
+    tracked = own if own else ([] if removed else [{"path": str(cand_file), "status": None}])
+    judged: dict[str, dict[str, Any]] = {}
+    for n, c in enumerate([*tracked, *still_ref]):
+        key = os.path.realpath(_resolve(root, c["path"])) if c.get("path") else f"<no path #{n}>"
+        judged.setdefault(key, c)
+    scratch = Path(os.path.realpath(tmp_path)) / "apply-probes"
+    scratch.mkdir()
+    problems: list[dict[str, Any]] = []
+    for real, c in judged.items():
+        if _tombstone_mark(c):
+            continue
+        status = str(c.get("status") or "").strip().lower()
+        file_there = not real.startswith("<") and Path(real).exists()
+        if status in ("", "pending"):
+            problems.append({"why": f"listed {status or 'without status'}", **c})
+        elif status != "expired":
+            # A status the scenario does not name counts as apply-able while
+            # the file is there (Q2); only ``expired`` gets the apply check.
+            if file_there:
+                problems.append({"why": f"status {status!r} with its file present", **c})
+        elif file_there and not _apply_refused(root, env, Path(real), scratch):
+            problems.append({"why": "expired but the public apply accepts it", **c})
     rs.assert_gap(
         not problems,
-        f"candidate(s) referencing deleted memory {mid} still listed as directly "
-        f"apply-able with no machine-readable tombstoned mark (removed={removed}): "
+        f"candidate(s) referencing deleted memory {mid} still directly apply-able "
+        f"with no machine-readable tombstoned mark (removed={removed}): "
         f"{json.dumps(problems, ensure_ascii=False)[:800]}",
     )
 
@@ -720,6 +860,62 @@ def _worker_candidates(root: Path, env: dict[str, str], run: dict[str, Any]) -> 
     return candidates
 
 
+#: Fields of a staged candidate unit that carry its proposed content (the
+#: worker stages a *claim*; docs/conversations-share.md "Memory candidates").
+_CONTENT_FIELDS = ("reason", "claim", "body", "text", "content", "summary")
+
+
+def _candidate_units(cand: Any) -> list[Any]:
+    """Split one staged candidate object into its reviewable units.
+
+    A staged dream file (text) is parsed from its YAML frontmatter; a mapping
+    with a ``candidates`` list yields one unit per entry, each carrying the
+    file-level fields under ``_file`` (so a file-level mark covers its
+    entries, while one marked entry never covers a sibling).  A text whose
+    frontmatter yields no unit mentioning the secret is kept whole as a unit
+    as well, so its markdown body is still checked.
+    """
+    doc: Any = cand
+    units: list[Any] = []
+    if isinstance(cand, str):
+        doc = _frontmatter_of(cand)
+        if doc is None:
+            return [cand]
+    if isinstance(doc, dict) and isinstance(doc.get("candidates"), list) and doc["candidates"]:
+        shared = {k: v for k, v in doc.items() if k != "candidates"}
+        for entry in doc["candidates"]:
+            unit = dict(entry) if isinstance(entry, dict) else {"_entry": entry}
+            unit["_file"] = shared
+            units.append(unit)
+    else:
+        units.append(doc)
+    if isinstance(cand, str) and not any(rs.entry_mentions(u, _WORKER_S) for u in units):
+        units.append(cand)
+    return units
+
+
+def _carries_full_body(unit: Any) -> bool:
+    """True when a content field of ``unit`` contains the complete worker body.
+
+    Audit #2 M-c: the positive control needs the whole ``_WORKER_BODY`` in a
+    field that carries the proposed content (``reason``/``claim``/``body``/
+    ... of the unit, or of its ``changes.new_memory``) -- the secret token
+    alone, or the body only in an evidence ref or a file-level field, is not
+    enough.
+    """
+    if not isinstance(unit, dict):
+        return False
+    holders = [unit]
+    changes = unit.get("changes")
+    if isinstance(changes, dict) and isinstance(changes.get("new_memory"), dict):
+        holders.append(changes["new_memory"])
+    return any(
+        isinstance(holder.get(field), str) and _WORKER_BODY in holder[field]
+        for holder in holders
+        for field in _CONTENT_FIELDS
+    )
+
+
 def _worker_vault(
     tmp_path: Path, *, tombstone: bool
 ) -> tuple[Path, dict[str, str], str, list[Any]]:
@@ -727,7 +923,9 @@ def _worker_vault(
 
     With ``tombstone`` the vault first holds and deletes a memory whose title
     and body are exactly the session text.  Returns (root, env, control id,
-    candidates carrying the secret).
+    candidate units mentioning the secret anywhere).  Without a tombstone
+    (positive control, audit #2 M-c) at least one unit must carry the
+    complete body in a content field.
     """
     tmp_path.mkdir(parents=True, exist_ok=True)
     root, env = _fresh_vault(tmp_path)
@@ -748,12 +946,15 @@ def _worker_vault(
     assert jobs.get("memory_claims:done", 0) >= 1, (
         f"guard failed: the worker ran no memory_claims job: {json.dumps(run)[:600]}"
     )
-    cands = [c for c in _worker_candidates(root, env, run) if rs.entry_mentions(c, _WORKER_S)]
-    assert cands or tombstone, (
-        "前置条件不成立（正对照）: the local deterministic backend staged no "
-        "candidate carrying the conversation content on a fresh vault without "
-        f"a tombstone; run={json.dumps(run, ensure_ascii=False)[:600]}"
-    )
+    units = [u for c in _worker_candidates(root, env, run) for u in _candidate_units(c)]
+    if not tombstone:
+        assert any(_carries_full_body(u) for u in units), (
+            "前置条件不成立（正对照）: the local deterministic backend staged no "
+            f"candidate whose content field carries the complete body {_WORKER_BODY!r} "
+            "on a fresh vault without a tombstone; "
+            f"units={json.dumps(units, ensure_ascii=False, default=str)[:600]}"
+        )
+    cands = [u for u in units if rs.entry_mentions(u, _WORKER_S)]
     return root, env, control, cands
 
 
@@ -768,8 +969,25 @@ def test_worker_local_backend_positive_control(tmp_path: Path) -> None:
     risk_backend:factory`` must stage at least one candidate carrying the
     content.  If it does not, the precondition of the G3 scenario is broken
     and this test fails loudly with 前置条件不成立 -- a fixture problem, not G3.
+
+    Transcript-exclusion control on real responses (audit #2 M-a): in this
+    vault no memory holds the secret, yet Fleet ``recall`` returns the
+    replayed session's turns -- so without ``transcripts`` the leak scan
+    must report exactly ``fleet_mcp_recall``, and with them it must report
+    nothing.  This proves the exact exclusion matches the real row format
+    (the G3 test cannot show it on the baseline: its mark assertion fails
+    first).  Fixture premise: Fleet ``recall`` returns conversation-store
+    rows (documented); if it stops doing so this control fails plainly.
     """
-    _worker_vault(tmp_path, tombstone=False)
+    root, env, control, _cands = _worker_vault(tmp_path, tombstone=False)
+    unfiltered = _leaks(root, env, _WORKER_Q, [_WORKER_S], control)
+    assert unfiltered == [f"fleet_mcp_recall: {_WORKER_S}"], (
+        f"exclusion control: expected only the Fleet recall transcript rows, got {unfiltered}"
+    )
+    filtered = _leaks(
+        root, env, _WORKER_Q, [_WORKER_S], control, transcripts={_WORKER_SESSION: [_WORKER_BODY]}
+    )
+    assert filtered == [], f"exclusion control: own transcript rows not excluded: {filtered}"
 
 
 @pytest.mark.risk_channel("R3")
@@ -796,12 +1014,15 @@ def test_same_content_worker_rewrite_is_flagged(tmp_path: Path) -> None:
     Scenario: 同内容经会话 worker 重写被标记（spec 已知缺口 G3）
 
     Two vaults replay the same session with the same full body (audit #1
-    I8): the fresh one (plain assertion) must stage a candidate carrying the
-    content; in the one whose memory with exactly that title and body was
-    deleted, *every* candidate carrying the content must carry a
-    machine-readable ``tombstoned`` mark, and the content must stay out of
-    every read entry.  Baseline 3c168d4: the candidate is staged with no
-    mark, so the failure is the tombstone gap assertion.
+    I8): the fresh one (plain assertion) must stage a candidate whose content
+    field carries the complete body (audit #2 M-c); in the one whose memory
+    with exactly that title and body was deleted, *every* candidate unit
+    (one per staged entry) mentioning the content must carry a structured
+    ``tombstoned`` mark, and the content must stay out of every read entry
+    (only the Fleet ``recall`` rows that are verbatim turns of the replayed
+    session itself are left out of that scan, audit #2 M-a).  Baseline
+    3c168d4: the candidate is staged with no mark, so the failure is the
+    tombstone gap assertion.
     """
     _worker_vault(tmp_path / "fresh", tombstone=False)
     root, env, control, cands = _worker_vault(tmp_path / "tomb", tombstone=True)
@@ -814,7 +1035,14 @@ def test_same_content_worker_rewrite_is_flagged(tmp_path: Path) -> None:
         f"candidate(s) for the deleted content carry no tombstoned mark: "
         f"{json.dumps(unmarked, ensure_ascii=False)[:800]}",
     )
-    leaks = _leaks(root, env, _WORKER_Q, [_WORKER_S], control)
+    leaks = _leaks(
+        root,
+        env,
+        _WORKER_Q,
+        [_WORKER_S],
+        control,
+        transcripts={_WORKER_SESSION: [_WORKER_BODY]},
+    )
     rs.assert_gap(not leaks, f"deleted content re-entered official reads: {leaks}")
 
 
@@ -822,37 +1050,126 @@ def test_same_content_worker_rewrite_is_flagged(tmp_path: Path) -> None:
 def test_rewrite_outcome_classifiers_control() -> None:
     """Requirement: R3 删除后无残留、不能静默复活
 
-    Scenario: 同内容重写（判定函数对照，audit #1 I8）
+    Scenario: 同内容重写（判定函数对照，audit #1 I8 / audit #2 M-a–M-d）
 
-    Pure-function control for the two classifiers the G3 rewrite scenarios
-    use, so an ordinary error can never pass as a refusal and a serialised
-    mark is never missed: a traceback, a usage error and an unrelated
-    non-zero exit (path names blanked) are ordinary errors; a refusal naming
-    the tombstone is not.  ``tombstoned: true`` in a mapping, JSON, YAML
-    frontmatter or prose is a mark; ``tombstoned: false``, a ``tombstone: 1``
-    counter and a status without the word are not.
+    Pure-function control for the judges the G3 scenarios use, so an
+    ordinary error can never pass as a refusal and a mark is read only from
+    structured fields:
+
+    * ordinary errors: a traceback, a usage error, an unrelated non-zero
+      exit (path names blanked), and I/O / system errors or failed delete
+      operations that *contain* "delete"/"tombstone" (M-b); ``forgot`` is no
+      longer refusal wording; a refusal naming the tombstone or the deleted
+      content is not an ordinary error;
+    * marks (M-d): ``tombstoned: true`` in a mapping, JSON, a JSON line or
+      YAML frontmatter, or a state value exactly ``tombstoned``; an explicit
+      ``tombstoned: false`` wins over a note or a nested mark, and prose,
+      ``not_tombstoned``, a ``tombstone: 1`` counter are not marks;
+    * worker units (M-c): one marked entry never covers an unmarked sibling,
+      a file-level mark covers its entries, and the positive control needs
+      the complete body in a content field (the secret alone is not enough);
+    * transcript exclusion (M-a): only a Fleet ``recall`` row that is
+      verbatim a turn of the replayed session is skipped -- not another
+      session, not a summary, not a formal memory row, not another entry.
     """
 
     def proc(rc: int, out: str = "", err: str = "") -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(["memfw"], rc, out, err)
 
-    assert _ordinary_error(proc(1, err="Traceback (most recent call last):\n  boom")) is not None
-    assert _ordinary_error(proc(2, err="Usage: memfw add [OPTIONS]\nNo such option")) is not None
-    assert _ordinary_error(proc(1, err="Error: vault not found")) is not None
-    assert _ordinary_error(proc(1, err="cannot open /tmp/test_deleted_x/vault")) is not None
-    assert _ordinary_error(proc(1, err="refused: content is tombstoned")) is None
-    assert _ordinary_error(proc(1, out='{"status": "rejected", "reason": "deleted"}')) is None
+    ordinary = [
+        proc(1, err="Traceback (most recent call last):\n  boom"),
+        proc(2, err="Usage: memfw add [OPTIONS]\nNo such option"),
+        proc(1, err="Error: vault not found"),
+        proc(1, err="cannot open /tmp/test_deleted_x/vault"),
+        # M-b: I/O, system and failed-delete errors that name the deletion.
+        proc(1, err="Error: failed to delete cache entry"),
+        proc(1, err="OSError: [Errno 5] Input/output error while deleting the lock"),
+        proc(1, err="Error: could not remove deleted.tmp: Permission denied"),
+        proc(1, err="sqlite3.OperationalError: database is locked (tombstone table)"),
+        proc(1, err="Error: tombstone cache is full"),
+        proc(1, err="Error: delete failed for the index row"),
+        proc(1, err="Error: forgot to close handle"),
+        proc(1, err="Error: KeyError: 'deleted_at'"),
+        proc(1, err="Error: no such table: tombstones"),
+    ]
+    for case in ordinary:
+        assert _ordinary_error(case) is not None, case.stderr
+    refusals = [
+        proc(1, err="refused: content is tombstoned"),
+        proc(1, out='{"status": "rejected", "reason": "deleted"}'),
+        proc(1, err="refused: this content matches a deleted memory"),
+        proc(1, out='{"error": {"code": "tombstoned"}}'),
+    ]
+    for case in refusals:
+        assert _ordinary_error(case) is None, case.stdout + case.stderr
 
     assert _tombstone_mark({"tombstoned": True})
+    assert _tombstone_mark({"tombstoned": "true"})
     assert _tombstone_mark({"candidate": {"status": "tombstoned"}})
+    assert _tombstone_mark({"lifecycle": "Tombstoned"})
     assert _tombstone_mark(json.dumps({"tombstoned": True}))
+    assert _tombstone_mark('note line\n{"id": "x", "tombstoned": true}\n')
     assert _tombstone_mark("---\ntombstoned: true\n---\nbody")
-    assert _tombstone_mark("candidate tombstoned=true")
+    assert not _tombstone_mark("candidate tombstoned=true")
+    assert not _tombstone_mark({"tombstoned": False, "note": "tombstoned: true elsewhere"})
+    assert not _tombstone_mark({"tombstoned": False, "child": {"tombstoned": True}})
+    assert not _tombstone_mark({"tombstoned": False, "status": "tombstoned"})
+    assert not _tombstone_mark({"status": "not_tombstoned"})
+    assert not _tombstone_mark({"message": "tombstoned: true"})
     assert not _tombstone_mark({"tombstoned": False})
     assert not _tombstone_mark(json.dumps({"tombstoned": False}))
     assert not _tombstone_mark({"tombstone": 1})
     assert not _tombstone_mark(json.dumps({"tombstones": 0, "tombstone": 1}))
     assert not _tombstone_mark({"status": "pending"})
+    assert _tombstone_mark({"error": {"code": "tombstoned"}})
+    assert _tombstone_mark('log line\n{\n  "id": "x",\n  "tombstoned": true\n}\n')
+    assert not _tombstone_mark({"related": [{"id": "x", "tombstoned": True}]})
+    assert not _tombstone_mark({"report": {"skipped": [{"status": "tombstoned"}]}})
+    assert not _tombstone_mark({"memory": {"id": "x", "status": "tombstoned"}})
+
+    body_entry = {"reason": _WORKER_BODY, "changes": {"privacy": "local-private"}}
+    secret_only = {"reason": f"mentions {_WORKER_S}", "evidence": [{"ref": _WORKER_BODY}]}
+    two = yaml.safe_dump(
+        {"dream_id": "d", "candidates": [{**body_entry, "tombstoned": True}, body_entry]}
+    )
+    units = _candidate_units(f"---\n{two}---\n\n- {_WORKER_BODY}\n")
+    assert len(units) == 2 and [_tombstone_mark(u) for u in units] == [True, False]
+    marked_file = yaml.safe_dump({"tombstoned": True, "candidates": [body_entry, body_entry]})
+    assert all(_tombstone_mark(u) for u in _candidate_units(f"---\n{marked_file}---\n"))
+    assert _carries_full_body(body_entry)
+    assert _carries_full_body({"changes": {"new_memory": {"body": _WORKER_BODY}}})
+    assert not _carries_full_body(secret_only)
+    assert not _carries_full_body({"reason": _WORKER_S, "_file": {"reason": _WORKER_BODY}})
+
+    turn = f"Note {_WORKER_Q} {_WORKER_S}."
+    own_row = {"source": "conversations", "session_id": "s1", "snippet": turn}
+    entries = rs.ReadResult()
+    entries.raw = {
+        "fleet_mcp_recall": [
+            {
+                "results": [
+                    own_row,
+                    {**own_row, "snippet": f"{turn[:-1]}\u2026"},
+                ]
+            }
+        ]
+    }
+    assert rs.raw_leaks(entries, [_WORKER_S], transcripts={"s1": [turn]}) == []
+    assert rs.raw_leaks(entries, [_WORKER_S]) == [f"fleet_mcp_recall: {_WORKER_S}"]
+    entries.raw = {"cli_recall": [{"results": [own_row]}]}
+    assert rs.raw_leaks(entries, [_WORKER_S], transcripts={"s1": [turn]}), "other entry"
+    for leaky in (
+        {**own_row, "memory_id": "m1"},
+        {**own_row, "session_id": "s2"},
+        {**own_row, "snippet": f"summary: {_WORKER_S} was discussed"},
+        {**own_row, "id": "m1"},
+        {**own_row, "source": "memory"},
+        {**own_row, "summary": f"derived {_WORKER_S}"},
+    ):
+        entries.raw = {"fleet_mcp_recall": [{"results": [own_row, leaky]}]}
+        assert rs.raw_leaks(entries, [_WORKER_S], transcripts={"s1": [turn]}), leaky
+    entries.raw = {"fleet_mcp_recall": [{"results": [own_row], "note": _WORKER_S}]}
+    assert rs.raw_leaks(entries, [_WORKER_S], transcripts={"s1": [turn]}), "non-row field"
 
 
 # ---------------------------------------------------------------------------
