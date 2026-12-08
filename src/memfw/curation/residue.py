@@ -301,12 +301,16 @@ def _count_rows(path: Path, queries: dict[str, tuple[str, str, tuple[Any, ...]]]
     return check
 
 
-def _index_current(path: Path, memory_id: str) -> bool | None:
+def _index_current(path: Path, memory_id: str, *, strict: bool = False) -> bool | None:
     """Whether the index lists ``memory_id`` as current (no ``valid_to``/``superseded_by``).
 
     ``None`` when that cannot be told: the store is unreadable, or it has no
     ``memory_temporal`` row for the id. Callers that found rows for the id
     treat ``None`` as residue (fail closed).
+
+    With ``strict`` (cascade switch on) the read goes through
+    :mod:`memfw.storage.derived_read` and a failed read raises (the caller
+    maps it to its reason code) instead of returning ``None``.
     """
 
     def read(connection: sqlite3.Connection) -> tuple[Any, ...] | None:
@@ -317,10 +321,17 @@ def _index_current(path: Path, memory_id: str) -> bool | None:
         ).fetchone()
         return tuple(row) if row is not None else None
 
-    try:
-        row = _read_stable(path, read)
-    except (sqlite3.Error, OSError):
-        return None
+    if strict:
+        with derived_read.guard():
+            if not derived_read.regular_file(path):
+                raise derived_read.Unverified(derived_read.REASON_OS_ERROR)
+            derived_read.sqlite_check(path)
+            row = _read_stable(path, read)
+    else:
+        try:
+            row = _read_stable(path, read)
+        except (sqlite3.Error, OSError):
+            return None
     if row is None:
         return None
     return not (str(row[0] or "") or str(row[1] or ""))
@@ -947,7 +958,7 @@ def _cascade_checks(
         lambda: _strict_rows(repository.index_path, _INDEX_QUERIES(memory_id), store="index"),
     )
     if index.error is None:
-        _index_verdict(index, repository, memory_id, state)
+        _index_verdict(index, repository, memory_id, state, strict=True)
     checks.append(index)
 
     checks.extend(
@@ -1117,13 +1128,22 @@ def _INDEX_QUERIES(memory_id: str) -> dict[str, tuple[str, str, tuple[Any, ...]]
     }
 
 
-def _index_verdict(index: StoreCheck, repository: Repository, memory_id: str, state: str) -> None:
+def _index_verdict(
+    index: StoreCheck, repository: Repository, memory_id: str, state: str, *, strict: bool = False
+) -> None:
     if not (index.present and index.error is None):
         return
     if state in ("deleted", "absent"):
         index.residue = any(index.rows.values())
     elif state == "closed" and any(index.rows.values()):
-        current = _index_current(repository.index_path, memory_id)
+        try:
+            current = _index_current(repository.index_path, memory_id, strict=strict)
+        except Exception as exc:  # noqa: BLE001 - strict only: a failed read, with its reason
+            # Audit g3-r4 M-8: the read failed closed but said nothing of why.
+            _content_failed(index, exc)
+            index.residue = True
+            index.detail = "index state of the memory is unknown"
+            return
         if current is None:
             # Rows name the id but whether they list it as current cannot
             # be told: fail closed.

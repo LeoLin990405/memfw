@@ -319,3 +319,33 @@ def test_registry_kept_aside_twice_in_the_same_instant(
         registry.name + ".corrupt-20261208T000000000000Z",
         registry.name + ".corrupt-20261208T000000000000Z-1",
     }
+
+
+def test_index_state_read_failure_carries_a_reason(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M-8: the closed-memory index read failed closed but said nothing of why."""
+
+    from memfw.curation import residue as residue_module
+
+    repository = _vault(tmp_path)
+    path = repository.memories_dir / f"{TARGET}.md"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text.replace("---\n", "---\nvalid_to: '2026-11-07T00:00:00+00:00'\n", 1), encoding="utf-8"
+    )
+    real = residue_module._read_stable
+    calls = {"n": 0}
+
+    def flaky(path, read):  # type: ignore[no-untyped-def]
+        calls["n"] += 1
+        if calls["n"] > 1 and Path(path) == repository.index_path:
+            raise PermissionError(13, "denied")
+        return real(path, read)
+
+    monkeypatch.setattr(residue_module, "_read_stable", flaky)
+    report = residue_module.projection_residue(repository.root, TARGET, home=home)
+    assert report["state"] == "closed"
+    (index,) = [c for c in report["checks"] if c["store"] == "index"]
+    assert index["residue"] is True and index["reason"] == "permission_denied", index
+    assert index["detail"] == "index state of the memory is unknown"
