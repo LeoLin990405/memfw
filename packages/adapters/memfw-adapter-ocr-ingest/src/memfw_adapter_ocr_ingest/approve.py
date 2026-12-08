@@ -1162,20 +1162,31 @@ def _recover_interrupted_publish(
 
     cand_privacy: str | None = None
     cand_supersedes: str | None = None
+    # A kill inside the post-commit rmtree leaves a half-removed candidate
+    # directory; that must not block finishing a committed publish (r3, M-d).
+    # The error is raised below unless the ledger shows the commit.
+    cand_unreadable: OcrIngestError | None = None
     if cand_dir_fd >= 0:
-        raw_note_bytes, cand_privacy, title, source_sha256, cand_supersedes = (
-            _read_and_validate_candidate(cand_dir_fd, cid)
-        )
-        expected_rel = note_rel_path(dest_segments, make_slug(title, cid))
-        if (
-            expected_rel != rel
-            or hashlib.sha256(raw_note_bytes).hexdigest() != marker.note_sha256
-            or hashlib.sha256(_render_sidecar(rel, cand_privacy)).hexdigest()
-            != marker.sidecar_sha256
-            or source_sha256 != marker.source_sha256
-            or (marker.privacy is not None and marker.privacy != cand_privacy)
-        ):
-            raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+        try:
+            raw_note_bytes, read_privacy, title, source_sha256, cand_supersedes = (
+                _read_and_validate_candidate(cand_dir_fd, cid)
+            )
+        except OcrIngestError as exc:
+            if exc.code not in (INVALID_CANDIDATE, UNSAFE_CANDIDATE):
+                raise
+            cand_unreadable = exc
+        else:
+            cand_privacy = read_privacy
+            expected_rel = note_rel_path(dest_segments, make_slug(title, cid))
+            if (
+                expected_rel != rel
+                or hashlib.sha256(raw_note_bytes).hexdigest() != marker.note_sha256
+                or hashlib.sha256(_render_sidecar(rel, read_privacy)).hexdigest()
+                != marker.sidecar_sha256
+                or source_sha256 != marker.source_sha256
+                or (marker.privacy is not None and marker.privacy != read_privacy)
+            ):
+                raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
 
     ledger = read_ledger(candidates_path)
     if marker.ledger_count_before > len(ledger):
@@ -1190,6 +1201,8 @@ def _recover_interrupted_publish(
         and rec.get("source_sha256") == marker.source_sha256
         for rec in ledger[marker.ledger_count_before :]
     )
+    if cand_unreadable is not None and not committed:
+        raise cand_unreadable
 
     rec_dest_fd = _verify_existing_dest_prefix(notes_root_fd, dest_segments, error_code=UNSAFE_DEST)
     rec_meta_fd: int | None = None

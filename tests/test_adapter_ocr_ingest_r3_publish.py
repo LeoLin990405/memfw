@@ -411,3 +411,60 @@ def test_mj_reject_rechecks_marker_under_the_lock(
     assert (w.cands / cid / "note.md").is_file()
     assert not (w.cands / "_trash").exists()
     assert not (w.cands / "ledger.jsonl").exists()
+
+
+# ---------------------------------------------------------------------------
+# M-d: a kill inside the post-commit candidate rmtree does not wedge approve.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_md_kill_mid_candidate_rmtree_then_retry_finishes(tmp_path: Path, existing: bool) -> None:
+    w = W3(tmp_path)
+    if existing:
+        cid = w.stage(source_sha=SRC_X3, body=BODY_A, privacy="public")
+        r = w.approve3(cid)
+        assert r.returncode == 0, r.stderr
+        rel = str(json.loads(r.stdout)["path"])
+        w.stage(source_sha=SRC_X3, body=BODY_B, privacy="local-private", supersedes=rel)
+        want = "local-private"
+    else:
+        cid = w.stage(source_sha=SRC_X3, body=BODY_B, privacy="public")
+        rel = w.rel("Synthetic Replace Note", cid)
+        want = "public"
+    n_before = len(w.approved())
+
+    r = w.approve3(cid, R3_KILL_MID_RMTREE="1")
+    assert r.returncode == 137, r.stderr
+    assert len(w.approved()) == n_before + 1  # committed
+    assert (w.cands / cid).is_dir() and not (w.cands / cid / "note.md").exists()
+
+    before = _snap(tmp_path)
+    rj = w.reject(cid)
+    assert (rj.returncode, rj.stderr) == (1, "error: publish_in_progress\n")
+    assert _snap(tmp_path) == before
+
+    r = w.approve3(cid)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out["status"] == "approved" and out["privacy"] == want
+    assert (out.get("replaces") == rel) is existing
+    assert len(w.approved()) == n_before + 1  # no second record
+    assert not (w.cands / cid).exists()
+    assert w.residue() == []
+    assert w.catalog_privacy(rel) == want
+    assert w.list().stderr == ""
+
+
+def test_md_unreadable_candidate_before_commit_still_stops(tmp_path: Path) -> None:
+    """Only a committed publish tolerates a broken candidate directory."""
+
+    w = W3(tmp_path)
+    cid = w.stage(source_sha=SRC_X3, body=BODY_A, privacy="public")
+    assert w.approve3(cid, R3_KILL_STAGE="after_backup").returncode == 137
+    (w.cands / cid / "note.md").unlink()
+    before = _snap(tmp_path)
+    r = w.approve3(cid)
+    assert (r.returncode, r.stderr) == (1, "error: invalid_candidate\n")
+    assert _snap(tmp_path) == before
+
