@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -4359,12 +4360,14 @@ class _StatusCommand(TyperCommand):
             if not full_contract:
                 # Not an overview invocation: Click renders it as in v0.8.0,
                 # whose "Possible options" hint could not name overview-only
-                # options (``--bogus`` would now suggest ``--runs``).
-                possibilities = getattr(exc, "possibilities", None)
-                if possibilities:
-                    exc.possibilities = [  # type: ignore[attr-defined]
-                        name for name in possibilities if name not in _STATUS_FULL_OPTIONS
-                    ]
+                # options. Click keeps its three closest long options, so the
+                # hint is recomputed over the long options without them
+                # (filtering Click's three would drop ``--help`` for ``--po``).
+                option_name = getattr(exc, "option_name", None)
+                if isinstance(option_name, str) and getattr(exc, "possibilities", None):
+                    exc.possibilities = difflib.get_close_matches(  # type: ignore[attr-defined]
+                        option_name, _status_v080_long_options(self.get_params(ctx))
+                    )
                 raise
             name = exc.param.name if isinstance(exc, typer.BadParameter) and exc.param else None
             codes = {
@@ -4373,6 +4376,23 @@ class _StatusCommand(TyperCommand):
             }
             code = codes.get(name or "", "invalid_status_arguments")
             _status_argument_error(code)
+
+
+def _status_v080_long_options(params: list[Any]) -> list[str]:
+    """Long option names Click would match, minus the overview-only ones."""
+
+    names: list[str] = []
+    for param in params:
+        if getattr(param, "param_type_name", None) != "option":
+            continue
+        for name in (*param.opts, *param.secondary_opts):
+            # Click's parser: a one-character prefix with a one-character
+            # name is a short option; everything else is long.
+            prefix = name[:2] if name[1:2] == name[:1] else name[:1]
+            if (len(prefix) == 1 and len(name) - len(prefix) == 1) or name in _STATUS_FULL_OPTIONS:
+                continue
+            names.append(name)
+    return names
 
 
 def _check_status_number(option: str, value: str) -> None:

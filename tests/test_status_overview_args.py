@@ -51,6 +51,33 @@ V080_STDERR = {
         + "│ No such option: --jso (Possible options: --json)                             │\n"
         + _BOTTOM
     ),
+    # Audit r5 I-2: removing overview-only names after Click chose its three
+    # closest matches dropped ``--help`` here; v0.8.0's own matches stay.
+    "po": (
+        _USAGE + _TOP
+        + "│ No such option: --po (Possible options: --help, --json, --root)              │\n"
+        + _BOTTOM
+    ),
+    "pr": (
+        _USAGE + _TOP
+        + "│ No such option: --pr (Possible options: --help, --root)                      │\n"
+        + _BOTTOM
+    ),
+    "oe": (
+        _USAGE + _TOP
+        + "│ No such option: --oe (Possible options: --help, --json, --root)              │\n"
+        + _BOTTOM
+    ),
+    "prosn": (
+        _USAGE + _TOP
+        + "│ No such option: --prosn (Possible options: --json, --root)                   │\n"
+        + _BOTTOM
+    ),
+    "lrone": (
+        _USAGE + _TOP
+        + "│ No such option: --lrone (Possible options: --json, --root)                   │\n"
+        + _BOTTOM
+    ),
     # ``--full`` after ``--`` is an extra argument, not the overview contract.
     "dashdash_full": (
         _USAGE + _TOP
@@ -64,6 +91,11 @@ V080_ARGS = {
     "root_missing": ["--root"],
     "jso": ["--jso"],
     "dashdash_full": ["--", "--full"],
+    "po": ["--po"],
+    "pr": ["--pr"],
+    "oe": ["--oe"],
+    "prosn": ["--prosn"],
+    "lrone": ["--lrone"],
 }
 
 
