@@ -234,3 +234,70 @@ def test_ia_shrunken_ledger_stops_recovery(tmp_path: Path) -> None:
     r = w.approve3(cid)
     assert r.returncode == 1 and r.stderr == "error: publish_conflict\n", r.stderr
     assert _snap(tmp_path) == before
+
+
+# ---------------------------------------------------------------------------
+# M-c: an interrupted new publish never makes the whole catalog build fail.
+# ---------------------------------------------------------------------------
+
+SRC_NEW = "7c" * 32
+SRC_OTHER = "8d" * 32
+BODY_NEW = "\nSynthetic new note body for the r3 catalog check.\n"
+
+
+def _with_bystander(w: W3) -> str:
+    """An unrelated approved note: the catalog must keep listing it."""
+
+    cid = w.stage(source_sha=SRC_OTHER, body=BODY_NEW, privacy="public", title="Bystander")
+    r = w.approve3(cid)
+    assert r.returncode == 0, r.stderr
+    return str(json.loads(r.stdout)["path"])
+
+
+def _assert_catalog_builds(w: W3, rel: str, bystander: str, what: str) -> None:
+    assert w.catalog_privacy(bystander) == "public", f"{what}: catalog lost the bystander"
+    _assert_catalog_not_looser(w, rel, what)
+
+
+@pytest.mark.parametrize("privacy", ["public", "local-private"])
+@pytest.mark.parametrize("stage", PUBLISH_STAGES)
+def test_mc_new_publish_killed_catalog_still_builds(
+    tmp_path: Path, stage: str, privacy: str
+) -> None:
+    """Audit M-c: a kill between "sidecar installed" and "note linked" left an
+    orphan sidecar and ``unknown_note_sidecar`` for the whole vault."""
+
+    w = W3(tmp_path)
+    bystander = _with_bystander(w)
+    cid = w.stage(source_sha=SRC_NEW, body=BODY_NEW, privacy=privacy)
+    rel = w.rel("Synthetic Replace Note", cid)
+    assert w.approve3(cid, R3_KILL_STAGE=stage).returncode == 137
+    _assert_catalog_builds(w, rel, bystander, f"after kill at {stage}")
+    r = w.approve3(cid)
+    assert r.returncode == 0, r.stderr
+    assert w.catalog_privacy(rel) == privacy
+    assert len(w.approved()) == 2
+    assert w.residue() == []
+
+
+@pytest.mark.parametrize("rollback_stage", ["rollback_after_meta_removed", "rollback_after_note"])
+def test_mc_new_publish_undo_killed_catalog_still_builds(
+    tmp_path: Path, rollback_stage: str
+) -> None:
+    """Audit M-c: undoing a new publish removes the sidecar before the note, so a
+    kill during the undo never leaves a sidecar without its note."""
+
+    w = W3(tmp_path)
+    bystander = _with_bystander(w)
+    cid = w.stage(source_sha=SRC_NEW, body=BODY_NEW, privacy="public")
+    rel = w.rel("Synthetic Replace Note", cid)
+    assert w.approve3(cid, R3_KILL_STAGE="before_ledger").returncode == 137
+    # Now: new public note + final public sidecar, no ledger record.  A further
+    # interrupted approve undoes it (and is killed while undoing).
+    assert w.approve3(cid, R3_KILL_STAGE=rollback_stage).returncode == 137
+    _assert_catalog_builds(w, rel, bystander, f"after kill at {rollback_stage}")
+    r = w.approve3(cid)
+    assert r.returncode == 0, r.stderr
+    assert w.catalog_privacy(rel) == "public"
+    assert len(w.approved()) == 2
+    assert w.residue() == []

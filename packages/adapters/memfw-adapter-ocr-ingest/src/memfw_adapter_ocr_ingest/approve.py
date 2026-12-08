@@ -806,8 +806,19 @@ def _rollback_files(
     While the note is being put back the sidecar is first made ``local-private``
     (the interim sidecar), so at no instant does the catalog see a note under a
     looser privacy than the strictest of the old and new versions.
+
+    When neither file existed before (a new publish), the sidecar goes first and
+    the note second (r3, M-c): a note without a sidecar is catalogued as
+    ``local-private``, while a sidecar without its note makes the whole catalog
+    build fail with ``unknown_note_sidecar``.
     """
 
+    if undo_note and old_note_bytes is None and undo_meta and old_sidecar_bytes is None:
+        _unlink_strict(meta_dir_fd, sidecar_filename, error_code=UNSAFE_VAULT)
+        _maybe_fail_approve("rollback_after_meta_removed")
+        _unlink_strict(dest_dir_fd, note_filename, error_code=UNSAFE_DEST)
+        _maybe_fail_approve("rollback_after_note")
+        return
     if undo_note and meta_is_final:
         _install_bytes_atomically(
             meta_dir_fd,
@@ -1703,16 +1714,21 @@ def approve_candidate(
 
                         # Interim sidecar first: while the note changes, the catalog
                         # sees it as local-private, never looser than old or new.
-                        _install_bytes_atomically(
-                            meta_dir_fd,
-                            sidecar_filename,
-                            interim_sidecar_bytes,
-                            tmp_prefix=f".tmp-meta-{cid}-",
-                            error_code=UNSAFE_VAULT,
-                        )
-                        meta_stage = (
-                            "final" if interim_sidecar_bytes == sidecar_bytes else "interim"
-                        )
+                        # A brand-new target with no sidecar yet gets none until
+                        # the note is in place (r3, M-c): without a sidecar the
+                        # catalog already holds the note as local-private, and a
+                        # sidecar whose note is missing fails the whole catalog.
+                        if target_existed_before or old_sidecar_bytes is not None:
+                            _install_bytes_atomically(
+                                meta_dir_fd,
+                                sidecar_filename,
+                                interim_sidecar_bytes,
+                                tmp_prefix=f".tmp-meta-{cid}-",
+                                error_code=UNSAFE_VAULT,
+                            )
+                            meta_stage = (
+                                "final" if interim_sidecar_bytes == sidecar_bytes else "interim"
+                            )
 
                         _maybe_fail_approve("before_note_rename")
 
