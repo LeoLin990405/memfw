@@ -69,11 +69,13 @@ class ContextTools(GatewayBase):
         def request_snapshot() -> VaultYamlSnapshot:
             return self.runtime.vault_yaml_snapshot() if vault_yaml is None else vault_yaml
 
-        if not self.runtime.context_extended_enabled(vault_yaml=request_snapshot()):
-            # Closed state: v0.8.0/0.8.1 report an argument error before the
-            # caller identity check (a reserved, unpinned fleet client sees the
-            # same error text as before). The Runtime validates again; the
-            # result is the same.
+        options = self.runtime.options(vault_yaml=request_snapshot())
+        if not options.context_extended and not options.working_enabled:
+            # Closed state (extended and the working graph both off): v0.8.0/
+            # 0.8.1 report an argument error before the caller identity check
+            # (a reserved, unpinned fleet client sees the same error text as
+            # before). The Runtime validates again; the result is the same.
+            # With the working graph on, its own unpinned/reserved rules apply.
             version, _ = self.runtime.context_request(v, policy)
             self.runtime.context_slots_request(version, slots, read_snapshot=request_snapshot)
             self.runtime.context_if_version_request(version, if_version)
