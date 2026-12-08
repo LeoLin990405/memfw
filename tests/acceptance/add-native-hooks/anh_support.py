@@ -203,6 +203,40 @@ def _bin(name: str) -> Path:
 MEMFW_BIN = _bin("memfw")
 MCP_BIN = _bin("memfw-mcp")
 
+#: 0.8.2 integration (audit int082a): ``memfw hook capabilities`` and
+#: ``print-config`` need the separate ``memfw-adapter-agent-native`` wheel (not a
+#: workspace member, so a plain ``uv sync`` venv lacks it; see README). Without
+#: it they answer ``error: adapter_missing``. Tests that need it skip with this
+#: reason, decided only by whether the interpreter next to ``memfw`` can import
+#: the adapter; once it can, they run and fail as usual.
+AGENT_NATIVE_MISSING_REASON = (
+    "memfw-adapter-agent-native is not installed next to memfw (build the wheel "
+    "from packages/adapters/memfw-adapter-agent-native and install it, see README)"
+)
+
+
+def agent_native_adapter_missing() -> bool:
+    """Whether the ``memfw`` under test cannot import ``memfw_adapter_agent_native``."""
+    global _AGENT_NATIVE_MISSING
+    if _AGENT_NATIVE_MISSING is None:
+        python = MEMFW_BIN.with_name("python")
+        if not python.exists():
+            python = Path(sys.executable)
+        probe = subprocess.run(
+            [str(python), "-I", "-c",
+             "import importlib.util, sys; "
+             "sys.exit(0 if importlib.util.find_spec('memfw_adapter_agent_native') else 3)"],
+            capture_output=True, timeout=120, check=False,
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        )
+        if probe.returncode not in (0, 3):
+            raise RuntimeError(f"adapter probe failed: {probe.stderr!r}")
+        _AGENT_NATIVE_MISSING = probe.returncode == 3
+    return _AGENT_NATIVE_MISSING
+
+
+_AGENT_NATIVE_MISSING: bool | None = None
+
 
 def clean_env(
     *,

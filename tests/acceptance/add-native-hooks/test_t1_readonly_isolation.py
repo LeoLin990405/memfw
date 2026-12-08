@@ -146,6 +146,9 @@ def test_vault_fingerprint_unchanged(harness: Any) -> None:
     )
 
 
+@pytest.mark.skipif(
+    S.agent_native_adapter_missing(), reason=S.AGENT_NATIVE_MISSING_REASON
+)  # 0.8.2 integration (audit int082a): print-config/capabilities need the adapter wheel
 def test_agent_settings_untouched(harness: Any) -> None:
     """
     Requirement: 只读、不带凭证、不改设置

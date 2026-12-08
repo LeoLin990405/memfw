@@ -27,6 +27,12 @@ import anh_support as S
 import pytest
 from anh_fixtures import harness as harness  # noqa: F401  (pytest fixture by import)
 
+# 0.8.2 integration (audit int082a): print-config needs the separate agent-native
+# adapter wheel. Usage errors caught before the adapter loads still run without it.
+NEEDS_ADAPTER = pytest.mark.skipif(
+    S.agent_native_adapter_missing(), reason=S.AGENT_NATIVE_MISSING_REASON
+)
+
 #: The one stderr line of ``print-config`` for a ``verified: false`` agent.
 UNVERIFIED_NOTE = f"note: unverified capabilities ({S.VERIFY_NOTE_FRAGMENT})"
 
@@ -234,6 +240,7 @@ def _assert_printed_config_shape(proc: S.Proc) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("variant", ("default", "root", "memfw-bin"))
+@NEEDS_ADAPTER
 def test_claude_code_snippet(harness: Any, variant: str) -> None:
     """
     Requirement: print-config 只打印建议的钩子配置
@@ -306,6 +313,7 @@ def test_claude_code_snippet(harness: Any, variant: str) -> None:
 
 
 @pytest.mark.parametrize("unverified", (True, False), ids=("with-flag", "without-flag"))
+@NEEDS_ADAPTER
 def test_merge_example_with_existing_hooks(harness: Any, unverified: bool) -> None:
     """
     Requirement: print-config 只打印建议的钩子配置
@@ -370,6 +378,7 @@ def test_merge_example_with_existing_hooks(harness: Any, unverified: bool) -> No
 # 退出码 0、stderr 是 note 行、命令里有 memfw hook session-start、--agent <name> 和 <vault>。
 @pytest.mark.parametrize("example", EXAMPLES)
 @pytest.mark.parametrize("agent", S.SAMPLE_AGENTS)
+@NEEDS_ADAPTER
 def test_examples_for_each_agent(harness: Any, agent: str, example: str) -> None:
     """
     Requirement: print-config 只打印建议的钩子配置
@@ -413,6 +422,7 @@ def test_examples_for_each_agent(harness: Any, agent: str, example: str) -> None
 
 @pytest.mark.parametrize("example", EXAMPLES)
 @pytest.mark.parametrize("agent", S.SAMPLE_AGENTS)
+@NEEDS_ADAPTER
 def test_writes_no_files(harness: Any, agent: str, example: str) -> None:
     """
     Requirement: print-config 只打印建议的钩子配置
@@ -449,6 +459,7 @@ def test_writes_no_files(harness: Any, agent: str, example: str) -> None:
     )
 
 
+@NEEDS_ADAPTER
 def test_help_offers_no_write_option(harness: Any) -> None:
     """
     Requirement: print-config 只打印建议的钩子配置
@@ -476,6 +487,7 @@ def test_help_offers_no_write_option(harness: Any) -> None:
 # The scenario names no agent; its JSON wording is the Claude Code one (the only
 # output format the spec fixes), so the shell-quoting check runs for claude-code.
 @pytest.mark.parametrize("case_id", SPACE_ROOT_IDS)
+@NEEDS_ADAPTER
 def test_root_with_spaces(harness: Any, case_id: str) -> None:
     """
     Requirement: print-config 只打印建议的钩子配置
@@ -517,7 +529,10 @@ def test_root_with_spaces(harness: Any, case_id: str) -> None:
 @pytest.mark.parametrize(
     ("args", "stderr_line"),
     [
-        pytest.param(("--agent", "no-such-agent"), "error: unknown_agent", id="unknown-agent"),
+        pytest.param(
+            ("--agent", "no-such-agent"), "error: unknown_agent", id="unknown-agent",
+            marks=NEEDS_ADAPTER,
+        ),
         # 用法错误 2，stderr 一行 error: <原因词>（原因词 spec 没写，只断言行形状）
         pytest.param((), None, id="missing-agent"),
         pytest.param(

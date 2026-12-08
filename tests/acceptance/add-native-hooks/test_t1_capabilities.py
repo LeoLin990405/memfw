@@ -42,6 +42,11 @@ import pytest
 import yaml
 from anh_fixtures import harness as harness  # noqa: F401  (pytest fixture by import)
 
+# 0.8.2 integration (audit int082a): needs the separate agent-native adapter wheel.
+pytestmark = pytest.mark.skipif(
+    S.agent_native_adapter_missing(), reason=S.AGENT_NATIVE_MISSING_REASON
+)
+
 CAPABILITIES_SCHEMA = "memfw-agent-capabilities/1"
 #: The agent of the synthetic extra declarations (invented; not one of the samples).
 SYNTHETIC_AGENT = "synthetic-agent"
