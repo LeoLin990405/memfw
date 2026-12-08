@@ -420,13 +420,33 @@ class RegistryUnreadable(Exception):
         self.reason = reason
 
 
+#: Suffix of a registry that could not be read, kept aside by
+#: :func:`register_derived_store` instead of being overwritten.
+REGISTRY_CORRUPT_INFIX: Final = ".corrupt-"
+
+
+def _registry_entry_ok(value: object) -> bool:
+    """A registry entry as the writer writes it: a non-empty, absolute, normalised path."""
+
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and "\0" not in value
+        and os.path.isabs(value)
+        and os.path.normpath(value) == value
+    )
+
+
 def _read_registry(path: Path, *, strict: bool = False) -> dict[str, list[str]]:
     """The registry at ``path``; {} when there is none.
 
     With ``strict`` a file that is there but cannot be read or is not a
-    regular file (``os_error``; ``permission_denied``), or that does not
-    parse as a registry (``parse_error``), raises :class:`RegistryUnreadable`:
-    callers must not take it as empty.
+    regular file (``os_error``; ``permission_denied``), or that is not what
+    the writer writes (``parse_error``: not UTF-8 JSON, another format, a
+    ``stores.<kind>`` that is not a list, an entry that is not a non-empty
+    absolute path), raises :class:`RegistryUnreadable`: callers must not take
+    it as empty. A missing ``stores.<kind>`` key means nothing is registered
+    for that kind.
     """
 
     try:
@@ -441,16 +461,27 @@ def _read_registry(path: Path, *, strict: bool = False) -> dict[str, list[str]]:
         stores = payload.get("stores")
         if not isinstance(stores, dict):
             raise RegistryUnreadable(REASON_PARSE_ERROR)
+        out: dict[str, list[str]] = {}
+        for kind in REGISTRY_KINDS:
+            if kind not in stores:
+                continue
+            values = stores[kind]
+            if not isinstance(values, list) or not all(map(_registry_entry_ok, values)):
+                raise RegistryUnreadable(REASON_PARSE_ERROR)
+            out[kind] = list(values)
     except RegistryUnreadable:
         if strict:
             raise
         return {}
-    out: dict[str, list[str]] = {}
-    for kind in REGISTRY_KINDS:
-        values = stores.get(kind)
-        if isinstance(values, list):
-            out[kind] = [value for value in values if isinstance(value, str) and value]
     return out
+
+
+def _corrupt_registries(registry: Path) -> list[Path]:
+    """Registries kept aside as ``<registry>.corrupt-<time>`` (sorted); raises Unverified."""
+
+    prefix = registry.name + REGISTRY_CORRUPT_INFIX
+    listing = derived_read.entries(registry.parent) or []
+    return [registry.parent / entry.name for entry in listing if entry.name.startswith(prefix)]
 
 
 def registered_scan(
@@ -469,11 +500,20 @@ def registered_scan(
     out: list[Path] = []
     reason: str | None = None
     for registry in registries:
+        sources = [registry]
         try:
-            values = _read_registry(registry, strict=True).get(kind, [])
-        except RegistryUnreadable as exc:
+            # A registry kept aside because it could not be read still counts:
+            # its stores were never cleaned, so until it reads (repaired) or is
+            # removed, it keeps the step unverified.
+            sources += _corrupt_registries(registry)
+        except derived_read.Unverified as exc:
             reason = reason or exc.reason
-            continue
+        values: list[str] = []
+        for source in sources:
+            try:
+                values += _read_registry(source, strict=True).get(kind, [])
+            except RegistryUnreadable as exc:
+                reason = reason or exc.reason
         for value in values:
             try:
                 # Only a plain absolute path with no symlink anywhere along it;
@@ -498,14 +538,32 @@ def register_derived_store(
 ) -> bool:
     """Record ``store`` (made absolute) for ``kind``; True when the registry was written.
 
+    See :func:`register_derived_store_notice` (this drops the notice).
+    """
+
+    return register_derived_store_notice(root, kind, store, home=home)[0]
+
+
+def register_derived_store_notice(
+    root: Path | str, kind: str, store: Path | str, *, home: Path | None = None
+) -> tuple[bool, str | None]:
+    """Record ``store`` for ``kind``: ``(written, notice)``.
+
     Read-modify-write under an exclusive ``flock`` on ``<registry>.lock``;
-    the file is replaced atomically (0600, directory 0700). Never raises: a
-    registry that cannot be written only means the cascade falls back to the
-    default locations (and ``forget residue`` still checks explicit paths).
+    the file is replaced atomically (0600, directory 0700). A registry that is
+    there but cannot be read (:func:`_read_registry` strict) is never
+    overwritten: it is renamed to ``<registry>.corrupt-<UTC time>`` first
+    (still read by the cascade and ``forget residue``, which stay unverified
+    until it is repaired or removed) and ``notice`` is the one stderr line to
+    print (no path). When it cannot be renamed, nothing is written. Never
+    raises: a registry that cannot be written only means the cascade falls
+    back to the default locations (and ``forget residue`` still checks
+    explicit paths).
     """
 
     if kind not in REGISTRY_KINDS:
         raise ValueError("unknown derived-store kind")
+    notice: str | None = None
     try:
         import fcntl
 
@@ -516,10 +574,20 @@ def register_derived_store(
         descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | _O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
-            current = _read_registry(target)
+            try:
+                current = _read_registry(target, strict=True)
+            except RegistryUnreadable as exc:
+                stamp = _utc_stamp()
+                kept = target.with_name(f"{target.name}{REGISTRY_CORRUPT_INFIX}{stamp}")
+                try:
+                    os.rename(target, kept)
+                except OSError:
+                    return False, _registry_notice(exc.reason, None)
+                notice = _registry_notice(exc.reason, kept.name)
+                current = {}
             values = current.setdefault(kind, [])
             if absolute in values:
-                return True
+                return True, notice
             values.append(absolute)
             payload = {
                 "format": REGISTRY_FORMAT,
@@ -540,8 +608,29 @@ def register_derived_store(
             os.close(descriptor)
     except Exception:  # noqa: BLE001 - registration is best effort by design
         _LOG.debug("could not register a derived %s store", kind)
-        return False
-    return True
+        return False, notice
+    return True, notice
+
+
+def _utc_stamp() -> str:
+    import datetime as _dt
+
+    now = _dt.datetime.now(_dt.UTC)
+    return now.strftime("%Y%m%dT%H%M%S") + f"{now.microsecond:06d}Z"
+
+
+def _registry_notice(reason: str, kept: str | None) -> str:
+    """One stderr line about a registry that could not be read (names and codes only)."""
+
+    if kept is None:
+        return (
+            f"warning: the derived-store registry could not be read ({reason}) and was left "
+            "as it is; this store was not registered; run `memfw forget residue <id>` after deletes"
+        )
+    return (
+        f"warning: the derived-store registry could not be read ({reason}); it was kept as "
+        f"derived/{kept} and a new one was started; check the stores it lists, then remove it"
+    )
 
 
 # --- locations ----------------------------------------------------------------

@@ -2291,7 +2291,7 @@ def _delete_cascade_warning() -> Iterator[None]:
 def _register_derived(root: Path, kind: str, store: Path, default: Path) -> None:
     """Record a related/catalog file written outside its default place (cascade switch on)."""
 
-    from .storage.cascade import cascade_enabled_for_root, register_derived_store
+    from .storage.cascade import cascade_enabled_for_root, register_derived_store_notice
 
     try:
         if store.expanduser().absolute() == default.expanduser().absolute():
@@ -2299,7 +2299,11 @@ def _register_derived(root: Path, kind: str, store: Path, default: Path) -> None
     except OSError:
         pass
     if cascade_enabled_for_root(root):
-        register_derived_store(root, kind, store)
+        # A registry that could not be read is kept aside, never overwritten;
+        # the notice is one stderr line without paths.
+        _written, notice = register_derived_store_notice(root, kind, store)
+        if notice is not None:
+            typer.echo(notice, err=True)
 
 
 @app.command()

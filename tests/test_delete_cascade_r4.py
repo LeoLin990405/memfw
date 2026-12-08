@@ -583,3 +583,114 @@ def test_switch_off_keeps_the_baseline_reads(tmp_path: Path, home: Path) -> None
     (related,) = _checks(report, "related")
     assert related.get("error") == "unreadable" and "reason" not in related
     assert result.stderr == ""
+
+
+# --- I-1: a registry that cannot be read is never overwritten -----------------
+
+
+def _registry_bytes(variant: str, registry: Path) -> None:
+    if variant == "notjson":
+        registry.write_text("{not json")
+    elif variant == "mode0":
+        registry.chmod(0)
+    else:
+        payload = json.loads(registry.read_text())
+        payload["stores"]["related"] = {
+            "kind-string": "/somewhere/rel.sqlite",
+            "kind-null": None,
+            "elem-nonstring": [12],
+            "elem-relative": ["rel.sqlite"],
+        }[variant]
+        registry.write_text(json.dumps(payload))
+
+
+@pytest.mark.parametrize(
+    ("variant", "reason"),
+    [
+        ("notjson", "parse_error"),
+        ("mode0", "permission_denied"),
+        ("kind-string", "parse_error"),
+        ("kind-null", "parse_error"),
+        ("elem-nonstring", "parse_error"),
+        ("elem-relative", "parse_error"),
+    ],
+)
+def test_unreadable_registry_survives_the_next_build(
+    tmp_path: Path, home: Path, variant: str, reason: str
+) -> None:
+    """Audit I-1 (a)+(b): the next build clobbered a bad registry; residue then said clean."""
+
+    repository = _vault(tmp_path)
+    root = str(repository.root)
+    first = tmp_path / "outside-1" / "rel.sqlite"
+    first.parent.mkdir()
+    built = _memfw_cli(home, "memory-related-build", "-r", root, "--related-db", str(first))
+    assert built.returncode == 0, built.stderr[-2000:]
+    registry = cascade.registry_path(repository.root)
+    _registry_bytes(variant, registry)
+    original = None if variant == "mode0" else registry.read_bytes()
+
+    second = tmp_path / "outside-2" / "cat.sqlite3"
+    second.parent.mkdir()
+    rebuilt = _memfw_cli(home, "catalog", "build", "--root", root, "--db", str(second))
+    try:
+        deleted = _memfw_cli(home, "delete", TARGET, "-r", root, "--apply")
+        residue = _memfw_cli(home, "forget", "residue", TARGET, "-r", root)
+    finally:
+        for kept in registry.parent.glob(registry.name + ".corrupt-*"):
+            kept.chmod(0o600)
+
+    assert rebuilt.returncode == 0, rebuilt.stderr[-2000:]
+    notice = rebuilt.stderr.strip().splitlines()
+    assert len(notice) == 1 and "registry" in notice[0] and reason in notice[0], rebuilt.stderr
+    assert str(tmp_path) not in rebuilt.stderr and "Traceback" not in rebuilt.stderr
+    kept = sorted(registry.parent.glob(registry.name + ".corrupt-*"))
+    assert len(kept) == 1, sorted(p.name for p in registry.parent.iterdir())
+    if original is not None:
+        assert kept[0].read_bytes() == original  # kept byte for byte
+    assert str(second) in registry.read_text()  # the new registry holds the new store
+
+    assert deleted.returncode == 0, deleted.stderr[-2000:]
+    lines = deleted.stderr.strip().splitlines()
+    assert len(lines) == 1 and "related" in lines[0], deleted.stderr
+    assert residue.returncode == 1, residue.stderr[-2000:]
+    report = json.loads(residue.stdout)
+    assert report["clean"] is False and "related" in report["residue"]
+    unverified = [c for c in _checks(report, "related") if c.get("error") == "unverified"]
+    assert [(c["origin"], c["reason"]) for c in unverified] == [("registered", reason)]
+    with closing(sqlite3.connect(first)) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM related_items WHERE id = ?", (TARGET,)
+        ).fetchone()[0] == 1  # never cleaned: it must not read clean
+
+
+def test_a_repaired_backup_is_read_again(tmp_path: Path, home: Path) -> None:
+    """The kept registry is read like the live one: repaired, its stores are cleaned."""
+
+    repository = _vault(tmp_path)
+    first = _related_store(repository, tmp_path / "outside-1" / "rel.sqlite")
+    _register(repository, "related", first)
+    registry = cascade.registry_path(repository.root)
+    good = registry.read_bytes()
+    registry.write_text("{not json")
+    second = _related_store(repository, tmp_path / "outside-2" / "rel.sqlite")
+    written, notice = cascade.register_derived_store_notice(repository.root, "related", second)
+    assert written and notice is not None and str(tmp_path) not in notice
+    (kept,) = registry.parent.glob(registry.name + ".corrupt-*")
+    kept.write_bytes(good)  # the user repaired it
+
+    _delete(repository)
+    report = projection_residue(repository.root, TARGET, home=home)
+    related = _checks(report, "related")
+    assert all(c.get("error") is None and c["residue"] is False for c in related), related
+    assert report["clean"] is True
+
+
+def test_registry_kind_missing_is_nothing_registered(tmp_path: Path, home: Path) -> None:
+    repository = _vault(tmp_path)
+    registry = cascade.registry_path(repository.root)
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_text(json.dumps({"format": cascade.REGISTRY_FORMAT, "stores": {}}))
+    _delete(repository)
+    report = projection_residue(repository.root, TARGET, home=home)
+    assert report["clean"] is True, report
