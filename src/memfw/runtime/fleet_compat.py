@@ -4719,24 +4719,13 @@ class FleetCompatEngine:
         return bool(allowed) and name not in allowed
 
     def _pointer_public_name(self, adapter: LoadedAdapter) -> str | None:
-        """A written ``source`` that matches ``SPEC.source_name`` is the public id.
+        """Declared ``SPEC.source_name`` is the public id. Config cannot rename it."""
 
-        Omitting ``source`` does not adopt the declaration or a self-reported
-        ``notebooks``. A written value that disagrees is rejected earlier.
-        """
-
-        configured = adapter.source
         declared = adapter.declared_source
-        written = (
-            isinstance(configured, str)
-            and bool(configured)
-            and configured not in _POINTER_RESERVED_NAMES
-        )
-        if written and isinstance(declared, str) and declared:
-            if declared in _POINTER_RESERVED_NAMES or configured != declared:
-                return None
+        if isinstance(declared, str) and declared and declared not in _POINTER_RESERVED_NAMES:
             return declared
-        if written:
+        configured = adapter.source
+        if isinstance(configured, str) and configured and configured not in _POINTER_RESERVED_NAMES:
             return configured
         raw = getattr(adapter.provider, "name", None)
         if (
