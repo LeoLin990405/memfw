@@ -912,10 +912,15 @@ def test_residue_counts_staged_json_as_pending(tmp_path: Path, home: Path) -> No
     _stage_json(repository, "late", "plain body", {"source_ref": f"mem:{TARGET}"})
     page = json.dumps({"sources": [{"ref": f"mem:{TARGET}"}]})
     _stage_json(repository, "late page", page, {})
-    nested = _stage_json(repository, "nested settled", "x", {"source_ref": f"mem:{TARGET}"})
+    # r3 (I-2): the writer's top-level ``staged`` decides; a conflicting
+    # ``metadata.status`` no longer settles the record (pending, fail closed).
+    nested = _stage_json(repository, "nested conflict", "x", {"source_ref": f"mem:{TARGET}"})
     _json_record(nested, metadata={"source_ref": f"mem:{TARGET}", "status": "rejected"})
+    # Without a top-level ``status`` the metadata one is still read.
+    bare = repository.root / "_candidates" / "probeing" / "bare.json"
+    bare.write_text(json.dumps({"metadata": {"status": "rejected"}, "body": f"mem:{TARGET}"}))
     report = projection_residue(repository.root, TARGET, home=home)
-    assert _checks(report, "candidates")[0]["rows"] == {"pending": 2, "marked": 0, "unreadable": 0}
+    assert _checks(report, "candidates")[0]["rows"] == {"pending": 3, "marked": 0, "unreadable": 0}
     assert report["clean"] is False
 
 
@@ -1308,3 +1313,150 @@ def test_failures_are_scoped_to_the_collecting_block(tmp_path: Path, home: Path)
     for thread in threads:
         thread.join()
     assert seen == {"a": {"related"}, "b": set()}
+
+
+# --- r3 (2026-12-08 audit I-1, I-2, M-1, M-2, M-3; rulings supplement 1-5) ----
+
+
+def _staged_with(
+    repository: Repository, title: str, top: object, nested: object
+) -> Path:
+    """A staging-writer JSON record (valid content_sha256) with a top-level and a
+    ``metadata.status`` (``nested``), referencing the target in its metadata."""
+
+    path = _stage_json(
+        repository, title, "plain body", {"source_ref": f"mem:{TARGET}", "status": nested}
+    )
+    return _json_record(path, status=top)
+
+
+def test_json_top_level_status_wins_and_conflicts_are_pending(tmp_path: Path, home: Path) -> None:
+    """I-2: metadata.status never settles a record whose top-level status says otherwise."""
+
+    repository = _vault(tmp_path)
+    for top, nested in (
+        ("staged", "approved"), ("staged", "deployed"), ("staged", "rejected"),
+        ("approved", "pending"),
+    ):
+        _staged_with(repository, f"{top}-{nested}", top, nested)
+    # Residue before the cascade (the switch was off when the memory was deleted).
+    _set_switch(repository, False)
+    repository.delete(TARGET)
+    _set_switch(repository, True)
+    report = projection_residue(repository.root, TARGET, home=home)
+    assert _checks(report, "candidates")[0]["rows"] == {"pending": 4, "marked": 0, "unreadable": 0}
+    assert report["clean"] is False
+
+
+def test_json_status_conflicts_are_marked_by_the_cascade(tmp_path: Path, home: Path) -> None:
+    repository = _vault(tmp_path)
+    paths = [
+        _staged_with(repository, "staged-approved", "staged", "approved"),
+        _staged_with(repository, "staged-deployed", "staged", "deployed"),
+        _staged_with(repository, "staged-rejected", "staged", "rejected"),
+        _staged_with(repository, "approved-pending", "approved", "pending"),
+    ]
+    settled = _staged_with(repository, "approved-approved", "approved", "approved")
+    settled_bytes = settled.read_bytes()
+    with cascade.collect_failures() as failed:
+        repository.delete(TARGET)
+    assert failed == set()
+    for path in paths:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        assert record["status"] == cascade.TARGET_DELETED, path.name
+        assert record[cascade.TARGET_DELETED_KEY] == [TARGET]
+        assert record["content_sha256"] == cascade.staged_record_digest(record)
+    assert settled.read_bytes() == settled_bytes
+    report = projection_residue(repository.root, TARGET, home=home)
+    assert _checks(report, "candidates")[0]["rows"] == {"pending": 0, "marked": 4, "unreadable": 0}
+    assert report["clean"] is True, report
+
+
+def _md_candidate(
+    repository: Repository, name: str, body: str, **header: object
+) -> Path:
+    import yaml
+
+    directory = repository.root / "_candidates" / "remember"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{name}.md"
+    fields: dict[str, object] = {
+        "title": f"candidate {name}",
+        "source": "remember",
+        "proposal_id": f"prop-{name}",
+        "content_hash": body_content_hash(body),
+        "recorded_at": "2099-01-01T00:00:00+00:00",
+    }
+    fields.update(header)
+    path.write_text(f"---\n{yaml.safe_dump(fields, sort_keys=False)}---\n{body}\n", "utf-8")
+    return path
+
+
+def test_markdown_top_level_status_wins_and_conflicts_are_pending(
+    tmp_path: Path, home: Path
+) -> None:
+    """Supplement 3: the JSON rule applies to Markdown frontmatter too."""
+
+    repository = _vault(tmp_path)
+    conflicts = [
+        _md_candidate(
+            repository, f"md-{nested}", "body", related=[TARGET], status="staged",
+            metadata={"status": nested},
+        )
+        for nested in ("approved", "deployed", "rejected")
+    ]
+    reverse = _md_candidate(
+        repository, "md-reverse", "body", related=[TARGET], status="approved",
+        metadata={"status": "pending"},
+    )
+    agreeing = _md_candidate(
+        repository, "md-settled", "body", related=[TARGET], status="approved",
+        metadata={"status": "approved"},
+    )
+    agreeing_bytes = agreeing.read_bytes()
+    _set_switch(repository, False)
+    repository.delete(TARGET)
+    _set_switch(repository, True)
+    report = projection_residue(repository.root, TARGET, home=home)
+    assert _checks(report, "candidates")[0]["rows"] == {"pending": 4, "marked": 0, "unreadable": 0}
+
+    with cascade.collect_failures() as failed:
+        cascade.cascade_delete(repository.root, TARGET, home=home)
+    assert failed == set()
+    for path in [*conflicts, reverse]:
+        assert read_candidate(path).status == cascade.TARGET_DELETED, path.name
+    assert agreeing.read_bytes() == agreeing_bytes
+    report = projection_residue(repository.root, TARGET, home=home)
+    assert _checks(report, "candidates")[0]["rows"] == {"pending": 0, "marked": 4, "unreadable": 0}
+    assert report["clean"] is True, report
+
+
+def test_a_mark_for_another_memory_does_not_settle_the_candidate(
+    tmp_path: Path, home: Path
+) -> None:
+    """Supplement 5: only a ``target_deleted`` list naming the id counts as marked."""
+
+    repository = _vault(tmp_path)
+    record = _stage_json(repository, "marked-other", f"see mem:{TARGET}", {})
+    _json_record(record, status=cascade.TARGET_DELETED, target_deleted=[OTHER])
+    empty = _stage_json(repository, "marked-empty", f"see mem:{TARGET}", {})
+    _json_record(empty, status=cascade.TARGET_DELETED, target_deleted=[])
+    markdown = _md_candidate(
+        repository, "md-marked-other", "body", related=[TARGET],
+        status=cascade.TARGET_DELETED, target_deleted=[OTHER],
+    )
+    _set_switch(repository, False)
+    repository.delete(TARGET)
+    _set_switch(repository, True)
+    report = projection_residue(repository.root, TARGET, home=home)
+    assert _checks(report, "candidates")[0]["rows"] == {"pending": 3, "marked": 0, "unreadable": 0}
+    assert report["clean"] is False
+
+    with cascade.collect_failures() as failed:
+        cascade.cascade_delete(repository.root, TARGET, home=home)
+    assert failed == set()
+    assert json.loads(record.read_text())[cascade.TARGET_DELETED_KEY] == [OTHER, TARGET]
+    assert json.loads(empty.read_text())[cascade.TARGET_DELETED_KEY] == [TARGET]
+    assert read_candidate(markdown).frontmatter[cascade.TARGET_DELETED_KEY] == [OTHER, TARGET]
+    report = projection_residue(repository.root, TARGET, home=home)
+    assert _checks(report, "candidates")[0]["rows"] == {"pending": 0, "marked": 3, "unreadable": 0}

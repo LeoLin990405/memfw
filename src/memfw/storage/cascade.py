@@ -840,33 +840,58 @@ class CandidateScan:
     payload: Any = None
 
 
-def effective_status(frontmatter: Mapping[str, Any], parsed: str) -> str:
-    """The parsed status, unless an explicit ``status`` (top level or ``metadata``) settles it.
+def _status_word(value: object) -> str | None:
+    return value.strip().lower() if isinstance(value, str) else None
 
-    One rule for Markdown frontmatter and JSON candidates: a candidate stays
-    pending unless its parsed state (``applied``, ``expired``,
-    ``target-deleted``) or an explicit ``status`` in ``SETTLED_STATUSES``
-    settles it. Any other value (``staged``, ``pending``, an unknown word)
+
+def marked_for(payload: Mapping[str, Any], memory_id: str) -> bool:
+    """True when ``target_deleted`` is a list that names ``memory_id``."""
+
+    value = payload.get(TARGET_DELETED_KEY)
+    return isinstance(value, list) and any(
+        isinstance(item, str) and item == memory_id for item in value
+    )
+
+
+def effective_status(frontmatter: Mapping[str, Any], parsed: str, memory_id: str) -> str:
+    """The candidate's status for ``memory_id``: pending, target-deleted or a settled status.
+
+    One rule for Markdown frontmatter and JSON candidates:
+
+    * ``target-deleted`` only when ``target_deleted`` lists this id (a mark
+      for another memory, or a bare ``status: target-deleted``, does not
+      settle the candidate for this one);
+    * otherwise a parsed state (``applied``, ``expired``) settles it;
+    * otherwise an explicit ``status`` in ``SETTLED_STATUSES`` does. The
+      top-level ``status`` is the writer's own and decides; ``metadata.status``
+      (which the staging writer copies from untrusted input) is read only when
+      there is no top-level ``status``; when both are there and disagree the
+      candidate is pending.
+
+    Any other value (``staged``, ``pending``, an unknown word, a non-string)
     is pending: fail closed.
     """
 
-    if parsed != "pending":
+    if marked_for(frontmatter, memory_id):
+        return TARGET_DELETED
+    if parsed not in ("pending", TARGET_DELETED):
         return parsed
     metadata = frontmatter.get("metadata")
-    for source in (frontmatter, metadata if isinstance(metadata, Mapping) else {}):
-        value = source.get("status")
-        if isinstance(value, str) and value.strip().lower() in SETTLED_STATUSES:
-            return value.strip().lower()
-    return parsed
+    nested = metadata if isinstance(metadata, Mapping) else {}
+    if "status" in frontmatter:
+        explicit = _status_word(frontmatter.get("status"))
+        if "status" in nested and _status_word(nested.get("status")) != explicit:
+            return "pending"
+    else:
+        explicit = _status_word(nested.get("status"))
+    if explicit is not None and explicit in SETTLED_STATUSES and explicit != TARGET_DELETED:
+        return explicit
+    return "pending"
 
 
 def _has_status(payload: Mapping[str, Any]) -> bool:
     metadata = payload.get("metadata")
     return "status" in payload or (isinstance(metadata, Mapping) and "status" in metadata)
-
-
-def _marked_ids(value: object) -> bool:
-    return isinstance(value, list) and bool(value)
 
 
 def _scan_markdown(raw: bytes, memory_id: str) -> CandidateScan | None:
@@ -897,7 +922,9 @@ def _scan_markdown(raw: bytes, memory_id: str) -> CandidateScan | None:
         ref_pattern(memory_id).search(candidate.body)
     )
     return CandidateScan(
-        FORM_MARKDOWN, referenced, effective_status(candidate.frontmatter, candidate.status)
+        FORM_MARKDOWN,
+        referenced,
+        effective_status(candidate.frontmatter, candidate.status, memory_id),
     )
 
 
@@ -914,9 +941,8 @@ def _scan_json(raw: bytes, memory_id: str) -> CandidateScan | None:
     referenced = references(payload, memory_id) or mentions_ref(payload, memory_id)
     if not isinstance(payload, dict):
         return CandidateScan(FORM_JSON_PACK, referenced, "pending")
-    parsed = TARGET_DELETED if _marked_ids(payload.get(TARGET_DELETED_KEY)) else "pending"
     form = FORM_JSON_RECORD if _has_status(payload) else FORM_JSON_PACK
-    return CandidateScan(form, referenced, effective_status(payload, parsed), payload)
+    return CandidateScan(form, referenced, effective_status(payload, "pending", memory_id), payload)
 
 
 def scan_candidate(path: Path, raw: bytes, memory_id: str) -> CandidateScan:
@@ -1173,6 +1199,7 @@ __all__ = [
     "cascade_enabled_for_root",
     "catalog_paths",
     "mark_candidates",
+    "marked_for",
     "note_failure",
     "purge_bm25s",
     "purge_catalog",
