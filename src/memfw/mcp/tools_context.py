@@ -7,6 +7,7 @@ U6: the optional ``current`` slot is listed (``tools/list`` slots enum,
 from __future__ import annotations
 
 import json
+from functools import cache
 from typing import Any
 
 from memfw.mcp.base import GatewayBase
@@ -64,6 +65,18 @@ class ContextTools(GatewayBase):
         ``vault_yaml`` is the request's snapshot (0.8.1 fix A), read once.
         """
 
+        @cache
+        def request_snapshot() -> VaultYamlSnapshot:
+            return self.runtime.vault_yaml_snapshot() if vault_yaml is None else vault_yaml
+
+        if not self.runtime.context_extended_enabled(vault_yaml=request_snapshot()):
+            # Closed state: v0.8.0/0.8.1 report an argument error before the
+            # caller identity check (a reserved, unpinned fleet client sees the
+            # same error text as before). The Runtime validates again; the
+            # result is the same.
+            version, _ = self.runtime.context_request(v, policy)
+            self.runtime.context_slots_request(version, slots, read_snapshot=request_snapshot)
+            self.runtime.context_if_version_request(version, if_version)
         working_app_unpinned = self._is_fleet_app_unpinned()
         anonymous_working = (
             working_app_unpinned
@@ -92,7 +105,7 @@ class ContextTools(GatewayBase):
             session_ref=session_ref,
             app=caller_app,
             working_app_unpinned=working_app_unpinned,
-            vault_yaml=vault_yaml,
+            vault_yaml=request_snapshot(),
         )
 
     def context_current_enabled(self) -> bool:
