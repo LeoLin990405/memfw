@@ -100,6 +100,11 @@ stay byte-for-byte those of 0.8.1, except:
   adapter fails at config/load time or runtime, only that source is recorded in
   `degraded` and `retrieval_health.reasons`.
 
+- `memfw-catalog` 0.2.0 (was 0.1.0): `projection_health` and
+  `retrieval_health` take the new keyword `strict_readonly`, which memfw
+  0.8.2 passes. A `memfw-catalog` 0.1.0 wheel built for 0.8.1 raises
+  `TypeError` under memfw 0.8.2; install the 0.2.0 wheel with it.
+
 ### Upgrade Notes
 
 - **Core Change (b) — external adapter load-failure isolation**: For vaults
