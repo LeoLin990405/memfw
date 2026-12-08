@@ -36,8 +36,9 @@ projections out of the vault; see the 0.4.0
   under a clearance), read before any runtime setting so those
   cannot block it; an invalid `vault.yaml` still reports `vault_unavailable`
   (known gap G6).
-- Known boundaries (`docs/cli-mcp-parity.md`): MCP `memory_related` keeps its
-  baseline floor of one result and its 50-row prefetch, while the CLI prints
+- Known boundaries (`docs/cli-mcp-parity.md`): MCP `memory_related` reads
+  `limit` 0 as the default 10 and a negative one as 1, and keeps its 50-row
+  prefetch, while the CLI prints
   nothing for `--limit 0` and counts `--limit` over visible rows only; the
   three entries name the same ids for `limit >= 1` when the visible
   neighbours fall inside the 50-row MCP window.
