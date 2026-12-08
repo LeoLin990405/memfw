@@ -407,10 +407,13 @@ MCP `memory_related` (tenant, allowed sources, clearance) against the vault at
 `--root` (default `.`): a neighbour the clearance withholds is left out, and a
 withheld memory (or an id the vault cannot hold) reads as
 `error: Memory not found: <id>` (exit 2). An unopenable vault or `vault.yaml`
-prints `error: vault_unavailable`, an unreadable projection or a row that
-cannot be judged or printed `error: related_unavailable` (exit 2, no path, no
-traceback). `privacy.related_clearance: false` in `vault.yaml` (a real
-boolean, read before any other setting) restores the unfiltered read. Without
+(or a runtime setting the CLI rejects) prints `error: vault_unavailable`, a
+memory of another tenant or source `error: memory is not visible in this
+tenant`, an unreadable projection or a row that cannot be judged or printed
+`error: related_unavailable` (exit 2, no path, no traceback).
+`privacy.related_clearance: false` in `vault.yaml` (a real boolean, read
+before any runtime setting; an invalid `vault.yaml` still fails closed)
+restores the unfiltered read. Without
 a clearance the output is unchanged. Limit and prefetch boundaries against
 MCP are listed in `docs/cli-mcp-parity.md`.
 

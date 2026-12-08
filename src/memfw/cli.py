@@ -1661,13 +1661,13 @@ def _cleared_memory_related(
 
     try:
         enabled = related_clearance_enabled(_repo(root).read_config())
-    except (MemfwError, OSError, ValueError, typer.BadParameter):
+    except Exception:  # noqa: BLE001 - an unreadable vault or vault.yaml fails closed
         fail("vault_unavailable")
     if not enabled:
         return None
     try:
         repository, runtime, _caller_app = _cli_runtime(root)
-    except (MemfwError, OSError, ValueError, typer.BadParameter):
+    except Exception:  # noqa: BLE001 - also a Runtime setting it rejects; fails closed
         fail("vault_unavailable")
     if not MEMORY_ID_RE.fullmatch(memory_id):
         # Not a memory id the vault could hold: the vault has no such memory.
@@ -1677,8 +1677,11 @@ def _cleared_memory_related(
             document = repository.get(memory_id)
         except IntegrityError as exc:
             # A file found under another spelling of the id (a case-insensitive
-            # file system) is not this memory.
-            if str(exc) != "Frontmatter id does not match filename":
+            # file system) is not this memory; a file under this exact name
+            # whose frontmatter names another id is a damaged vault.
+            if str(exc) != "Frontmatter id does not match filename" or (
+                f"{memory_id}.md" in {path.name for path in repository.memories_dir.iterdir()}
+            ):
                 raise
             raise NotFoundError(f"Memory not found: {memory_id}") from exc
         runtime.require_visible(document)

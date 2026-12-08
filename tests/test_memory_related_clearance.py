@@ -617,3 +617,14 @@ def test_output_is_byte_stable_across_five_runs(
     assert runs[0][0] == 0, runs[0]
     assert json.loads(runs[0][1])["related"]
     assert all(run == runs[0] for run in runs[1:])
+
+
+def test_subject_with_foreign_frontmatter_id_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M-6 boundary: a damaged file under the exact id is not reported as missing."""
+
+    repo = _vault(tmp_path)
+    _patch_frontmatter(repo.root / "memories" / "m-pub.md", {"id": "m-other"})
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", REMOTE)
+    _assert_fails_closed(_cli(repo, "m-pub"), "related_unavailable", repo)

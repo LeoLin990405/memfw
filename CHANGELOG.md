@@ -24,14 +24,16 @@ projections out of the vault; see the 0.4.0
   `--root` option (default `.`) by the same rule as MCP `memory_related`
   (tenant, allowed sources, clearance). A withheld memory reads as
   `error: Memory not found: <id>` (also an id the vault cannot hold, such as
-  `a/b`); a memory of another tenant reads as
-  `error: memory is not visible in this tenant`. An unopenable vault or
-  `vault.yaml` fails closed with `vault_unavailable`, an unreadable projection
-  or any row that cannot be judged or printed with `related_unavailable`
-  (exit 2, no path, no traceback). Without a clearance the output is
-  unchanged. Rollback: `privacy.related_clearance: false` in `vault.yaml`
-  (a real boolean; read before any other setting, so an unrelated bad setting
-  cannot block it) (known gap G6).
+  `a/b`); a memory of another tenant or a source the caller may not read reads
+  as `error: memory is not visible in this tenant`. An unopenable vault or
+  invalid `vault.yaml`, or a runtime setting the CLI rejects (such as a bad
+  `MEMFW_RECALL_FTS_TERM_FALLBACK`), fails closed with `vault_unavailable`; an
+  unreadable projection or any row that cannot be judged or printed with
+  `related_unavailable` (exit 2, no path, no traceback). Without a clearance
+  the output is unchanged. Rollback: `privacy.related_clearance: false` in
+  `vault.yaml` (a real boolean), read before any runtime setting so those
+  cannot block it; an invalid `vault.yaml` still reports `vault_unavailable`
+  (known gap G6).
 - Known boundaries (`docs/cli-mcp-parity.md`): MCP `memory_related` keeps its
   baseline floor of one result and its 50-row prefetch, while the CLI prints
   nothing for `--limit 0` and counts `--limit` over visible rows only; the
@@ -48,6 +50,9 @@ projections out of the vault; see the 0.4.0
   those columns (`ALTER TABLE`) on every entry; the vault Markdown is never
   written. Planned in the same follow-up (read-only connection, missing
   columns read as defaults).
+- The related projection read has no `ORDER BY`, so the order of a row's
+  `evidence` list follows SQLite's scan order: stable for one database file,
+  not promised across rebuilds. Planned in the same follow-up.
 
 ## [0.8.1] — 2026-12-03
 
