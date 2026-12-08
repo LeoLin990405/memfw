@@ -1,23 +1,53 @@
 # Expected breakdowns for `conv_truncation`
 
-The suite has seven files.  The round-7 file `test_conv_truncation_r7.py` is
-described first, then round 6, round 5 and round 4.  Rounds 1–5 run plain (no
-xfail marker; round 5 removed the historical R1/R2 markers, which had passed
-on every delivery tip since `6e841d2c`).  Round 6 (spec 「第 6 轮增补」,
-Codex audit #5: I9, I10, `-0`) carries `xfail(strict=True,
-raises=AssertionError, reason="closed by fix-conv-summary-truncation r6
-(...)")` on the 21 nodes that fail on the r5 delivery `c6205456`; those
-markers are kept as they were (they turn `XPASS(strict)` on `3104152c` and
-later -- removing them is left to the planner, as round 5 did for R1/R2).
-Round 7 (planner rulings 「依据 Claude 复审 #6」: I11, I12, M15–M17) carries
-`xfail(strict=True, raises=AssertionError, reason="closed by
-fix-conv-summary-truncation r7 (...)")` on the 26 nodes that fail on the r6
-delivery `3104152c`.  The whole directory on `c6205456` was `140 passed, 21
-xfailed` (exit 0) on both 3.14 and 3.11 before round 7.  Any run whose counts
-differ from these tables is a regression or a new baseline fact and must be
-investigated, not papered over.
+The suite has eight files.  The round-8 file `test_conv_truncation_r8.py` is
+described first, then round 7, 6, 5 and 4.  Since test round 8 **no node
+carries an xfail marker** (planner rulings 「依据复审 #7」 验收口径 (4)):
+round 5 removed the R1/R2 markers, round 8 removed the 21 round-6 and 26
+round-7 strict markers, which had passed on every delivery since
+`3104152c` / `fe4e3b1f`.  The historical tables below still name the nodes
+that were marked and the baselines on which they failed; run them today
+without `--runxfail`.  Round 8 also edited the round-7 file in place: the
+three `test_money_merged_in_as_text_or_int_is_accepted_control` nodes became
+`test_money_merged_in_as_text_or_int_is_bad_option` (I13), the M16
+recursive-anchor node requires `IntegrityError` from both readers
+(验收口径 (2)), and `test_money_brought_in_by_an_alias_never_sends[alias-limit-1e-22-below]`
+accepts only `bad_option`.  Any run whose counts differ from these tables is
+a regression or a new baseline fact and must be investigated, not papered
+over.
 
-## baseline `3104152c` — round-7 file `test_conv_truncation_r7.py`
+## round 8 — `test_conv_truncation_r8.py` (65 nodes) and the round-7 edits
+
+Rulings 「依据复审 #7（Claude，2026-12-08，FAIL fe4e3b1f）与验收 r7」: I13,
+M18, M19, 验收口径 (2)–(4).
+
+| Group | Nodes | r7 `fe4e3b1f` | r8 `82d2cd43` |
+| --- | --- | --- | --- |
+| I13 grid `test_money_brought_in_by_merge_or_alias_is_bad_option_for_every_type[{merge,alias,shared-anchor}-{key}-{int,float,quoted-str,tagged-float}]` | 36 | 18 red (all `int` and `quoted-str`: 2 requests sent); 18 green (`float`, `tagged-float`: already refused by I11) | 36 green |
+| I13 YAML 1.1 ints `test_yaml11_integer_brought_in_is_bad_option[{octal-017,hex-0x10,sexagesimal-1:30}-{merge,alias,shared-anchor}]` | 9 | 9 red (sent as 15 / 16 / 90) | 9 green |
+| I13 direct controls `test_money_written_directly_is_sent_control` (9), `test_direct_octal_looking_price_is_its_decimal_text_control` (2), `test_direct_non_decimal_integer_is_bad_option_control` (2) | 13 | green | green |
+| 验收口径 (3) `test_limit_equal_to_an_over_precision_reservation_is_refused` | 1 | green (ceiling since r7; documenting case) | green |
+| M18 `test_alias_fanout_is_capped_bad_option_under_a_second[audit7-470-bytes-7-levels\|9-levels]` | 2 | 2 red (child still running after 30 s) | 2 green |
+| M18 control `test_small_alias_reuse_still_reads_control` | 1 | green | green |
+| M19 `test_deep_nesting_without_anchor_says_too_deeply_nested[seq-3000\|map-3000\|seq-3000-in-options]` | 3 | 3 red (message `...recursive YAML anchor`) | 3 green |
+| r7 file: `test_money_merged_in_as_text_or_int_is_bad_option[in-quoted-string-merged\|out-int-merged\|limit-quoted-string-merged]` | 3 | 3 red (sent) | 3 green |
+| r7 file: M16 `test_recursive_anchor_is_a_controlled_error[*]` (now mandatory) and `alias-limit-1e-22-below` (now only `bad_option`) | 5 | green | green |
+
+Whole directory (264 nodes, no marker, no `--runxfail` needed):
+
+- r7 `fe4e3b1f`, 3.14: `35 failed, 229 passed` (the 35 red nodes above).
+- r8 `82d2cd43`, 3.14 and 3.11, twice each: `264 passed`.
+
+### What the round-8 file deliberately does not cover
+
+- A direct `!!float 0.28` on a money key (not brought in): ruling 验收口径
+  (1) can be read either way; `82d2cd43` (and `fe4e3b1f`) read it as the
+  text `0.28`.
+- The exact alias-expansion cap: only "the 470-byte / 9-level samples are
+  refused in < 1 s" and "a 100-leaf reuse still reads" are asserted.
+- CHANGELOG wording.
+
+## baseline `3104152c` — round-7 file `test_conv_truncation_r7.py` (historical, markers removed in round 8)
 
 `12 passed, 26 xfailed` (38 nodes, exit 0).  With `--runxfail`: `26 failed,
 12 passed`, every failure an `AssertionError` (preconditions raise
