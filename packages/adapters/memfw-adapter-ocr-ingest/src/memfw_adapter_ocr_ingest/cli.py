@@ -138,10 +138,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
+    # Everything after the first ``--server-command`` is the server argv, taken
+    # verbatim (a literal ``--`` included); argparse alone drops or rejects it (M-7).
+    verbatim_cmd: list[str] | None = None
+    if "--server-command" in raw_argv:
+        cut = raw_argv.index("--server-command")
+        verbatim_cmd = raw_argv[cut + 1 :]
+        raw_argv = raw_argv[: cut + 1]
     ns = parser.parse_args(raw_argv)
 
     if ns.command == "add":
         raw_cmd = getattr(ns, "server_command", None)
+        if verbatim_cmd is not None:
+            raw_cmd = verbatim_cmd
         if raw_cmd is None:
             ns.server_command = ()
         else:

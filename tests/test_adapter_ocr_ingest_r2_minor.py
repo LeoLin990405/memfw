@@ -41,3 +41,17 @@ def test_m6_pdf_info_without_words_per_page_is_bad_tool_result(rec: str | None) 
 @pytest.mark.parametrize(("wpp", "text_layer"), [(49.9, False), (50, True), (0, False)])
 def test_m6_words_per_page_still_routes(wpp: float, text_layer: bool) -> None:
     assert _parse_pdf_info(_info({"pages": 2, "words_per_page": wpp})) == (2, text_layer)
+
+
+def test_m7_server_argv_keeps_a_literal_double_dash() -> None:
+    """Audit M-7: ``--server-command python fake.py -- -x`` is taken verbatim."""
+
+    from memfw_adapter_ocr_ingest.cli import parse_args
+
+    ns = parse_args(
+        ["add", "x.pdf", "--candidates-dir", "c", "--server-command", "python", "f.py", "--", "-x"]
+    )
+    assert ns.server_command == ("python", "f.py", "--", "-x")
+    ns = parse_args(["add", "x.pdf", "--server-command", "bin", "--title", "T", "--"])
+    assert ns.server_command == ("bin", "--title", "T", "--")
+    assert ns.title is None
