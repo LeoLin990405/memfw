@@ -33,7 +33,9 @@ from memfw.context import (
     if_version_request,
     slots_request,
 )
+from memfw.core import parse_cache
 from memfw.core.errors import MemfwError, NotFoundError
+from memfw.core.markdown_parse import parse_memory_markdown
 from memfw.core.models import EventKind, MemoryDocument, Tier
 from memfw.core.repository import Repository
 from memfw.index.readonly import CjkShortAdmission, has_cjk
@@ -229,6 +231,16 @@ def _touch_returned(
         except (MemfwError, OSError, ValueError):
             failed = True
     return (ACCESS_ERROR,) if failed else ()
+
+
+def configure_parse_cache(root: Path, vault_yaml: VaultYamlSnapshot | None) -> None:
+    """Register or drop the parse cache of ``root`` per ``runtime.memory_parse_cache``.
+
+    An unreadable ``vault.yaml`` counts as off: that call runs the uncached path.
+    """
+
+    config = vault_yaml.config if vault_yaml is not None and not vault_yaml.error_code else None
+    parse_cache.configure(root, parse_cache.enabled_from_config(config))
 
 
 class Runtime:
@@ -701,6 +713,7 @@ class Runtime:
         if repository is None:
             repository = self.open_repository(vault_yaml=vault_yaml)
         vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
+        configure_parse_cache(repository.root, vault_yaml)
         payload = memory_search(
             self,
             repository,
@@ -1421,6 +1434,7 @@ class Runtime:
         vault_yaml = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
         if vault_yaml.error_code:
             raise RecallConfigError("bad_config", diagnostic=vault_yaml.error_code)
+        configure_parse_cache(repository.root, vault_yaml)
         provider_timeout, total_timeout, source_timeouts, inflight_cap, fanout_limit, wiring = (
             self._resolved_recall_limits(repository, vault_yaml=vault_yaml)
         )
@@ -2329,11 +2343,27 @@ class Runtime:
         if not memories_dir.exists():
             return []
         documents: list[MemoryDocument] = []
-        for path in sorted(memories_dir.glob("*.md")):
+        paths = sorted(memories_dir.glob("*.md"))
+        cache = (
+            parse_cache.for_root(repository.root)
+            if type(repository).parse is Repository.parse else None
+        )
+        if cache is not None:
+            cache.note_population(len(paths))
+        for path in paths:
             try:
-                with path.open("rb") as handle:
-                    raw_text = handle.read().decode("utf-8")
-                document = repository.parse(raw_text, expected_id=path.stem)
+                cached = (
+                    cache.read_document(
+                        path, path.stem, partial(parse_memory_markdown, expected_id=path.stem),
+                    )
+                    if cache is not None else None
+                )
+                if cached is not None:
+                    document = cached
+                else:
+                    with path.open("rb") as handle:
+                        raw_text = handle.read().decode("utf-8")
+                    document = repository.parse(raw_text, expected_id=path.stem)
             except (MemfwError, OSError, UnicodeDecodeError):
                 continue
             if self._visible(document, vault_yaml=vault_yaml):

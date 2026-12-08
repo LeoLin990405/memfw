@@ -31,6 +31,71 @@ _OPTIONAL_DEFAULT_FIELDS = (
 )
 
 
+def _unique_mapping(
+    loader: yaml.SafeLoader, node: yaml.nodes.MappingNode, deep: bool = False
+) -> dict[Any, Any]:
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise IntegrityError(f"Duplicate frontmatter key: {key}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """The pure-Python loader: its result or its exception is authoritative."""
+
+
+_UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _unique_mapping)
+
+#: The same loader on libyaml's scanner/parser (``None`` without libyaml). The
+#: constructor (duplicate keys, scalar types) is the Python one in both.
+_CUniqueKeyLoader: type[Any] | None = None
+if getattr(yaml, "__with_libyaml__", False):
+    _CUniqueKeyLoader = type("_CUniqueKeyLoader", (yaml.CSafeLoader,), {})
+    _CUniqueKeyLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _unique_mapping
+    )
+
+
+#: Characters with which libyaml was seen to accept text PyYAML rejects (or to
+#: read it differently): raw tab, CR, BOM, NEL/LS/PS line breaks, tags, block
+#: scalar indicators. Differential fuzzing (developer tests) found every
+#: disagreement inside these, plus ``?`` inside a flow collection.
+_LIBYAML_UNSAFE = frozenset("\t\r\ufeff\x85\u2028\u2029!>|")
+
+
+def libyaml_safe(text: str) -> bool:
+    """Whether ``text`` may be scanned by libyaml (else only the Python loader runs)."""
+
+    if not _LIBYAML_UNSAFE.isdisjoint(text):
+        return False
+    return "?" not in text or ("[" not in text and "{" not in text)
+
+
+def load_unique_frontmatter(raw: str) -> Any:
+    """``yaml.load`` with duplicate keys rejected: libyaml first, Python as the referee.
+
+    libyaml and PyYAML word some errors differently and disagree on a few
+    inputs (libyaml rejects an escaped lone surrogate that PyYAML accepts). So
+    any exception from the C loader re-runs the pure-Python loader, whose
+    value or exception is returned or raised: the accepted inputs, the values
+    and the error texts stay those of the Python loader.
+
+    The other way round (libyaml accepts, PyYAML rejects or reads otherwise)
+    was only seen with the characters :func:`libyaml_safe` refuses; such text
+    goes to the Python loader alone.
+    """
+
+    if _CUniqueKeyLoader is not None and libyaml_safe(raw):
+        try:
+            return yaml.load(raw, Loader=_CUniqueKeyLoader)  # noqa: S506 - SafeLoader based
+        except Exception:  # noqa: BLE001 - the Python loader below decides
+            pass
+    return yaml.load(raw, Loader=_UniqueKeyLoader)  # noqa: S506 - SafeLoader based
+
+
 def parse_memory_markdown(markdown: str, *, expected_id: str | None = None) -> MemoryDocument:
     """Validate frontmatter + body; raise :class:`IntegrityError` on any defect.
 
@@ -42,21 +107,6 @@ def parse_memory_markdown(markdown: str, *, expected_id: str | None = None) -> M
     if not markdown.startswith("---\n"):
         raise IntegrityError("Markdown is missing YAML frontmatter")
 
-    class UniqueKeyLoader(yaml.SafeLoader):
-        pass
-
-    def unique_mapping(
-        loader: yaml.SafeLoader, node: yaml.nodes.MappingNode, deep: bool = False
-    ) -> dict[Any, Any]:
-        mapping: dict[Any, Any] = {}
-        for key_node, value_node in node.value:
-            key = loader.construct_object(key_node, deep=deep)
-            if key in mapping:
-                raise IntegrityError(f"Duplicate frontmatter key: {key}")
-            mapping[key] = loader.construct_object(value_node, deep=deep)
-        return mapping
-
-    UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, unique_mapping)
     # The frontmatter ends at the first ``---`` line of its own, not at the
     # first ``---\n`` substring: a value such as ``x---`` or ``Q3---`` ends a
     # YAML line with those characters and must not truncate the mapping.
@@ -66,7 +116,7 @@ def parse_memory_markdown(markdown: str, *, expected_id: str | None = None) -> M
     raw = markdown[4 : closing + 1]
     body = markdown[closing + 5 :]
     try:
-        metadata = yaml.load(raw, Loader=UniqueKeyLoader)
+        metadata = load_unique_frontmatter(raw)
     except (ValueError, yaml.YAMLError) as exc:
         raise IntegrityError(f"Invalid Markdown frontmatter: {exc}") from exc
     if not isinstance(metadata, dict):

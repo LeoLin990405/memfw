@@ -345,6 +345,30 @@ memfw conversations reredact --root VAULT --apply --worker-state --vacuum --json
   `refused`, `verify_failed` or `failed_after_writes`; errors name the SQLite or
   OS error kind, never a value.
 
+## Session summary and list timeout
+
+Listing sessions (`conversations list`, MCP `conversations_list`, Fleet
+`conversation_list`) groups `conversation_turns` per session. On a large store
+that grouping costs seconds per call, so the store can keep it materialised:
+
+```bash
+memfw conversations sessions rebuild --root VAULT   # build or refill (writer lock held)
+memfw conversations sessions status --root VAULT    # absent | ok | stale
+memfw conversations sessions drop --root VAULT      # remove it; schema as if never built
+```
+
+- Ingest never creates the summary; only `rebuild` does. Once it exists, every
+  memfw write (ingest, opt-out, `reredact --apply`) refreshes the sessions it
+  touched in the same transaction. Plain-SQL triggers record each touched
+  session, so a writer that does not know the summary (an older memfw, the
+  sqlite3 shell) leaves it `stale`.
+- Lists read the summary only while it is `ok`; otherwise they group the
+  turns exactly as before. Either way the rows, their order and `next_offset`
+  are the same.
+- A session list stops at `runtime.conversations.list_timeout_ms` in
+  `vault.yaml` (default 20000, accepted 1000 to 120000) and fails with the
+  fixed error `conversation_list_timeout`: no partial list.
+
 ## Incremental refresh
 
 - `memfw history index` skips files whose size, mtime, ctime and inode are

@@ -597,3 +597,101 @@ def schedule(
         )
     except ConversationError as exc:
         raise _fail(exc) from exc
+
+
+sessions_app = typer.Typer(
+    help="The materialised session summary (conversation_sessions): rebuild, status, drop",
+    no_args_is_help=True,
+)
+app.add_typer(sessions_app, name="sessions")
+
+
+def _sessions_store(root: Path | None, store: Path | None) -> Path:
+    config, vault = read_config(root)
+    db = checked_location(store, config, vault=vault) if store else store_path(config, vault=vault)
+    if not db.is_file() or db.is_symlink():
+        raise ConversationError("conversation store is not available")
+    return db
+
+
+def _sessions_write(root: Path | None, store: Path | None, action: str) -> dict[str, Any]:
+    """Run ``rebuild`` or ``drop`` under the store's writer lock (autocommit connection)."""
+
+    import sqlite3
+    from contextlib import closing
+
+    from memfw.history import conversation_sessions
+    from memfw.history.conversations import store_writer_lock
+
+    db = _sessions_store(root, store)
+    with store_writer_lock(db) as held:
+        if not held:
+            raise ConversationError("conversation store is locked by another writer")
+        with closing(sqlite3.connect(db, timeout=30, isolation_level=None)) as connection:
+            if action == "rebuild":
+                result: dict[str, Any] = {
+                    "action": "rebuild",
+                    **conversation_sessions.rebuild(connection),
+                }
+            else:
+                result = {"action": "drop", "dropped": conversation_sessions.drop(connection)}
+            result["state"] = conversation_sessions.state(connection)
+    return result
+
+
+@sessions_app.command("rebuild")
+def sessions_rebuild(root: RootOption = None, store: StoreOption = None) -> None:
+    """Create or refill the summary from the turns (holds the writer lock while it runs).
+
+    Ingest never creates it; once it exists every memfw write keeps it current.
+    """
+
+    try:
+        typer.echo(_dump(_sessions_write(root, store, "rebuild")))
+    except (ConversationError, MemfwError, OSError) as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:  # sqlite3.Error and the like: the kind only, never a path
+        raise _fail(ConversationError(f"rebuild failed: {type(exc).__name__}")) from exc
+
+
+@sessions_app.command("status")
+def sessions_status(root: RootOption = None, store: StoreOption = None) -> None:
+    """``absent``, ``ok`` or ``stale`` (stale: lists group the turns until a sync or rebuild)."""
+
+    import sqlite3
+    from contextlib import closing
+    from urllib.parse import quote
+
+    from memfw.history import conversation_sessions
+
+    try:
+        db = _sessions_store(root, store)
+        uri = f"file:{quote(str(db))}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+            state = conversation_sessions.state(connection)
+            sessions = (
+                int(
+                    connection.execute(
+                        f"SELECT COUNT(*) FROM {conversation_sessions.TABLE}"
+                    ).fetchone()[0]
+                )
+                if state != "absent"
+                else 0
+            )
+        typer.echo(_dump({"state": state, "sessions": sessions}))
+    except (ConversationError, MemfwError, OSError) as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:  # sqlite3.Error: the kind only
+        raise _fail(ConversationError(f"status failed: {type(exc).__name__}")) from exc
+
+
+@sessions_app.command("drop")
+def sessions_drop(root: RootOption = None, store: StoreOption = None) -> None:
+    """Remove the summary, its triggers and meta keys (the schema is as if never built)."""
+
+    try:
+        typer.echo(_dump(_sessions_write(root, store, "drop")))
+    except (ConversationError, MemfwError, OSError) as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:  # sqlite3.Error: the kind only
+        raise _fail(ConversationError(f"drop failed: {type(exc).__name__}")) from exc

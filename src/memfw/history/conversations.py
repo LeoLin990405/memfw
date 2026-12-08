@@ -92,6 +92,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from . import conversation_sessions
 from .index import HistoryError
 from .injected import has_content, strip_structural
 from .redact import has_secret, redact
@@ -303,6 +304,20 @@ class IngestCounts:
     def as_dict(self) -> dict[str, Any]:
         out = {key: value for key, value in self.__dict__.items() if key != "extra"}
         return out | self.extra
+
+
+def _sync_sessions(connection: sqlite3.Connection) -> None:
+    """Re-aggregate the sessions this transaction touched (``conversation_sessions``).
+
+    A no-op when the summary table was never built. A failure leaves the dirty
+    keys in place, so readers see the table as stale and group the turns
+    instead; it never fails the ingest.
+    """
+
+    try:
+        conversation_sessions.sync(connection)
+    except sqlite3.Error:
+        pass
 
 
 class ConversationStore:
@@ -634,6 +649,7 @@ class ConversationStore:
                         simple_path=self._simple_path,
                         simple_loader=self._simple_loader,
                     )
+                _sync_sessions(connection)
                 return counts
             self._force = self._optout_changed(connection, reader.agent)
             relabel = self._labels_changed(connection, reader.agent)
@@ -671,6 +687,7 @@ class ConversationStore:
                         simple_path=self._simple_path,
                         simple_loader=self._simple_loader,
                     )
+            _sync_sessions(connection)
         return counts
 
     def _guarded(
@@ -688,6 +705,7 @@ class ConversationStore:
             connection.rollback()
             counts.sessions_failed += 1
         else:
+            _sync_sessions(connection)
             connection.commit()
 
     def _ingest_session(

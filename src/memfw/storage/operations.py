@@ -7,9 +7,11 @@ import hashlib
 import logging
 import shutil
 from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
+from ..core import parse_cache
 from ..core.common import sha256_text
 from ..core.context import RepositoryHost
 from ..core.epistemic import (
@@ -24,6 +26,7 @@ from ..core.epistemic import (
     validate_open_question_references,
 )
 from ..core.errors import DeletedContentUnavailable, IntegrityError, NotFoundError
+from ..core.markdown_parse import parse_memory_markdown
 from ..core.models import (
     EventKind,
     Layer,
@@ -42,6 +45,7 @@ from ..ports.privacy import (
 )
 from ..storage import with_archived_body
 from ..storage.evidence import evidence_fsck_issues, gate_evidence_classes
+from ..storage.markdown import MarkdownStorageMixin
 from ..storage.transactions import _serialized
 
 _LOG = logging.getLogger(__name__)
@@ -209,6 +213,17 @@ class MemoryOperationsMixin:
         path = self._current_path(memory_id)
         if not path.exists():
             raise NotFoundError(f"Memory not found: {memory_id}")
+        cache = parse_cache.for_root(self.root)
+        if cache is not None and cast(Any, type(self)).parse is MarkdownStorageMixin.parse:
+            # Same parse, keyed by the file's signature; ``None``: not a regular
+            # file opened without following links, so read it as before.
+            cached = cache.read_document(
+                path,
+                memory_id,
+                partial(parse_memory_markdown, expected_id=memory_id),
+            )
+            if cached is not None:
+                return cast(MemoryDocument, cached)
         return self.parse(path.read_bytes().decode("utf-8"), expected_id=memory_id)
 
     def list(self: RepositoryHost) -> list[MemoryDocument]:
