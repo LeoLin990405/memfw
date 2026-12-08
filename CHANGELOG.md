@@ -23,10 +23,31 @@ projections out of the vault; see the 0.4.0
   the memory and each neighbour are judged against the vault at the new
   `--root` option (default `.`) by the same rule as MCP `memory_related`
   (tenant, allowed sources, clearance). A withheld memory reads as
-  `error: Memory not found: <id>`; an unopenable vault or unreadable projection
-  fails closed with `vault_unavailable` / `related_unavailable` (exit 2, no
-  path). Without a clearance the output is unchanged. Rollback:
-  `privacy.related_clearance: false` in `vault.yaml` (known gap G6).
+  `error: Memory not found: <id>` (also an id the vault cannot hold, such as
+  `a/b`); a memory of another tenant reads as
+  `error: memory is not visible in this tenant`. An unopenable vault or
+  `vault.yaml` fails closed with `vault_unavailable`, an unreadable projection
+  or any row that cannot be judged or printed with `related_unavailable`
+  (exit 2, no path, no traceback). Without a clearance the output is
+  unchanged. Rollback: `privacy.related_clearance: false` in `vault.yaml`
+  (a real boolean; read before any other setting, so an unrelated bad setting
+  cannot block it) (known gap G6).
+- Known boundaries (`docs/cli-mcp-parity.md`): MCP `memory_related` keeps its
+  baseline floor of one result and its 50-row prefetch, while the CLI prints
+  nothing for `--limit 0` and counts `--limit` over visible rows only; the
+  three entries name the same ids for `limit >= 1` when the visible
+  neighbours fall inside the 50-row MCP window.
+
+### Known issues
+
+- Related rows print the title and path stored in the derived projection; after
+  a memory changes privacy and title without a `memory-related-build`, every
+  entry (CLI, MCP, Fleet) can still show the old text. Planned as one
+  cross-entry fix (`fix-related-projection-staleness`, 0.8.4).
+- Reading a related projection built before the `tenant`/`scope` columns adds
+  those columns (`ALTER TABLE`) on every entry; the vault Markdown is never
+  written. Planned in the same follow-up (read-only connection, missing
+  columns read as defaults).
 
 ## [0.8.1] — 2026-12-03
 

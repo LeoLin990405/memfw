@@ -39,7 +39,7 @@ end with why it was not filled here).
 | Supersede | `supersede` | — | — | by design |
 | Move layer | `layer-set`, `layer set` | — | — | by design |
 | Vault status / counts | `stats`, `tiers status`, `log verify` | `memory_status` | `/health` (liveness only) | none: same data, different shape |
-| Related memories | `memory-related` (derived edge DB; under `MEMFW_MCP_CLEARANCE` judged against `--root` by the `memory_related` rule) | `memory_related` | `/related` | none |
+| Related memories | `memory-related` (derived edge DB; under `MEMFW_MCP_CLEARANCE` judged against `--root` by the `memory_related` rule, same `tenant=` projection read) | `memory_related` | `/related` | boundaries only: CLI `--limit 0` prints `[]` where MCP keeps its baseline floor of one; MCP prefetches 50 rows, the CLI judges every row, so the id sets match for `limit >= 1` when the visible neighbours fall inside the 50-row MCP window |
 | Stage a candidate | — | `memory_remember` | `/stage` | CLI: by design (a human uses `add`) |
 
 ## Open questions (U1)

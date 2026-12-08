@@ -594,7 +594,8 @@ order and scores are unchanged). An empty answer says which kind of empty it is
   `legacy_privacy_default` when it is missing, `local-private` when that is unset), `privacy:`
   and `sensitivity:` tags and a top-level `sensitivity:` key; an unrecognised value is never
   admitted. A clearance is opt-in on every exit: the HTTP service (`MEMFW_READONLY_CLEARANCE`),
-  `okf export --clearance`, the notes server and the memfw MCP server (`MEMFW_MCP_CLEARANCE`).
+  `okf export --clearance`, the notes server, the memfw MCP server (`MEMFW_MCP_CLEARANCE`) and
+  `memfw memory-related` (`MEMFW_MCP_CLEARANCE`, judged against the vault at `--root`).
   Writes keep the level, and only a person may loosen it.
 - **No silent model calls.** Every model hook (`--backend`, `--summarize`, `--judge`,
   `--drafter`) is off by default, and a non-local one needs `--allow-cloud`; a non-local

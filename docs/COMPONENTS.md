@@ -405,11 +405,14 @@ memfw notes related-sections-build --notes-db /tmp/notes.sqlite \
 With `MEMFW_MCP_CLEARANCE` set, `memfw memory-related` applies the same rule as
 MCP `memory_related` (tenant, allowed sources, clearance) against the vault at
 `--root` (default `.`): a neighbour the clearance withholds is left out, and a
-withheld memory reads as `error: Memory not found: <id>` (exit 2). An
-unopenable vault prints `error: vault_unavailable` and an unreadable projection
-`error: related_unavailable` (exit 2, no path). `privacy.related_clearance:
-false` in `vault.yaml` (a real boolean) restores the unfiltered read. Without a
-clearance the output is unchanged.
+withheld memory (or an id the vault cannot hold) reads as
+`error: Memory not found: <id>` (exit 2). An unopenable vault or `vault.yaml`
+prints `error: vault_unavailable`, an unreadable projection or a row that
+cannot be judged or printed `error: related_unavailable` (exit 2, no path, no
+traceback). `privacy.related_clearance: false` in `vault.yaml` (a real
+boolean, read before any other setting) restores the unfiltered read. Without
+a clearance the output is unchanged. Limit and prefetch boundaries against
+MCP are listed in `docs/cli-mcp-parity.md`.
 
 Section/item edges carry tenant/scope filters. A 100-pair human annotation CSV
 can be generated with `memfw.related_annotation.generate_pairs` and calibrated

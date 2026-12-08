@@ -1615,22 +1615,26 @@ def memory_related(
         ),
     ] = Path("."),
 ) -> None:
-    """Read related current memories from the derived edge projection.
-
-    With ``MEMFW_MCP_CLEARANCE`` set, the memory and every neighbour are judged
-    against the vault at ``--root`` by the same rule as MCP ``memory_related``
-    (tenant, allowed sources, clearance); a withheld memory reads as not found.
-    """
+    """Read related current memories from the derived edge projection."""
+    # With MEMFW_MCP_CLEARANCE set, the memory and every neighbour are judged
+    # against the vault at --root by the same rule as MCP memory_related
+    # (tenant, allowed sources, clearance); a withheld memory reads as not
+    # found. Kept out of the docstring so --help differs from the baseline
+    # only by the --root option.
     from .ports.privacy import parse_clearance
     from .runtime.settings import CLEARANCE_ENV
 
-    if parse_clearance(os.environ.get(CLEARANCE_ENV)) is None:
-        related = RelatedIndex(related_db).related("memory", memory_id, limit=limit)
-    else:
-        related = _cleared_memory_related(root, related_db, memory_id, limit)
+    if parse_clearance(os.environ.get(CLEARANCE_ENV)) is not None:
+        cleared = _cleared_memory_related(root, related_db, memory_id, limit)
+        if cleared is not None:
+            typer.echo(cleared)
+            return
     typer.echo(
         json.dumps(
-            {"memory_id": memory_id, "related": related},
+            {
+                "memory_id": memory_id,
+                "related": RelatedIndex(related_db).related("memory", memory_id, limit=limit),
+            },
             ensure_ascii=False,
             indent=2,
         )
@@ -1639,12 +1643,16 @@ def memory_related(
 
 def _cleared_memory_related(
     root: Path, related_db: Path, memory_id: str, limit: int
-) -> list[dict[str, Any]]:
-    """``memory-related`` under a clearance: fail closed, no path in any error.
+) -> str | None:
+    """``memory-related`` under a clearance, serialized; fail closed, no path in any error.
 
-    The switch ``privacy.related_clearance: false`` (a real boolean) in the
-    vault's ``vault.yaml`` restores the unfiltered projection read.
+    Returns ``None`` when the switch ``privacy.related_clearance: false`` (a
+    real boolean) in the vault's ``vault.yaml`` restores the unfiltered
+    baseline read. The switch is read with the vault opener and ``vault.yaml``
+    alone, before any ``Runtime`` is built, so an unrelated setting the
+    ``Runtime`` would reject cannot block the rollback.
     """
+    from .ports.types import MEMORY_ID_RE
     from .runtime.memories import related_clearance_enabled, visible_related_rows
 
     def fail(message: str) -> NoReturn:
@@ -1652,24 +1660,47 @@ def _cleared_memory_related(
         raise typer.Exit(code=2)
 
     try:
-        repository, runtime, _caller_app = _cli_runtime(root)
-        enabled = related_clearance_enabled(repository.read_config())
+        enabled = related_clearance_enabled(_repo(root).read_config())
     except (MemfwError, OSError, ValueError, typer.BadParameter):
         fail("vault_unavailable")
     if not enabled:
-        return RelatedIndex(related_db).related("memory", memory_id, limit=limit)
+        return None
     try:
-        document = repository.get(memory_id)
+        repository, runtime, _caller_app = _cli_runtime(root)
+    except (MemfwError, OSError, ValueError, typer.BadParameter):
+        fail("vault_unavailable")
+    if not MEMORY_ID_RE.fullmatch(memory_id):
+        # Not a memory id the vault could hold: the vault has no such memory.
+        fail(f"Memory not found: {memory_id}")
+    try:
+        try:
+            document = repository.get(memory_id)
+        except IntegrityError as exc:
+            # A file found under another spelling of the id (a case-insensitive
+            # file system) is not this memory.
+            if str(exc) != "Frontmatter id does not match filename":
+                raise
+            raise NotFoundError(f"Memory not found: {memory_id}") from exc
         runtime.require_visible(document)
-        rows = RelatedIndex(related_db).related("memory", memory_id, limit=sys.maxsize)
+        rows = RelatedIndex(related_db).related(
+            "memory", memory_id, limit=sys.maxsize, tenant=runtime.tenant
+        )
+        for row in rows:
+            for field in ("title", "path"):
+                if not isinstance(row.get(field), str | None):
+                    raise TypeError("related row field is not text")
         found = visible_related_rows(repository, rows, runtime.visible)
+        return json.dumps(
+            {"memory_id": memory_id, "related": found[: max(0, limit)]},
+            ensure_ascii=False,
+            indent=2,
+        )
     except NotFoundError:
         fail(f"Memory not found: {memory_id}")
     except Exception as exc:  # noqa: BLE001 - any unjudgeable state fails closed
         if isinstance(exc, ValueError) and str(exc) == "memory is not visible in this tenant":
             fail(str(exc))
         fail("related_unavailable")
-    return found[: max(0, limit)]
 
 
 @app.command("review")

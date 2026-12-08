@@ -444,3 +444,176 @@ def test_fleet_related_uses_remote_clearance(
     assert [row["id"] for row in json.loads(result["content"][0]["text"])["related"]] == ["m-sh"]
     withheld = _mcp_related(Gateway(repo.root, fleet_compat=True), "m-priv", capsys)
     assert withheld["isError"] is True
+
+
+# --- r2: audit I-A, I-B, M-1, M-4, M-6 and repeatability ----------------------------
+
+
+def _set_item_column(repo: Repository, memory_id: str, column: str, value: object) -> None:
+    import sqlite3
+
+    connection = sqlite3.connect(repo.root / ".memfw-related.sqlite")
+    connection.execute(
+        f"UPDATE related_items SET {column}=? WHERE source='memory' AND id=?",  # noqa: S608
+        (value, memory_id),
+    )
+    connection.commit()
+    connection.close()
+
+
+def _assert_fails_closed(result: Any, message: str, repo: Repository) -> None:
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert result.stderr == f"error: {message}\n"
+    assert "Traceback" not in result.stderr
+    assert str(repo.root) not in result.stderr
+
+
+@pytest.mark.parametrize("column", ["title", "path"])
+def test_blob_row_field_fails_closed_under_clearance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, column: str
+) -> None:
+    """I-A: a row field JSON cannot carry is ``related_unavailable``, not a traceback."""
+
+    repo = _vault(tmp_path)
+    _set_item_column(repo, "m-sh", column, b"\x00blob")
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", REMOTE)
+    _assert_fails_closed(_cli(repo, "m-pub"), "related_unavailable", repo)
+
+
+def test_blob_evidence_method_fails_closed_under_clearance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I-A: serialization itself sits inside the fail-closed mapping."""
+
+    import sqlite3
+
+    repo = _vault(tmp_path)
+    connection = sqlite3.connect(repo.root / ".memfw-related.sqlite")
+    # Without a "method" key in the evidence JSON the raw column reaches the output.
+    connection.execute("UPDATE related_edges SET method=?, evidence='{}'", (b"\x00blob",))
+    connection.commit()
+    connection.close()
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", REMOTE)
+    _assert_fails_closed(_cli(repo, "m-pub"), "related_unavailable", repo)
+
+
+def test_switch_off_ignores_unrelated_runtime_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I-B: with the switch off, a setting the Runtime rejects cannot block the rollback."""
+
+    repo = _vault(tmp_path)
+    plain = {memory_id: _cli(repo, memory_id) for memory_id in ("m-pub", "m-priv")}
+    config = repo.read_config()
+    config["privacy"] = {"related_clearance": False}
+    repo.configure(config)
+    monkeypatch.setenv("MEMFW_RECALL_FTS_TERM_FALLBACK", "bogus")
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", REMOTE)
+    for memory_id, expected in plain.items():
+        off = _cli(repo, memory_id)
+        assert (off.exit_code, off.stdout, off.stderr) == (
+            expected.exit_code,
+            expected.stdout,
+            expected.stderr,
+        )
+    assert sorted(_ids(plain["m-pub"])) == ["m-priv", "m-sh"]
+
+
+def test_switch_on_with_rejected_runtime_setting_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _vault(tmp_path)
+    monkeypatch.setenv("MEMFW_RECALL_FTS_TERM_FALLBACK", "bogus")
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", REMOTE)
+    _assert_fails_closed(_cli(repo, "m-pub"), "vault_unavailable", repo)
+
+
+def test_stale_projection_tenant_agrees_with_native_mcp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """M-4: the CLI passes ``tenant=`` to the projection read, as MCP does."""
+
+    from memfw.mcp.server import Gateway
+
+    repo = _vault(tmp_path, {"m-up": "PUBLIC"})
+    _set_item_column(repo, "m-sh", "tenant", "stale-other-tenant")
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", REMOTE)
+    result = _mcp_related(Gateway(repo.root), "m-pub", capsys)
+    assert result["isError"] is False
+    native_ids = [row["id"] for row in json.loads(result["content"][0]["text"])["related"]]
+    assert native_ids == ["m-up"]
+    assert _ids(_cli(repo, "m-pub")) == native_ids
+
+
+def test_stale_projection_subject_tenant_reads_empty_like_mcp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from memfw.mcp.server import Gateway
+
+    repo = _vault(tmp_path)
+    _set_item_column(repo, "m-pub", "tenant", "stale-other-tenant")
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", REMOTE)
+    result = _mcp_related(Gateway(repo.root), "m-pub", capsys)
+    assert json.loads(result["content"][0]["text"])["related"] == []
+    assert _ids(_cli(repo, "m-pub")) == []
+
+
+@pytest.mark.parametrize("bad_id", ["M-PUB", "", "a/b", "../vault", "m-pub\nx", "-x"])
+def test_invalid_id_reads_as_not_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_id: str
+) -> None:
+    """M-6: an id the vault cannot hold is ``Memory not found``, not ``related_unavailable``."""
+
+    repo = _vault(tmp_path)
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", REMOTE)
+    args = ["memory-related", "--related-db", str(repo.root / ".memfw-related.sqlite"),
+            "--root", str(repo.root), "--", bad_id]
+    result = CliRunner().invoke(app, args)
+    _assert_fails_closed(result, f"Memory not found: {bad_id}", repo)
+
+
+def test_help_adds_only_the_root_option() -> None:
+    """M-1: the clearance note lives in a comment, not in the help text."""
+
+    text = CliRunner().invoke(app, ["memory-related", "--help"], terminal_width=200).stdout
+    assert "Read related current memories from the derived edge projection." in text
+    assert "--root" in text
+    assert "withheld memory" not in text
+    assert "allowed sources" not in text
+
+
+def _subprocess_run(args: list[str], env: dict[str, str]) -> tuple[int, bytes, bytes]:
+    import subprocess
+    import sys
+
+    code = "import sys; from memfw.cli import app; sys.argv[0] = 'memfw'; app()"
+    done = subprocess.run(  # noqa: S603 - fixed interpreter, synthetic vault
+        [sys.executable, "-c", code, *args], env=env, capture_output=True, check=False,
+        timeout=120,
+    )
+    return done.returncode, done.stdout, done.stderr
+
+
+@pytest.mark.parametrize("clearance", [None, REMOTE])
+def test_output_is_byte_stable_across_five_runs(
+    tmp_path: Path, clearance: str | None
+) -> None:
+    """Decision 5: the same command five times (different hash seeds) prints the same bytes."""
+
+    import os
+
+    repo = _vault(tmp_path, {"m-up": "PUBLIC"})
+    env = {key: value for key, value in os.environ.items()
+           if key not in ENV_KEYS and "proxy" not in key.lower()}
+    env["HOME"] = str(tmp_path / "home")
+    if clearance is not None:
+        env["MEMFW_MCP_CLEARANCE"] = clearance
+    args = ["memory-related", "m-pub", "--related-db", str(repo.root / ".memfw-related.sqlite"),
+            "--root", str(repo.root)]
+    runs = []
+    for seed in ("0", "1", "2", "3", "4"):
+        runs.append(_subprocess_run(args, {**env, "PYTHONHASHSEED": seed}))
+    assert runs[0][0] == 0, runs[0]
+    assert json.loads(runs[0][1])["related"]
+    assert all(run == runs[0] for run in runs[1:])

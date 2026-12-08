@@ -222,6 +222,16 @@ memfw notes related-sections-build --notes-db /tmp/notes.sqlite \
   --related-db /tmp/related.sqlite --max-sections 2000
 ```
 
+设了 `MEMFW_MCP_CLEARANCE` 时，`memfw memory-related` 按 `--root`（默认 `.`）处的
+vault，用与 MCP `memory_related` 相同的规则（tenant、允许的来源、clearance）判定：
+clearance 不允许的关联条目不输出；记忆本身被扣下时输出 `error: Memory not found: <id>`
+（vault 不可能有的 id 也一样），退出码 2；其他 tenant 的记忆输出
+`error: memory is not visible in this tenant`。vault 或 `vault.yaml` 打不开时输出
+`error: vault_unavailable`；派生库读不出、或有行无法判定/输出时输出
+`error: related_unavailable`；都是退出码 2，不带路径和 traceback。回滚开关：
+`vault.yaml` 写 `privacy: {related_clearance: false}`（必须是真布尔，先于其它设置读取），
+回到不过滤的原输出。未设 clearance 时输出不变。
+
 section/条目边带有 tenant/scope 过滤器。可用 `memfw.related_annotation.generate_pairs` 生成 100 对人工标注 CSV，并在填写标签后用 `calibrate` 校准。
 
 MCP 工具 `memory_related` 暴露记忆关联边；配置 related DB 后，可通过 notes MCP 使用 `notes_related`。关联边是派生数据，绝不写入 Markdown，且只为当前记忆建立索引。
