@@ -442,7 +442,7 @@ def test_load_adapters_isolated_unimportable_preserves_index_and_hides_options(
     assert loaded == ()
     assert failed == (
         FailedAdapter(name="adapter_1", code="not_importable"),
-        FailedAdapter(name="ext_err", code="factory_error"),
+        FailedAdapter(name="adapter_2", code="factory_error"),
     )
     assert secret not in repr(failed)
 
@@ -611,11 +611,11 @@ def test_recall_duplicate_pointer_adapter_name_isolated_under_adapter_index(
     assert "source_error:adapter_1" in payload["retrieval_health"]["reasons"]
     assert payload["retrieval_health"]["by_source"]["memory"]["status"] == "ok"
     scope_by_name = {row.source: row for row in scope_rows}
-    assert scope_by_name["ext_ptr"].status == "ok"
+    assert scope_by_name["adapter_0"].status == "ok"
     assert scope_by_name["adapter_1"].status == "unavailable"
     assert scope_by_name["adapter_1"].reason == "source_error:adapter_1"
     assert any(
-        row["source"] == "ext_ptr" and row["title"] == "Primary Pointer Hit"
+        row["source"] == "adapter_0" and row["title"] == "Primary Pointer Hit"
         for row in payload["results"]
     )
     assert not any(row.get("title") == "Duplicate Pointer Hit" for row in payload["results"])
@@ -688,14 +688,14 @@ def test_recall_pointer_adapter_reports_busy_when_runner_saturated(
     assert provider.pointer_calls == 0
     assert any(row["source"] == "memory" for row in payload["results"])
     assert not any(row["source"] == "ext_busy" for row in payload["results"])
-    assert payload["degraded"] == {"ext_busy": "source_busy:ext_busy"}
-    assert "source_busy:ext_busy" in payload["retrieval_health"]["reasons"]
-    assert "source_unavailable:ext_busy" in payload["retrieval_health"]["reasons"]
-    assert "ext_busy" in payload["sources"]
-    busy_rows = [row for row in scope_rows if row.source == "ext_busy"]
+    assert payload["degraded"] == {"adapter_0": "source_busy:adapter_0"}
+    assert "source_busy:adapter_0" in payload["retrieval_health"]["reasons"]
+    assert "source_unavailable:adapter_0" in payload["retrieval_health"]["reasons"]
+    assert "adapter_0" in payload["sources"]
+    busy_rows = [row for row in scope_rows if row.source == "adapter_0"]
     assert len(busy_rows) == 1
     assert busy_rows[0].status == "busy"
-    assert busy_rows[0].reason == "source_busy:ext_busy"
+    assert busy_rows[0].reason == "source_busy:adapter_0"
 
 
 # ---------------------------------------------------------------------------
@@ -754,7 +754,7 @@ def test_recall_launches_pointer_adapter_before_ensure_index_completes(
     assert payload["ok"] is True
     assert observed["launched_before_ensure_index"] is True
     assert any(row["source"] == "memory" for row in payload["results"])
-    assert any(row["source"] == "ext_parallel" for row in payload["results"])
+    assert any(row["source"] == "adapter_0" for row in payload["results"])
 
 
 def test_recall_explicit_adapter_mode_off_skips_pointer_adapters(
@@ -836,7 +836,7 @@ def test_recall_wiring_source_timeouts_overrides_adapter_timeout(
         {
             "runtime": {
                 "recall": {
-                    "source_timeouts": {"slow_ptr": 0.05},
+                    "source_timeouts": {"adapter_0": 0.05},
                     "adapters": [
                         {
                             "factory": "fake_slow_ptr_mod:factory",
@@ -860,13 +860,13 @@ def test_recall_wiring_source_timeouts_overrides_adapter_timeout(
     assert payload["ok"] is True
     assert any(row["source"] == "memory" for row in payload["results"])
     assert not any(row["source"] == "slow_ptr" for row in payload["results"])
-    assert payload["degraded"] == {"slow_ptr": "source_timeout:slow_ptr"}
-    assert "source_timeout:slow_ptr" in payload["retrieval_health"]["reasons"]
-    assert "source_unavailable:slow_ptr" in payload["retrieval_health"]["reasons"]
-    timeout_rows = [row for row in scope_rows if row.source == "slow_ptr"]
+    assert payload["degraded"] == {"adapter_0": "source_timeout:adapter_0"}
+    assert "source_timeout:adapter_0" in payload["retrieval_health"]["reasons"]
+    assert "source_unavailable:adapter_0" in payload["retrieval_health"]["reasons"]
+    timeout_rows = [row for row in scope_rows if row.source == "adapter_0"]
     assert len(timeout_rows) == 1
     assert timeout_rows[0].status == "timeout"
-    assert timeout_rows[0].reason == "source_timeout:slow_ptr"
+    assert timeout_rows[0].reason == "source_timeout:adapter_0"
 
 
 # ---------------------------------------------------------------------------
@@ -925,12 +925,12 @@ def test_recall_canonical_scope_rows_ordering(
 
     scope_sources = [row.source for row in scope_rows]
     # Built-in memory provider ("fts") -> notes -> conversations -> failed/pointer adapters
-    assert scope_sources == ["fts", "notes", "conversations", "adapter_0", "catalog_ext"]
+    assert scope_sources == ["fts", "notes", "conversations", "adapter_0", "adapter_1"]
     assert payload["sources"] == scope_sources
     assert scope_sources.index("fts") < scope_sources.index("notes")
     assert scope_sources.index("notes") < scope_sources.index("conversations")
     assert scope_sources.index("conversations") < scope_sources.index("adapter_0")
-    assert scope_sources.index("conversations") < scope_sources.index("catalog_ext")
+    assert scope_sources.index("conversations") < scope_sources.index("adapter_1")
     assert scope_sources.index("adapter_0") > scope_sources.index("notes")
 
     by_source = payload["retrieval_health"]["by_source"]
@@ -1033,17 +1033,18 @@ def test_recall_failure_isolation_no_secret_leak_and_pointer_row_contract(
     assert "Private Pointer Entry" not in serialized
     assert "Unmarked Pointer Entry" not in serialized
 
-    assert payload["degraded"] == {"broken_ext": "source_error:broken_ext"}
+    assert payload["degraded"] == {"adapter_0": "source_error:adapter_0"}
     assert "memory" not in payload["degraded"]
     assert "catalog_ext" not in payload["degraded"]
+    assert "broken_ext" not in payload["degraded"]
 
     memory_rows = [row for row in payload["results"] if row["source"] == "memory"]
-    pointer_rows = [row for row in payload["results"] if row["source"] == "catalog_ext"]
+    pointer_rows = [row for row in payload["results"] if row["source"] == "adapter_1"]
     assert memory_rows
     assert len(pointer_rows) == 1
 
     ptr = pointer_rows[0]
-    assert ptr["source"] == "catalog_ext"
+    assert ptr["source"] == "adapter_1"
     assert ptr["title"] == "Public Pointer Entry"
     assert ptr["matched_sources"] == ["guide-alpha", "guide-beta"]
     assert ptr["synced_at"] == "2026-01-08T12:00:00Z"
@@ -1127,16 +1128,16 @@ def test_recall_pointer_failure_modes_emit_only_allowed_health_reason_prefixes(
     assert payload["ok"] is True
     assert any(row["source"] == "memory" for row in payload["results"])
     assert payload["degraded"] == {
-        "ext_stale": "unavailable:index_stale",
-        "ext_offline": "source_unavailable:ext_offline",
-        "ext_boom": "source_error:ext_boom",
+        "adapter_0": "unavailable:index_stale",
+        "adapter_1": "source_unavailable:adapter_1",
+        "adapter_2": "source_error:adapter_2",
     }
 
     reasons = list(payload["retrieval_health"]["reasons"])
-    assert "source_unavailable:ext_stale" in reasons
-    assert "source_unavailable:ext_offline" in reasons
-    assert "source_unavailable:ext_boom" in reasons
-    assert "source_error:ext_boom" in reasons
+    assert "source_unavailable:adapter_0" in reasons
+    assert "source_unavailable:adapter_1" in reasons
+    assert "source_unavailable:adapter_2" in reasons
+    assert "source_error:adapter_2" in reasons
     assert "unavailable:index_stale" not in reasons
 
     non_semantic_reasons = [r for r in reasons if r != "semantic_unavailable"]
@@ -1148,7 +1149,7 @@ def test_load_adapters_isolated_reserves_failed_names_against_later_collision(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A failed adapter's recorded key must stay reserved so later entries cannot collide."""
+    """An undeclared factory failure is keyed by index and does not reserve SPEC.name."""
 
     def _boom_factory(_settings: Mapping[str, Any]) -> Any:
         raise RuntimeError("init failed")
@@ -1195,10 +1196,11 @@ def test_load_adapters_isolated_reserves_failed_names_against_later_collision(
         root=tmp_path,
         embedder=None,
     )
-    assert loaded == ()
+    assert len(loaded) == 1
+    assert loaded[0].index == 1
+    assert loaded[0].provider.name == "dup_src"
     assert failed == (
-        FailedAdapter(name="dup_src", code="factory_error"),
-        FailedAdapter(name="adapter_1", code="duplicate_name"),
+        FailedAdapter(name="adapter_0", code="factory_error"),
         FailedAdapter(name="adapter_2", code="factory_error"),
     )
 
@@ -1222,13 +1224,14 @@ def test_load_adapters_isolated_reserves_failed_names_against_later_collision(
     assert payload["ok"] is True
     assert any(row["source"] == "memory" for row in payload["results"])
     assert not any(row["source"] == "dup_src" for row in payload["results"])
-    assert payload["degraded"] == {
-        "dup_src": "source_error:dup_src",
-        "adapter_1": "source_error:adapter_1",
-    }
+    assert any(
+        row["source"] == "adapter_1" and row["title"] == "Should Not Load"
+        for row in payload["results"]
+    )
+    assert payload["degraded"] == {"adapter_0": "source_error:adapter_0"}
     scope_names = [row.source for row in captured]
     assert len(scope_names) == len(set(scope_names))
-    assert healthy_dup.pointer_calls == 0
+    assert healthy_dup.pointer_calls == 1
 
 
 @pytest.mark.parametrize(
@@ -1333,11 +1336,11 @@ def test_compat_recall_classifies_direct_timeout_error_as_source_timeout(
 
     assert payload["ok"] is True
     assert any(row["source"] == "memory" for row in payload["results"])
-    assert payload["degraded"] == {"ext_timeout": "source_timeout:ext_timeout"}
+    assert payload["degraded"] == {"adapter_0": "source_timeout:adapter_0"}
     reasons = set(payload["retrieval_health"]["reasons"])
-    assert "source_timeout:ext_timeout" in reasons
-    assert "source_unavailable:ext_timeout" in reasons
-    assert "source_error:ext_timeout" not in reasons
-    ext_scopes = [row for row in captured if row.source == "ext_timeout"]
+    assert "source_timeout:adapter_0" in reasons
+    assert "source_unavailable:adapter_0" in reasons
+    assert "source_error:adapter_0" not in reasons
+    ext_scopes = [row for row in captured if row.source == "adapter_0"]
     assert len(ext_scopes) == 1
     assert ext_scopes[0].status == "timeout"

@@ -195,8 +195,20 @@ def _isolated_failure_name(
     names: Collection[str],
     module: Any | None = None,
 ) -> str:
-    """Config ``source`` when it is present, else the declared ``SPEC.source_name``."""
+    """Degraded key for one failed load.
 
+    A module that imported uses ``SPEC.source_name`` when that name is declared
+    and still free. Otherwise the key is ``adapter_<index>``. A configured
+    ``source``, ``SPEC.name``, and ``options.label`` are not an identity.
+    A module that never imported keeps a non-reserved configured ``source``
+    (the ``source: notebooks`` missing-module case) and otherwise the index.
+    """
+
+    if module is not None:
+        declared = _declared_source_name(module)
+        if declared and declared not in names:
+            return declared
+        return f"adapter_{orig_idx}"
     configured = entry.source
     if (
         isinstance(configured, str)
@@ -206,13 +218,6 @@ def _isolated_failure_name(
         and configured != "manual"
     ):
         return configured
-    if module is not None:
-        declared = _declared_source_name(module)
-        if declared and declared not in names:
-            return declared
-        guessed = _spec_name_or_fallback(module, orig_idx, taken=names)
-        if guessed != "notebooks":
-            return guessed
     return f"adapter_{orig_idx}"
 
 
@@ -458,7 +463,10 @@ def load_adapters_isolated(
             _record_failure(known_name, "not_a_provider")
             continue
         if not isinstance(name, str) or name in names:
-            _record_failure(_isolated_failure_name(entry, orig_idx, names), "duplicate_name")
+            _record_failure(
+                _isolated_failure_name(entry, orig_idx, names, module),
+                "duplicate_name",
+            )
             continue
         names.add(name)
         if name == "qmd-notes":

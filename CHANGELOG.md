@@ -54,9 +54,9 @@ projections out of the vault; see the 0.4.0
   that configure another external adapter in `runtime.recall.adapters` whose
   load fails, previously a single broken external adapter degraded `memory` as
   a whole (returning `0` memory rows and listing `memory` in `degraded`). Now
-  only the failed adapter is recorded in `degraded` (under its `SPEC.name` when
-  importable, or `adapter_<index>` — e.g. `adapter_0` — when the module cannot
-  be imported, never echoing config values), while `memory` and all other
+  only the failed adapter is recorded in `degraded` (declared `SPEC.source_name`,
+  otherwise `adapter_<index>` such as `adapter_0`; not a self-reported name,
+  configured `source`, or `options.label`, and never echoing config values), while `memory` and all other
   healthy adapters return normally with no unhandled exceptions. Vaults without
   `runtime.recall.adapters` are unaffected and remain byte-for-byte identical
   to `release/0.8.1`. See

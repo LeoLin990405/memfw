@@ -213,7 +213,7 @@ packages/adapters/memfw-adapter-notebook-catalog/
 
 当外部适配器配置项在加载阶段失败时，`degraded` 的键按下面的顺序取，不把厂商包名写进核心：
 
-1. 公开来源名是适配器 `SPEC.source_name`。配置里的 `source` 可以省略；省略时健康适配器以声明名运行，不是 `adapter_<index>`。写了就必须与声明一致，否则该项 `degraded["adapter_<index>"] = "config_error"`，不调用提供者，记忆行照常返回。配置不能把来源改名。没有 `SPEC.source_name` 时身份一律是 `adapter_<index>`：写了 `source` 也只作标注，白名单只按这个身份放行，不得冒充 `manual` 等内建来源名。提供者自报 `manual` 且不写 `source` 时只降级该项，记忆行照常返回。
+1. 公开来源名是适配器 `SPEC.source_name`。配置里的 `source` 可以省略；省略时健康适配器以声明名运行，不是 `adapter_<index>`。写了就必须与声明一致，否则该项 `degraded["adapter_<index>"] = "config_error"`，不调用提供者，记忆行照常返回。配置不能把来源改名。没有 `SPEC.source_name` 时身份一律是 `adapter_<index>`，不使用提供者自报名或 `options.label`：写了 `source` 也只作标注，白名单只按这个身份放行，不得冒充 `manual` 等内建来源名。加载失败时 `degraded` 键同样是 `adapter_<index>`。提供者自报 `manual` 且不写 `source` 时只降级该项，记忆行照常返回。
 2. 写了 `source: notebooks` 且模块无法导入时，键是 `notebooks`，原因里同时有 `source_unavailable:notebooks` 和 `source_error:notebooks`，记忆行照常返回。
 3. 模块无法导入且没有可用声明名：只降级该项，键为 `adapter_<index>`。这不是整请求 `config_error`，记忆行照常返回。不回显模块名或配置值。自报 `name: notebooks` 而没有 `SPEC.source_name` 不能取得 `notebooks`。
 4. `weight` / `timeout_s` 无法转成有限数时，只降级这一项，原因码是 `bad_weight` 或 `bad_timeout`，不回显原值。

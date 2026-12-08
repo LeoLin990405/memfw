@@ -4721,11 +4721,11 @@ class FleetCompatEngine:
     def _pointer_public_name(self, adapter: LoadedAdapter) -> str | None:
         """Declared ``SPEC.source_name`` is the public id. Config cannot rename it.
 
-        A written ``source`` is not an identity when the adapter declared none.
-        Self-reporting a built-in name (``manual`` included) returns ``None`` so
-        the caller degrades that item as ``adapter_<index>`` and does not run
-        it. Self-reporting ``notebooks`` without a declaration runs as
-        ``adapter_<index>`` instead of the declared catalog name.
+        With no declaration the identity is always ``adapter_<index>``.
+        The provider ``name`` and ``options.label`` are not an identity, and a
+        written ``source`` is only a label. Self-reporting a built-in name
+        (``manual`` included) returns ``None`` so the caller degrades that item
+        as ``adapter_<index>`` and does not run it.
         """
 
         blocked = _POINTER_RESERVED_NAMES | {"manual"}
@@ -4735,8 +4735,6 @@ class FleetCompatEngine:
         raw = getattr(adapter.provider, "name", None)
         if isinstance(raw, str) and raw in blocked:
             return None
-        if isinstance(raw, str) and raw and raw != "notebooks" and raw not in blocked:
-            return raw
         return f"adapter_{adapter.index}"
 
     def _begin_pointer_adapters(
