@@ -519,6 +519,10 @@ def _read_and_validate_candidate(
     if not isinstance(raw_source_sha, str) or not _SHA256_HEX_RE.match(raw_source_sha.lower()):
         raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
     source_sha256 = raw_source_sha.lower()
+    # The id is the source hash prefix (spec); a candidate whose frontmatter
+    # names another source is not this candidate (M-1).
+    if source_sha256[: len(cid)] != cid:
+        raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
 
     supersedes: str | None = None
     raw_json = _read_optional_regular_file_nofollow(
@@ -1626,9 +1630,9 @@ def approve_candidate(
                         unsafe_code=UNSAFE_VAULT,
                     )
 
-                    replaces_rel = (
-                        rel if (target_existed_before and supersedes == rel) else None
-                    )
+                    # Every replacement names the replaced path, not only the
+                    # ones that carry ``supersedes`` (M-1).
+                    replaces_rel = rel if target_existed_before else None
                     interim_sidecar_bytes = _render_sidecar(rel, _INTERIM_PRIVACY)
 
                     # The marker goes down before anything in the notes tree or

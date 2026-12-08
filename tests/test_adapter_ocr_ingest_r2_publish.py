@@ -400,3 +400,63 @@ def test_i2_reject_refuses_after_killed_replacement(tmp_path: Path) -> None:
     assert w.catalog_privacy(rel) == "local-private"
     led = (w.cands / "ledger.jsonl").read_text(encoding="utf-8")
     assert '"rejected"' not in led
+
+
+def test_m1_candidate_id_must_match_source_hash_prefix(tmp_path: Path) -> None:
+    """Audit M-1 (p5_forged_source_sha_replaces_other): a candidate whose
+    frontmatter names another note's source cannot replace that note."""
+
+    w = World(tmp_path)
+    _, rel, _, _ = _approved_once(w, "local-private")
+    forged = w.stage(
+        source_sha=SRC_X, body="\nForged replacement body.\n", privacy="public", cid=SRC_Y[:16]
+    )
+    before = _snap(tmp_path)
+    r = w.approve(forged)
+    assert (r.returncode, r.stdout, r.stderr) == (1, "", "error: invalid_candidate\n")
+    assert _snap(tmp_path) == before
+    assert w.catalog_privacy(rel) == "local-private"
+
+
+def test_m1_every_replacement_reports_replaces(tmp_path: Path) -> None:
+    """A same-source replacement without ``supersedes`` still prints ``replaces``."""
+
+    w = World(tmp_path)
+    cid, rel, _, _ = _approved_once(w, "local-private")
+    w.stage(source_sha=SRC_X, body=BODY_V2, privacy="local-private")  # no supersedes
+    r = w.approve(cid)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout).get("replaces") == rel
+
+
+def test_m1_forged_marker_cannot_launder_a_human_edit(tmp_path: Path) -> None:
+    """Audit M-1 (p5_marker_launders_human_edit): a forged candidate plus a forged
+    (pre-r2 format) marker must not record a human-edited note as approved."""
+
+    w = World(tmp_path)
+    cid, rel, _, side_bytes = _approved_once(w, "local-private")
+    note = w.root / rel
+    edited = note.read_bytes() + b"\nHuman margin remark.\n"
+    note.write_bytes(edited)
+
+    d = w.cands / cid
+    d.mkdir(mode=0o700)
+    (d / "note.md").write_bytes(edited)
+    marker = {
+        "id": cid,
+        "path": rel,
+        "note_sha256": hashlib.sha256(edited).hexdigest(),
+        "sidecar_sha256": hashlib.sha256(side_bytes).hexdigest(),
+        "source_sha256": SRC_X,
+        "target_existed_before": False,
+        "replaces": None,
+        "ledger_count_before": len(w.approved()),
+    }
+    (w.cands / f".publish-{cid}.json").write_text(json.dumps(marker) + "\n", encoding="utf-8")
+
+    before = _snap(tmp_path)
+    r = w.approve(cid)
+    assert r.returncode == 1, r.stdout
+    assert r.stderr == "error: target_modified\n"
+    assert _snap(tmp_path) == before
+    assert len(w.approved()) == 1

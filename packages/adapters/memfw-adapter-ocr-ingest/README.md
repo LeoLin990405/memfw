@@ -113,7 +113,9 @@ memfw-ocr-ingest approve <id> \
 ```
 
 - 将 `<id>`（16 位小写十六进制候选 ID）对应的候选写入 `<notes-root>/<subdir>/<slug>.md`，同步写入 `<vault>/note-meta/<sha256(rel)>.md` sidecar（`0700` / `0600`），并在 `<candidates-dir>/ledger.jsonl` 追加 `approved` 记录（唯一提交点），随后移走待审候选。
-- 当目标位置已有笔记且来源哈希不同但 `candidate.json` 的 `supersedes` 指向该路径时，需人工显式传入 `--allow-supersede` 才允许替换（否则以 `error: target_exists replaces=<rel>` 拒绝；成功替换时输出包含 `replaces: <rel>`）。
+- 当目标位置已有笔记且来源哈希不同但 `candidate.json` 的 `supersedes` 指向该路径时，需人工显式传入 `--allow-supersede` 才允许替换（否则以 `error: target_exists replaces=<rel>` 拒绝）。凡是替换了已有笔记（同源重审批或授权的 supersede），成功输出都包含 `replaces: <rel>`。
+- 候选 id 必须等于候选 frontmatter `source_sha256` 的前 16 位，否则以 `invalid_candidate` 拒绝。
+- 信任边界：候选根（候选、`ledger.jsonl`、发布标记与备份）由 agent 可写，approve 对其中数据只做一致性核对，不能防住能任意改写候选根的 agent；这样的 agent 本来也能直接写 notes 根。
 - 发布顺序：先在 `<candidates-dir>` 写发布标记 `.publish-<id>.json`（表示「发布未完成」，记下新旧哈希），再把旧笔记、旧 sidecar 备份为 `.publish-<id>.old-note` / `.old-meta`，然后先装 `privacy: local-private` 的过渡 sidecar，再换笔记，再装最终 sidecar，最后追加账本。发布未完成期间 catalog 只会看到 `local-private`，不会比新旧任一版本更松。
 - 若前次发布在提交点前中断（异常或进程被杀），再次运行 `approve`（同一 `--dest`）会先按标记里的哈希核对磁盘：账本已提交的只做收尾；未提交的先对发布前状态做 Q-A10 检查，再恢复成发布前的字节，然后重新完整发布。磁盘字节与标记都对不上（例如被人改过）则以 `publish_conflict` 停下且不做任何修改。
 

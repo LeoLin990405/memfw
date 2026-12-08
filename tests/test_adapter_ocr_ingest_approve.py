@@ -58,9 +58,10 @@ def _load_catalog_api() -> tuple[Any, Any]:
 SAMPLE_CID_1 = "0123456789abcdef"
 SAMPLE_CID_2 = "fedcba9876543210"
 SAMPLE_CID_3 = "a1b2c3d4e5f60718"
-SAMPLE_SOURCE_SHA_1 = "a" * 64
-SAMPLE_SOURCE_SHA_2 = "b" * 64
-SAMPLE_SOURCE_SHA_3 = "c" * 64
+# A candidate id is the first 16 hex chars of its source SHA-256 (approve checks it).
+SAMPLE_SOURCE_SHA_1 = SAMPLE_CID_1 + "a" * 48
+SAMPLE_SOURCE_SHA_2 = SAMPLE_CID_2 + "b" * 48
+SAMPLE_SOURCE_SHA_3 = SAMPLE_CID_3 + "c" * 48
 
 FORBIDDEN_JUDGMENT_NAMES = frozenset(
     {
@@ -450,14 +451,14 @@ def test_reapprove_unedited_earlier_ingest_replaces_cleanly(tmp_path: Path) -> N
     # Re-ingest (e.g. --force) producing candidate v2 targeting the exact same path
     raw_v2 = _stage_candidate(
         candidates_dir,
-        SAMPLE_CID_2,
+        SAMPLE_CID_1,
         title="Reingestable Paper",
         privacy="shared",
         source_sha256=SAMPLE_SOURCE_SHA_1,
         body="\nVersion 2 improved OCR output.\n",
     )
     res_v2 = approve_candidate(
-        SAMPLE_CID_2,
+        SAMPLE_CID_1,
         candidates_dir=candidates_dir,
         notes_root=notes_root,
         vault=vault,
@@ -468,7 +469,7 @@ def test_reapprove_unedited_earlier_ingest_replaces_cleanly(tmp_path: Path) -> N
     assert res_v2["sidecar"] == res_v1["sidecar"]
     assert res_v2["privacy"] == "shared"
     assert (notes_root / res_v2["path"]).read_bytes() == raw_v2
-    assert not (candidates_dir / SAMPLE_CID_2).exists()
+    assert not (candidates_dir / SAMPLE_CID_1).exists()
 
     sidecar_meta = yaml.safe_load(
         (vault / res_v2["sidecar"]).read_text(encoding="utf-8").split("---\n")[1]
@@ -479,7 +480,7 @@ def test_reapprove_unedited_earlier_ingest_replaces_cleanly(tmp_path: Path) -> N
 
     records = read_ledger(candidates_dir)
     assert len(records) == 2
-    assert [r["id"] for r in records] == [SAMPLE_CID_1, SAMPLE_CID_2]
+    assert [r["id"] for r in records] == [SAMPLE_CID_1, SAMPLE_CID_1]
     assert records[1]["note_sha256"] == hashlib.sha256(raw_v2).hexdigest()
 
     # Catalog reflects the updated privacy class
@@ -528,7 +529,7 @@ def test_human_edited_target_rejected_and_preserved(
     # Re-ingest candidate v2 for same destination path
     _stage_candidate(
         candidates_dir,
-        SAMPLE_CID_2,
+        SAMPLE_CID_1,
         title="Editable Study Guide",
         privacy="shared",
         source_sha256=SAMPLE_SOURCE_SHA_1,
@@ -539,7 +540,7 @@ def test_human_edited_target_rejected_and_preserved(
     rc = main(
         [
             "approve",
-            SAMPLE_CID_2,
+            SAMPLE_CID_1,
             "--candidates-dir",
             str(candidates_dir),
             "--notes-root",
@@ -558,7 +559,7 @@ def test_human_edited_target_rejected_and_preserved(
     # Nothing modified anywhere
     assert target_file.read_bytes() == human_edited
     assert sidecar_file.read_bytes() == sidecar_before
-    assert (candidates_dir / SAMPLE_CID_2 / "note.md").is_file()
+    assert (candidates_dir / SAMPLE_CID_1 / "note.md").is_file()
     assert (candidates_dir / LEDGER_FILENAME).read_bytes() == ledger_before
 
 
@@ -1178,7 +1179,7 @@ def test_c1_same_title_different_source_and_supersedes_authorization(
     # 5. Same-source --force WITH supersedes=P succeeds without --allow-supersede and emits replaces
     raw_y2 = _stage_candidate(
         candidates_dir,
-        SAMPLE_CID_3,
+        SAMPLE_CID_2,
         title="Collision Study Note",
         privacy="public",
         source_sha256=SAMPLE_SOURCE_SHA_2,
@@ -1187,7 +1188,7 @@ def test_c1_same_title_different_source_and_supersedes_authorization(
         write_candidate_json=True,
     )
     res_y2 = approve_candidate(
-        SAMPLE_CID_3,
+        SAMPLE_CID_2,
         candidates_dir=candidates_dir,
         notes_root=notes_root,
         vault=vault,
@@ -1199,7 +1200,7 @@ def test_c1_same_title_different_source_and_supersedes_authorization(
     # 6. Same-source --force WITHOUT supersedes in candidate.json still replaces P
     raw_y3 = _stage_candidate(
         candidates_dir,
-        SAMPLE_CID_3,
+        SAMPLE_CID_2,
         title="Collision Study Note",
         privacy="local-private",
         source_sha256=SAMPLE_SOURCE_SHA_2,
@@ -1207,13 +1208,14 @@ def test_c1_same_title_different_source_and_supersedes_authorization(
         write_candidate_json=True,
     )
     res_y3 = approve_candidate(
-        SAMPLE_CID_3,
+        SAMPLE_CID_2,
         candidates_dir=candidates_dir,
         notes_root=notes_root,
         vault=vault,
         dest="a",
     )
-    assert "replaces" not in res_y3
+    # M-1 (r2): every replacement names the replaced path, supersedes or not.
+    assert res_y3["replaces"] == rel_p
     assert note_p.read_bytes() == raw_y3
 
 
