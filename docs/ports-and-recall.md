@@ -139,7 +139,7 @@ Standalone catalog packages (these are not ports API consumers):
 <!-- catalog-packages:start -->
 | Package | Version | Direct dependencies |
 |---|---|---|
-| `memfw-catalog` | 0.1.0 | `memfw-catalog-contract==0.1.0` |
+| `memfw-catalog` | 0.2.0 | `memfw-catalog-contract==0.1.0` |
 | `memfw-catalog-contract` | 0.1.0 | none |
 <!-- catalog-packages:end -->
 
