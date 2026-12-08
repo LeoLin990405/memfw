@@ -1650,9 +1650,9 @@ class NotesIndex:
         ``None`` unless the index is trigram, the query is not a quoted
         phrase and a short term contains a CJK character; also ``None``
         when nothing matched (the original path then probes by substring),
-        on a database error (``cjk_short_scoring_failed`` is set), when the
-        filtered scope holds more sections than the cap, or when
-        ``cjk_joint_admit`` raised (``cjk_short_scoring_skipped``).
+        on a database error (``cjk_short_scoring_failed`` is set), when
+        ``cjk_joint_admit`` raised, or when the sections the call can see
+        (filters and admission) outnumber the cap (``cjk_short_scoring_skipped``).
 
         Candidates and statistics use only the sections the filters keep
         and, when the search is not already ``scoped`` by ``path_admit``,
@@ -1668,8 +1668,15 @@ class NotesIndex:
             return None
         suffix, parameters = _where(filters)
         try:
-            # The cap counts the filtered scope before any joint admission,
-            # so an oversized vault is refused before every note is read.
+            admit = None if scoped else self.cjk_joint_admit
+            if admit is not None:
+                if not self._joint_admission_table(connection, filters, admit):
+                    self.cjk_short_scoring_skipped = cjk_scoring.SKIPPED_ADMISSION
+                    return None
+                suffix += f" AND n.id IN (SELECT id FROM {_JOINT_ADMITTED})"
+            # The cap counts only the sections this call can see (after the
+            # admission; ``scoped`` filters already hold ``path_admit``), so
+            # hidden memories never decide whether the joint scoring runs.
             in_scope = connection.execute(
                 "SELECT count(*) FROM sections s JOIN notes n ON n.id=s.note_id WHERE 1" + suffix,
                 parameters,
@@ -1677,12 +1684,6 @@ class NotesIndex:
             if int(in_scope[0] or 0) > self.cjk_short_scoring_max_sections:
                 self.cjk_short_scoring_skipped = cjk_scoring.SKIPPED_SIZE
                 return None
-            admit = None if scoped else self.cjk_joint_admit
-            if admit is not None:
-                if not self._joint_admission_table(connection, filters, admit):
-                    self.cjk_short_scoring_skipped = cjk_scoring.SKIPPED_ADMISSION
-                    return None
-                suffix += f" AND n.id IN (SELECT id FROM {_JOINT_ADMITTED})"
             ranked = cjk_scoring.joint_search(
                 connection,
                 long_terms=long_terms,

@@ -26,6 +26,10 @@
       "affects_mode": "empty",
       "meaning": "every source failed: an empty answer proves nothing"
     },
+    "cjk_short_scoring_skipped:<name>": {
+      "affects_mode": "no",
+      "meaning": "the CJK joint scoring was skipped by design (<name>: size or admission); the original order was returned"
+    },
     "embedder_mismatch:<name>": {
       "affects_mode": "yes",
       "meaning": "source <name> embedder fingerprint does not match the collection"

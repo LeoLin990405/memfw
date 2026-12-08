@@ -25,11 +25,16 @@ projections out of the vault; see the 0.4.0
   as its longer terms instead of appending them unscored. Only queries with a
   CJK short term change; no index rebuild. Candidates and statistics count
   only memories the caller can return (filters, tenant, source, history and
-  the clearance, native MCP included). A cap,
+  the clearance, native MCP included); that admission reads memories through
+  the parse cache and keeps the admitted ids per vault generation (any
+  memory file or catalog change recomputes them). A cap,
   `search.fts.cjk_short_scoring_max_sections` (default 10000, at most
-  50000; `MEMFW_SEARCH_CJK_SHORT_SCORING_MAX_SECTIONS`), keeps the original
-  order above it with `errors` code `cjk_short_scoring_skipped:size`.
-  `search` is now a reserved top-level `vault.yaml` key. See
+  50000; `MEMFW_SEARCH_CJK_SHORT_SCORING_MAX_SECTIONS`), counted over the
+  sections the caller can see, keeps the original order above it with
+  `errors` code `cjk_short_scoring_skipped:size`; an admission that raises
+  gives `cjk_short_scoring_skipped:admission`. `retrieval_health` reports
+  both as the informational reason `cjk_short_scoring_skipped:<name>`, not
+  `source_error`. `search` is now a reserved top-level `vault.yaml` key. See
   [docs/cjk-short-term-scoring.md](docs/cjk-short-term-scoring.md).
 
 ## [0.8.1] — 2026-12-03

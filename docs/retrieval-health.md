@@ -80,7 +80,8 @@ First match wins:
 4. Otherwise (only `no` reasons, or none) → `full` / `high`.
 
 Informational (`no`) reasons such as `keyword_only`, `adapters_shadow`,
-`withheld:<category>:<n>` and `access_not_recorded` are listed but never
+`withheld:<category>:<n>`, `access_not_recorded` and
+`cjk_short_scoring_skipped:<name>` are listed but never
 lower mode or confidence. Every code is checked against `REASON_CODES`; an
 unknown code raises `ValueError`.
 
@@ -148,6 +149,7 @@ for clients that wrap memfw output with their own sources.
 | `adapters_shadow` | `no` | recall adapters run in shadow mode (not in the answer) | clients (fleet-memory) |
 | `withheld:<category>:<n>` | `no` | `<n>` matches withheld by policy (privacy, tenant, retired, other) | `two_stage` recall |
 | `access_not_recorded` | `no` | a returned hit's access event or warm-up failed (hits unaffected) | `memory_search` (`errors`) |
+| `cjk_short_scoring_skipped:<name>` | `no` | the CJK joint scoring was skipped by design (`<name>`: `size` or `admission`); the original order was returned | `memory_search` (`errors`, `search.fts.cjk_short_scoring: "bm25"`) |
 | `all_sources_failed` | `empty` | every source failed: an empty answer proves nothing | `memory_search` (every source the mode reads errored), `two_stage` recall, `memory_context` v=2 |
 | `page_empty` | `empty` | this page is empty but the search has candidates (offset past them, or cap) | `conversations_search two_stage` |
 | `empty_degraded` | `empty` | nothing came back while a path was degraded or fell back: not proof of absence | every output (`derive`) |
@@ -187,6 +189,7 @@ prefix):
 | `semantic_partial` (some memories have no vector) | `vectors_partial` |
 | `semantic_query_withheld`, `rerank_withheld`, `rewrite_withheld` | `semantic_off` |
 | `access_not_recorded` | `access_not_recorded` (informational) |
+| `cjk_short_scoring_skipped:size`, `cjk_short_scoring_skipped:admission` | the same code (informational: a designed skip, counted on its own, never `source_error`) |
 | `index_stale` (the FTS index needs a rebuild and returned nothing) | `source_unavailable:fts` |
 | `hybrid unavailable...` | `source_error:hybrid` |
 | `fts index unavailable...` | `source_error:fts` |

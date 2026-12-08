@@ -6,15 +6,12 @@ a disposable projection, rebuilt from that directory and never written back.
 
 from __future__ import annotations
 
-import hashlib
 import inspect
 import json
 import os
 import sqlite3
-import threading
 import time
-from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Hashable, Mapping
 from contextlib import closing
 from datetime import UTC, datetime
 from functools import cache
@@ -22,6 +19,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any
 
+from . import cjk_joint_admission
 from .core.models import EventKind, MemoryDocument, Tier
 from .core.repository import Repository
 from .core.vault_yaml import VaultYamlSnapshot
@@ -77,39 +75,6 @@ def _supports_kwarg(target: Any, name: str) -> bool:
     return name in params or any(
         param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
     )
-
-
-#: Parsed memories for the CJK joint-scoring admission, keyed by file path and
-#: a digest of the file's exact bytes: a changed file never hits a stale entry.
-#: Parsing (YAML) is what makes admitting every note slow; reading the bytes is
-#: not. Bounded LRU; only ``_joint_admission_document`` reads or writes it.
-_JOINT_PARSED: OrderedDict[tuple[str, bytes], MemoryDocument] = OrderedDict()
-_JOINT_PARSED_MAX = 50_000
-_JOINT_PARSED_LOCK = threading.Lock()
-
-
-def _joint_admission_document(repository: Repository, memory_id: str) -> MemoryDocument:
-    """``repository.get(memory_id)`` for the joint-scoring admission, parse cached by content.
-
-    Same checks and result as ``get`` (pending transaction, id, missing
-    file, ``parse`` with ``expected_id``); the returned document is only read.
-    """
-
-    repository.assert_no_pending()
-    path = repository._current_path(memory_id)
-    raw = path.read_bytes()
-    key = (str(path), hashlib.blake2b(raw, digest_size=16).digest())
-    with _JOINT_PARSED_LOCK:
-        document = _JOINT_PARSED.get(key)
-        if document is not None:
-            _JOINT_PARSED.move_to_end(key)
-            return document
-    document = repository.parse(raw.decode("utf-8"), expected_id=memory_id)
-    with _JOINT_PARSED_LOCK:
-        _JOINT_PARSED[key] = document
-        while len(_JOINT_PARSED) > _JOINT_PARSED_MAX:
-            _JOINT_PARSED.popitem(last=False)
-    return document
 
 
 def _search_notes_retriever(
@@ -186,6 +151,7 @@ class MemoryHybridRetriever:
         vault_yaml: VaultYamlSnapshot | None = None,
         cjk_short_scoring: str = DEFAULT_CJK_SHORT_SCORING,
         cjk_short_scoring_max_sections: int = DEFAULT_MAX_SECTIONS,
+        admit_key: Hashable | None = None,
     ) -> None:
         self.repository = repository
         self._vault_yaml = vault_yaml
@@ -193,6 +159,11 @@ class MemoryHybridRetriever:
         self.record_access = record_access
         self.autowarm = autowarm
         self.admit = admit
+        #: A hashable identity of ``admit`` (same key: same verdicts for the
+        #: same memory file), so the CJK joint scoring can reuse its admitted
+        #: ids (``memfw.cjk_joint_admission``). ``None`` with an ``admit``:
+        #: the admission is computed on every search.
+        self.admit_key = admit_key
         #: The locality gate is on (see the class docstring).
         self.embedding_gated = (
             embedder is not None
@@ -505,6 +476,38 @@ class MemoryHybridRetriever:
         if isinstance(frontmatter, dict) and frontmatter.get("version") not in (None, ""):
             version = str(frontmatter["version"])
         return version, digest
+
+    def _joint_admission_key(
+        self,
+        tenant: str,
+        source: str,
+        *,
+        include_history: bool,
+        as_of: datetime | None,
+        include_change_events: bool,
+        only_change_events: bool,
+    ) -> Hashable | None:
+        """Everything ``can_return`` depends on besides the memory file, or ``None``.
+
+        ``None`` (no cache) when ``admit`` is set without an ``admit_key``.
+        The class and the visibility rule are part of the key, so a subclass
+        or a replaced rule never reads another's admitted ids.
+        """
+
+        if self.admit is not None and self.admit_key is None:
+            return None
+        return (
+            type(self),
+            self._visible,
+            tenant,
+            source,
+            self.allowed_sources,
+            include_history,
+            None if as_of is None else as_of.isoformat(),
+            include_change_events,
+            only_change_events,
+            self.admit_key,
+        )
 
     def _admitted(self, document: MemoryDocument) -> bool:
         """Whether ``admit`` lets this call warm and log ``document`` (always without one)."""
@@ -821,14 +824,6 @@ class MemoryHybridRetriever:
             return can_return(document)
 
         @cache
-        def joint_returnable(memory_id: str) -> bool:
-            try:
-                document = _joint_admission_document(self.repository, memory_id)
-            except Exception:  # noqa: BLE001 - unreadable live memory cannot influence rank
-                return False
-            return can_return(document)
-
-        @cache
         def scoped_admit(memory_id: str) -> bool:
             return cjk_admit is not None and cjk_admit(memory_id) and returnable(memory_id)
 
@@ -836,9 +831,25 @@ class MemoryHybridRetriever:
             memory_id = Path(path).stem
             return path == f"{memory_id}.md" and scoped_admit(memory_id)
 
+        joint_key = self._joint_admission_key(
+            tenant_value, source, include_history=include_history, as_of=as_of_dt,
+            include_change_events=include_change_events,
+            only_change_events=only_change_events,
+        )
+        joint_ids: list[frozenset[str]] = []
+
         def joint_admit_path(path: str) -> bool:
+            # The admitted ids are computed once per search (or taken from
+            # the per-generation cache); an exception from ``can_return``
+            # propagates and the joint scoring is skipped (``:admission``).
+            if not joint_ids:
+                joint_ids.append(
+                    cjk_joint_admission.CACHE.admitted_ids(
+                        self.repository, can_return, key=joint_key,
+                    )
+                )
             memory_id = Path(path).stem
-            return path == f"{memory_id}.md" and joint_returnable(memory_id)
+            return path == f"{memory_id}.md" and memory_id in joint_ids[0]
 
         path_admit = admit_path if cjk_admit is not None else None
         # The CJK joint scoring (``bm25``) counts only what this call can

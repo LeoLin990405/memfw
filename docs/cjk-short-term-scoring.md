@@ -28,18 +28,20 @@ search:
 - No rebuild or migration. The setting only reads the existing index.
 - `search.fts.cjk_short_scoring_max_sections` (environment
   `MEMFW_SEARCH_CJK_SHORT_SCORING_MAX_SECTIONS`): an integer from 1 to
-  50000, default 10000. When the sections in the search's filtered scope
-  (before the caller's admission, so an upper bound) number more than this,
-  the query keeps the original order and `errors` carries
-  `cjk_short_scoring_skipped:size`. The joint scoring reads every
-  candidate section, so its cost grows with the vault; the cap bounds it.
-  Any other value (a boolean, a string, a float, 0, more than 50000) is a
-  configuration error, like an invalid `cjk_short_scoring`.
+  50000, default 10000. The cap counts only the sections this call can see
+  (the filters and the same admission as the scores, below): when they
+  number more than the cap, the query keeps the original order and `errors`
+  carries `cjk_short_scoring_skipped:size`. Memories the caller cannot see
+  never decide whether the joint scoring runs. The joint scoring reads every
+  candidate section, so its cost grows with the visible vault; the cap
+  bounds it. Any other value (a boolean, a string, a float, 0, more than
+  50000) is a configuration error, like an invalid `cjk_short_scoring`.
 - `search` is a reserved top-level `vault.yaml` key. A bad value of either
   setting is a configuration error in every `memory_search` mode. A
   top-level `search` (or `search.fts`) that is not a mapping is refused only
   where the setting applies (`memory_search` in `hybrid`/`vector` mode, the
-  retriever path); `mode: fts`, `multihop` and `two_stage` ignore it, as
+  retriever path), with the error `vault.yaml search and search.fts must be
+  mappings (...)`; `mode: fts`, `multihop` and `two_stage` ignore it, as
   0.8.1 did. The environment variables, when set, take precedence and the
   file is not consulted for that setting.
 
@@ -68,10 +70,39 @@ score (k1 1.2, b 0.75):
   are unchanged;
 - ties go to the lower section id.
 
+## Cost of the admission
+
+Deciding which memories a call can return reads every memory file. The
+native path keeps that work off the query in two steps:
+
+- the memory files are read through the parse cache
+  (`runtime.memory_parse_cache`, on by default; see
+  [local-ops-config.md](local-ops-config.md)), so an unchanged file is not
+  parsed again;
+- the resulting set of admitted memory ids (ids only, no text) is kept per
+  **vault generation** and **admission parameters** (tenant, sources,
+  `as_of`/history, change-event scope, clearance and the legacy privacy
+  default). The generation is the name and file signature (device, inode,
+  mode, size, mtime, ctime) of every `memories/*.md` file plus the catalog
+  the visibility rule may read (`MEMFW_CATALOG_ADMIT_HYBRID`,
+  `MEMFW_CATALOG_DB` and its `-wal` file). Any memory file written, added,
+  removed or replaced, or any catalog change, makes the next query compute
+  the set again. A query therefore costs one `stat` per memory file plus the
+  scoring (about 6 ms of `stat` for 2,000 files); the first query after a
+  change pays the full admission once. Files changed in the last two
+  seconds are never cached; a pending transaction admits nothing. At most 32
+  sets are kept per process (one per vault and parameter set), least
+  recently used first out. A caller-supplied admission without a key (a
+  direct `MemoryHybridRetriever(admit=...)` without `admit_key`) is computed
+  on every query.
+
 If the scoring fails in SQLite, the original order is returned and `errors`
 carries `cjk_short_scoring_failed`. If the caller's admission cannot be
 evaluated (it raises), the joint scoring is not attempted: the original
 order is returned and `errors` carries `cjk_short_scoring_skipped:admission`.
+`retrieval_health` lists both skips under their own informational reason,
+`cjk_short_scoring_skipped:<size|admission>`: a designed skip, not a source
+error, so it never lowers the mode or confidence.
 A failure in the note-keywords shadow query is logged for the shadow only
 and never marks the primary query.
 

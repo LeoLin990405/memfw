@@ -73,7 +73,7 @@ fleet-memory 在升级到 memfw >= 0.5.0 之前自带一份码表副本；升级
 3. **有 `yes` 类原因**：`degraded` / `medium`（`degraded` 一律是 `medium`）；
 4. 其余（只有 `no` 类原因，或没有原因）：`full` / `high`。
 
-`keyword_only`、`adapters_shadow`、`withheld:<category>:<n>`、`access_not_recorded` 都是 informational，从不降低 mode 或 confidence。传给 `derive` 的 `empty` 类码只在结果为空时才起作用；有结果时会被去掉。
+`keyword_only`、`adapters_shadow`、`withheld:<category>:<n>`、`access_not_recorded`、`cjk_short_scoring_skipped:<name>` 都是 informational，从不降低 mode 或 confidence。传给 `derive` 的 `empty` 类码只在结果为空时才起作用；有结果时会被去掉。
 
 单源和多源输出的回退码不同：`fts_fallback`、`grep_fallback` 只用于**单源**输出（整个回答来自这个回退，`fallback`）；在**多源**输出（recall、context）里，某一个源自己走了回退记为 `source_fallback:<name>`（`yes`），整体只是降级。
 
@@ -112,6 +112,7 @@ fleet-memory 在升级到 memfw >= 0.5.0 之前自带一份码表副本；升级
 | `adapters_shadow` | `no` | 召回适配器以 shadow 模式运行（不进入结果） | 客户端（fleet-memory） |
 | `withheld:<category>:<n>` | `no` | 有 `<n>` 条匹配被策略隐藏（privacy、tenant、retired、other） | two_stage recall |
 | `access_not_recorded` | `no` | 某条返回命中的访问事件或升温失败，命中本身不受影响 | memory_search（含 two_stage） |
+| `cjk_short_scoring_skipped:<name>` | `no` | 中文短词联合打分按设计跳过（`<name>` 为 `size` 或 `admission`），返回原排序 | memory_search（`errors`，`search.fts.cjk_short_scoring: "bm25"` 时） |
 | `all_sources_failed` | `empty` | 所有来源都失败，空结果不能说明没有相关内容 | memory_search（含 two_stage）、memory_context |
 | `page_empty` | `empty` | 这一页为空但检索有候选（偏移超出范围，或这一页放不下） | conversations_search（two_stage） |
 | `empty_degraded` | `empty` | 有路径降级或回退时什么都没返回：不代表不存在 | 全部出口 |
@@ -156,6 +157,7 @@ fleet-memory 在升级到 memfw >= 0.5.0 之前自带一份码表副本；升级
 | memory_search `errors` | `semantic_partial`（memory_search 内部的错误码：部分记忆没有向量） | `vectors_partial` |
 | | `semantic_query_withheld`、`rerank_withheld`、`rewrite_withheld` | `semantic_off` |
 | | `access_not_recorded` | `access_not_recorded` |
+| | `cjk_short_scoring_skipped:size`、`cjk_short_scoring_skipped:admission` | 原码（提示：设计内跳过，单独计数，不算 `source_error`） |
 | | `index_stale`（共享 FTS 读取器：索引需要重建，返回为空） | `source_unavailable:fts` |
 | | `hybrid unavailable: ...` | `source_error:hybrid` |
 | | `fts index unavailable...` | `source_error:fts` |

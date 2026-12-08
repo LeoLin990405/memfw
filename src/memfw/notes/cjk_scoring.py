@@ -52,6 +52,12 @@ CJK_SHORT_SCORING_ERROR = "search.fts.cjk_short_scoring must be 'off' or 'bm25'"
 CJK_SHORT_SCORING_BOOL_ERROR = (
     "search.fts.cjk_short_scoring must be 'off' or 'bm25' (value must be a quoted string)"
 )
+#: A ``search`` or ``search.fts`` (or the whole ``vault.yaml``) that is not a
+#: mapping, where the setting applies: the shape is wrong, not the value.
+CJK_SHORT_SCORING_SECTION_ERROR = (
+    "vault.yaml search and search.fts must be mappings "
+    "(search.fts.cjk_short_scoring, search.fts.cjk_short_scoring_max_sections)"
+)
 #: ``errors`` code when the joint scoring failed and the unscored order was returned.
 CJK_SHORT_SCORING_FAILED = "cjk_short_scoring_failed"
 #: ``errors`` code prefix when the joint scoring was not attempted and the
@@ -116,21 +122,21 @@ def _fts_section(
         return None
     if not isinstance(config, Mapping):
         if strict:
-            raise ValueError(CJK_SHORT_SCORING_ERROR)
+            raise ValueError(CJK_SHORT_SCORING_SECTION_ERROR)
         return None
     search = config.get("search")
     if search is None:
         return None
     if not isinstance(search, Mapping):
         if strict:
-            raise ValueError(CJK_SHORT_SCORING_ERROR)
+            raise ValueError(CJK_SHORT_SCORING_SECTION_ERROR)
         return None
     fts = search.get("fts")
     if fts is None:
         return None
     if not isinstance(fts, Mapping):
         if strict:
-            raise ValueError(CJK_SHORT_SCORING_ERROR)
+            raise ValueError(CJK_SHORT_SCORING_SECTION_ERROR)
         return None
     return fts
 
@@ -323,6 +329,7 @@ __all__ = [
     "CJK_SHORT_SCORING_ENV",
     "CJK_SHORT_SCORING_ERROR",
     "CJK_SHORT_SCORING_FAILED",
+    "CJK_SHORT_SCORING_SECTION_ERROR",
     "CJK_SHORT_SCORING_SETTING",
     "CJK_SHORT_SCORING_SKIPPED",
     "CJK_SHORT_SCORING_VALUES",

@@ -597,7 +597,7 @@ def test_non_mapping_search_only_fails_where_the_setting_applies(
         "name": "memory_search", "arguments": {"query": QUERY, "limit": 20},
     }, capsys=capsys)
     assert response["result"]["isError"] is True
-    assert "search.fts.cjk_short_scoring must be 'off' or 'bm25'" in (
+    assert "vault.yaml search and search.fts must be mappings" in (
         response["result"]["content"][0]["text"]
     )
 
@@ -669,22 +669,19 @@ def test_shadow_failure_does_not_flag_the_primary_query(
     assert cjk_scoring.CJK_SHORT_SCORING_FAILED in result["errors"]
 
 
-def test_joint_admission_parse_cache_follows_file_content(tmp_path: Path) -> None:
+def test_joint_admission_follows_file_content(tmp_path: Path) -> None:
+    # r3: the r2 parse cache is gone; the admission reads through
+    # ``repository.get`` (perf's parse_cache) and its ids are cached per
+    # vault generation (tests/test_fix_cjk_r3_admission_cache.py).
     from memfw import memory_hybrid
 
+    assert not hasattr(memory_hybrid, "_joint_admission_document")
+    assert not hasattr(memory_hybrid, "_JOINT_PARSED")
     repo = _leak_vault(tmp_path, private=False, value=None)
-    first = memory_hybrid._joint_admission_document(repo, "b")
-    assert memory_hybrid._joint_admission_document(repo, "b") is first
     path = repo.memories_dir / "b.md"
     path.write_text(path.read_text(encoding="utf-8").replace("privacy: public",
                                                             "privacy: local-private"),
                     encoding="utf-8")
-    second = memory_hybrid._joint_admission_document(repo, "b")
-    assert second is not first
-    assert second.privacy == "local-private"
-    assert second == repo.get("b")
-    with pytest.raises(Exception):  # noqa: B017 - same failure as repository.get
-        memory_hybrid._joint_admission_document(repo, "../b")
     ranked = MemoryHybridRetriever(
         repo, cjk_short_scoring="bm25", admit=lambda doc: doc.privacy != "local-private",
     ).search("备份迁移 scheduler", limit=10)
