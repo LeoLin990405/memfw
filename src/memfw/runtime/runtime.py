@@ -3270,7 +3270,6 @@ class Runtime:
         if name == WORKING_SLOT:
             if not (self.options().context_extended and self.working_enabled()):
                 raise ValueError("unknown slot")
-            store = self.working_store(Repository(root))
             norm_app = signal_app(app)
             ref = session_ref or ""
             slot_repo = Repository(root)
@@ -3279,6 +3278,12 @@ class Runtime:
                 # The slot's own 2s wait lives in assemble_pack. This read uses
                 # the 5s port budget so a stuck lock cannot outlive that budget.
                 # Catalog is read once for this slot, not once per node.
+                # The store is opened here, not when the slot is built: since
+                # 0.8.1 the data-dir checks reject a bad location while the
+                # store path resolves (store_unavailable). Raised inside the
+                # reader, that rejection degrades only this slot (spec:65);
+                # raised while building, it failed the whole request.
+                store = self.working_store(slot_repo)
                 nodes = store.read_for_context(app=norm_app, session_ref=ref)
                 catalog_excluded = self._catalog_memory_exclusion()
                 return self._filter_working_nodes(
