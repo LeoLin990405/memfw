@@ -133,7 +133,7 @@ def test_changelog_documents_core_change_b_upgrade_note() -> None:
     assert changelog.is_file(), f"missing {changelog}"
     text = changelog.read_text(encoding="utf-8")
 
-    unreleased_marker = "## [Unreleased]"
+    unreleased_marker = "## [0.8.2]"
     assert unreleased_marker in text
     start = text.index(unreleased_marker)
     next_heading = text.find("\n## [", start + len(unreleased_marker))
