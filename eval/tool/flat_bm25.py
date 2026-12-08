@@ -397,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
     run = commands.add_parser("run", help="run one arm set on one bank split")
     run.add_argument("--bank", type=Path, required=True)
     run.add_argument("--split", default="dev", choices=("dev", "held-out", "all"))
-    run.add_argument("--k", type=int, default=10)
+    run.add_argument("--k", type=int, choices=(10,), default=10, help="fixed metric cutoff")
     run.add_argument("--out", type=Path, required=True)
     run.add_argument("--arms", type=Path, default=None)
     run.add_argument("--backend", choices=("flat", "lexical", "kernel"), default="flat")

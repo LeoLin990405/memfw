@@ -146,11 +146,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--chains", type=Path, default=None, help="chains.jsonl")
     args = parser.parse_args(argv)
     bank: Path = args.bank or (DEFAULT_ROOT / BANK_DIRNAME)
-    default_chains = bank.parent / CHAINS_NAME
-    chains_path: Path = args.chains or default_chains
+    chains_path: Path = args.chains or (bank.parent / CHAINS_NAME)
     problems = validate_root(bank.parent, require_gold=False)
-    if chains_path.resolve() != default_chains.resolve():
-        problems.extend(validate_chain_file(chains_path, fact_seed_ids(bank.parent)))
+    try:
+        seed_ids = fact_seed_ids(bank.parent)
+    except (OSError, ValueError):
+        # validate_root already reported the broken facts file. An empty seed
+        # list keeps the chain check failing closed instead of raising here.
+        seed_ids = []
+    problems.extend(validate_chain_file(chains_path, seed_ids))
     if problems:
         raise ValueError(";".join(problems))
     arms = _load_arms(args.arms)
