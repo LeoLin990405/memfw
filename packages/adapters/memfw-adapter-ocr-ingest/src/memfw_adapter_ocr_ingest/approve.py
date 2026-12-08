@@ -16,6 +16,7 @@ import time
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
@@ -76,6 +77,12 @@ _DEST_DIR_MODE: Final[int] = 0o755
 _NOTE_META_DIRNAME: Final[str] = "note-meta"
 _CANDIDATE_JSON_FILENAME: Final[str] = "candidate.json"
 _DEST_LOCK_POLL_INTERVAL: Final[float] = 0.02
+_TEMP_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(r"\A[0-9a-f]{16}\Z")
+_BACKUP_OLD_NOTE: Final[str] = "old-note"
+_BACKUP_OLD_META: Final[str] = "old-meta"
+_MARKER_VERSION: Final[int] = 2
+_INTERIM_PRIVACY: Final[str] = "local-private"
+_MAX_NAME_BYTES: Final[int] = 255
 
 
 @contextmanager
@@ -192,12 +199,19 @@ def _publish_marker_name(candidate_id: str) -> str:
 
 
 def _maybe_fail_approve(stage: str) -> None:
-    """Test-only failpoint hook gated on both ``MEMFW_TESTING=1`` and stage match."""
+    """Test-only failpoint hook gated on both ``MEMFW_TESTING=1`` and stage match.
 
-    if (
-        os.environ.get("MEMFW_TESTING") == "1"
-        and os.environ.get("MEMFW_TEST_FAIL_OCR_APPROVE") == stage
-    ):
+    ``MEMFW_TEST_FAIL_OCR_APPROVE=<stage>`` raises (a caught failure);
+    ``MEMFW_TEST_KILL_OCR_APPROVE=<stage>`` ends the process at once with
+    ``os._exit(137)`` (no ``finally``/``except`` runs), which is how SIGKILL,
+    OOM or power loss look to the files on disk.
+    """
+
+    if os.environ.get("MEMFW_TESTING") != "1":
+        return
+    if os.environ.get("MEMFW_TEST_KILL_OCR_APPROVE") == stage:
+        os._exit(137)
+    if os.environ.get("MEMFW_TEST_FAIL_OCR_APPROVE") == stage:
         raise OcrIngestError(INTERNAL_ERROR, exit_code=1)
 
 
@@ -664,28 +678,164 @@ def _fsync_dir(dir_fd: int, *, error_code: str = UNSAFE_DEST) -> None:
             raise OcrIngestError(error_code, exit_code=1) from None
 
 
-def _restore_file_atomically(dir_fd: int, filename: str, payload: bytes) -> None:
-    """Best-effort atomic restoration of ``filename`` inside ``dir_fd`` during rollback."""
+def _install_bytes_atomically(
+    dir_fd: int,
+    filename: str,
+    payload: bytes,
+    *,
+    tmp_prefix: str,
+    error_code: str,
+) -> None:
+    """Install ``payload`` as ``filename`` via same-dir temp file + ``rename``; raise on failure."""
 
-    tmp_name: str | None = None
+    tmp_name = _stage_temp_file(dir_fd, tmp_prefix, payload, error_code=error_code)
     try:
-        tmp_name = _stage_temp_file(dir_fd, ".tmp-restore-", payload, error_code=INTERNAL_ERROR)
         os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        tmp_name = None
+    except OSError:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise OcrIngestError(error_code, exit_code=1) from None
+    _fsync_dir(dir_fd, error_code=error_code)
+
+
+def _unlink_strict(dir_fd: int, filename: str, *, error_code: str) -> None:
+    """Remove ``filename`` (absent is fine) and fsync the directory; raise on failure."""
+
+    try:
+        os.unlink(filename, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise OcrIngestError(error_code, exit_code=1) from None
+    _fsync_dir(dir_fd, error_code=error_code)
+
+
+def _backup_name(cid: str, kind: str) -> str:
+    return f"{PUBLISH_MARKER_PREFIX}{cid}.{kind}"
+
+
+def _write_backup(candidates_dir_fd: int, cid: str, kind: str, payload: bytes) -> None:
+    """Durably keep the pre-publish bytes of a target in the (0700) candidates root."""
+
+    _install_bytes_atomically(
+        candidates_dir_fd,
+        _backup_name(cid, kind),
+        payload,
+        tmp_prefix=f".tmp-publish-{cid}-",
+        error_code=INTERNAL_ERROR,
+    )
+
+
+def _read_backup(candidates_dir_fd: int, cid: str, kind: str, expected_sha: str) -> bytes:
+    data = _read_optional_regular_file_nofollow(
+        _backup_name(cid, kind),
+        dir_fd=candidates_dir_fd,
+        unsafe_code=PUBLISH_CONFLICT,
+    )
+    if data is None or hashlib.sha256(data).hexdigest() != expected_sha:
+        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+    return data
+
+
+def _remove_temp_residue(dir_fd: int, prefixes: Sequence[str]) -> None:
+    """Best-effort removal of this candidate's ``.tmp-*`` files left by a killed approve."""
+
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        return
+    removed = False
+    for name in names:
+        if not any(
+            name.startswith(prefix) and _TEMP_SUFFIX_RE.match(name[len(prefix) :])
+            for prefix in prefixes
+        ):
+            continue
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+            if stat.S_ISREG(st.st_mode):
+                os.unlink(name, dir_fd=dir_fd)
+                removed = True
+        except OSError:
+            continue
+    if removed:
         try:
             os.fsync(dir_fd)
         except OSError:
             pass
-    except OcrIngestError:
-        pass
+
+
+def _finish_publish_cleanup(candidates_dir_fd: int, cid: str) -> None:
+    """Drop backups and temp residue first, the marker last (marker = "not finished")."""
+
+    for kind in (_BACKUP_OLD_NOTE, _BACKUP_OLD_META):
+        try:
+            os.unlink(_backup_name(cid, kind), dir_fd=candidates_dir_fd)
+        except OSError:
+            pass
+    _remove_temp_residue(candidates_dir_fd, (f".tmp-publish-{cid}-",))
+    try:
+        os.fsync(candidates_dir_fd)
     except OSError:
         pass
-    finally:
-        if tmp_name is not None:
-            try:
-                os.unlink(tmp_name, dir_fd=dir_fd)
-            except OSError:
-                pass
+    _unlink_publish_marker(candidates_dir_fd, cid)
+
+
+def _rollback_files(
+    *,
+    dest_dir_fd: int,
+    meta_dir_fd: int,
+    cid: str,
+    note_filename: str,
+    sidecar_filename: str,
+    undo_note: bool,
+    old_note_bytes: bytes | None,
+    undo_meta: bool,
+    old_sidecar_bytes: bytes | None,
+    meta_is_final: bool,
+    interim_sidecar_bytes: bytes,
+) -> None:
+    """Put note and sidecar back to their pre-publish bytes; raise if any step fails.
+
+    While the note is being put back the sidecar is first made ``local-private``
+    (the interim sidecar), so at no instant does the catalog see a note under a
+    looser privacy than the strictest of the old and new versions.
+    """
+
+    if undo_note and meta_is_final:
+        _install_bytes_atomically(
+            meta_dir_fd,
+            sidecar_filename,
+            interim_sidecar_bytes,
+            tmp_prefix=f".tmp-meta-{cid}-",
+            error_code=UNSAFE_VAULT,
+        )
+        _maybe_fail_approve("rollback_after_interim")
+    if undo_note:
+        if old_note_bytes is not None:
+            _install_bytes_atomically(
+                dest_dir_fd,
+                note_filename,
+                old_note_bytes,
+                tmp_prefix=f".tmp-note-{cid}-",
+                error_code=UNSAFE_DEST,
+            )
+        else:
+            _unlink_strict(dest_dir_fd, note_filename, error_code=UNSAFE_DEST)
+        _maybe_fail_approve("rollback_after_note")
+    if undo_meta:
+        if old_sidecar_bytes is not None:
+            _install_bytes_atomically(
+                meta_dir_fd,
+                sidecar_filename,
+                old_sidecar_bytes,
+                tmp_prefix=f".tmp-meta-{cid}-",
+                error_code=UNSAFE_VAULT,
+            )
+        else:
+            _unlink_strict(meta_dir_fd, sidecar_filename, error_code=UNSAFE_VAULT)
 
 
 def _write_publish_marker(candidates_dir_fd: int, cid: str, data: Mapping[str, Any]) -> None:
@@ -695,7 +845,7 @@ def _write_publish_marker(candidates_dir_fd: int, cid: str, data: Mapping[str, A
     marker_name = _publish_marker_name(cid)
     tmp_name = _stage_temp_file(
         candidates_dir_fd,
-        ".tmp-publish-",
+        f".tmp-publish-{cid}-",
         payload,
         error_code=INTERNAL_ERROR,
     )
@@ -869,6 +1019,308 @@ def _build_approve_result(
     return result
 
 
+@dataclass(frozen=True)
+class _PublishMarker:
+    """Validated ``.publish-<id>.json``: everything needed to finish or undo a publish."""
+
+    path: str
+    note_sha256: str
+    sidecar_sha256: str
+    source_sha256: str
+    target_existed_before: bool
+    old_note_sha256: str | None
+    old_sidecar_sha256: str | None
+    interim_sidecar_sha256: str | None
+    privacy: str | None
+    replaces: str | None
+
+
+def _marker_sha(raw: Mapping[str, Any], key: str, *, optional: bool) -> str | None:
+    value = raw.get(key)
+    if value is None and optional:
+        return None
+    if not isinstance(value, str) or not _SHA256_HEX_RE.match(value):
+        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+    return value
+
+
+def _validate_marker_rel(raw_path: object, dest_segments: Sequence[str]) -> str:
+    """The marker ``path`` must be a plain ``<dest>/<name>.md`` under the human's ``--dest``."""
+
+    if not isinstance(raw_path, str) or unicodedata.normalize("NFC", raw_path) != raw_path:
+        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+    parts = raw_path.split("/")
+    if tuple(parts[:-1]) != tuple(dest_segments):
+        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+    name = parts[-1]
+    if (
+        not name.endswith(".md")
+        or len(name) <= len(".md")
+        or name.startswith(".")
+        or "\\" in name
+        or len(name.encode("utf-8")) > _MAX_NAME_BYTES
+        or any(unicodedata.category(ch)[0] == "C" for ch in name)
+    ):
+        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+    return raw_path
+
+
+def _parse_publish_marker(
+    raw: Mapping[str, Any], cid: str, dest_segments: Sequence[str]
+) -> _PublishMarker:
+    if raw.get("id") != cid:
+        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+    path = _validate_marker_rel(raw.get("path"), dest_segments)
+    target_existed_before = raw.get("target_existed_before")
+    if not isinstance(target_existed_before, bool):
+        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+    version = raw.get("version")
+    if version is None:
+        # Marker written before r2 (no backups, no interim sidecar).
+        legacy = True
+    elif version == _MARKER_VERSION and not isinstance(version, bool):
+        legacy = False
+    else:
+        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+    privacy = raw.get("privacy")
+    if privacy is not None and privacy not in CANONICAL_PRIVACY_CLASSES:
+        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+    replaces = raw.get("replaces")
+    if replaces is not None and replaces != path:
+        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+    old_note_sha = _marker_sha(raw, "old_note_sha256", optional=True)
+    if not legacy and target_existed_before != (old_note_sha is not None):
+        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+    return _PublishMarker(
+        path=path,
+        note_sha256=str(_marker_sha(raw, "note_sha256", optional=False)),
+        sidecar_sha256=str(_marker_sha(raw, "sidecar_sha256", optional=False)),
+        source_sha256=str(_marker_sha(raw, "source_sha256", optional=False)),
+        target_existed_before=target_existed_before,
+        old_note_sha256=old_note_sha,
+        old_sidecar_sha256=_marker_sha(raw, "old_sidecar_sha256", optional=True),
+        interim_sidecar_sha256=(
+            None if legacy else _marker_sha(raw, "interim_sidecar_sha256", optional=False)
+        ),
+        privacy=privacy if isinstance(privacy, str) else None,
+        replaces=replaces if isinstance(replaces, str) else None,
+    )
+
+
+def _recover_interrupted_publish(
+    raw_marker: Mapping[str, Any],
+    *,
+    cid: str,
+    dest_segments: Sequence[str],
+    allow_supersede: bool,
+    notes_root_fd: int,
+    vault_fd: int,
+    candidates_path: Path,
+    candidates_dir_fd: int,
+    cand_dir_fd: int,
+    cand_dir_stat: os.stat_result | None,
+) -> dict[str, Any] | None:
+    """Finish (after the commit point) or undo (before it) an interrupted publish.
+
+    Returns the approve result when the ledger already holds the commit; returns
+    ``None`` after putting the note and sidecar back to their pre-publish bytes,
+    so the caller runs the normal publish path (with every Q-A10 check) again.
+    Anything it cannot recognise stops with ``publish_conflict`` and writes nothing.
+    """
+
+    marker = _parse_publish_marker(raw_marker, cid, dest_segments)
+    rel = marker.path
+    note_filename = rel.rsplit("/", 1)[-1]
+    sidecar_filename = f"{hashlib.sha256(rel.encode('utf-8')).hexdigest()}.md"
+
+    cand_privacy: str | None = None
+    cand_supersedes: str | None = None
+    if cand_dir_fd >= 0:
+        raw_note_bytes, cand_privacy, title, source_sha256, cand_supersedes = (
+            _read_and_validate_candidate(cand_dir_fd, cid)
+        )
+        expected_rel = note_rel_path(dest_segments, make_slug(title, cid))
+        if (
+            expected_rel != rel
+            or hashlib.sha256(raw_note_bytes).hexdigest() != marker.note_sha256
+            or hashlib.sha256(_render_sidecar(rel, cand_privacy)).hexdigest()
+            != marker.sidecar_sha256
+            or source_sha256 != marker.source_sha256
+            or (marker.privacy is not None and marker.privacy != cand_privacy)
+        ):
+            raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+
+    ledger = read_ledger(candidates_path)
+    committed = any(
+        rec.get("event") == "approved"
+        and rec.get("id") == cid
+        and rec.get("path") == rel
+        and rec.get("note_sha256") == marker.note_sha256
+        and rec.get("source_sha256") == marker.source_sha256
+        for rec in ledger
+    )
+
+    rec_dest_fd = _verify_existing_dest_prefix(notes_root_fd, dest_segments, error_code=UNSAFE_DEST)
+    rec_meta_fd: int | None = None
+    try:
+        rec_meta_fd = _verify_existing_dest_prefix(
+            vault_fd, (_NOTE_META_DIRNAME,), error_code=UNSAFE_VAULT
+        )
+
+        if committed:
+            privacy_out = marker.privacy or cand_privacy
+            if privacy_out is None and rec_meta_fd is not None:
+                disk_sidecar = _read_optional_regular_file_nofollow(
+                    sidecar_filename, dir_fd=rec_meta_fd, unsafe_code=UNSAFE_VAULT
+                )
+                if disk_sidecar is not None:
+                    side_meta, _ = parse_frontmatter(disk_sidecar)
+                    value = side_meta.get("privacy")
+                    if isinstance(value, str) and value in CANONICAL_PRIVACY_CLASSES:
+                        privacy_out = value
+            if privacy_out is None:
+                raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+            _remove_candidate_dir(candidates_path, cid, cand_dir_stat)
+            _maybe_fail_approve("after_candidate_removed")
+            if rec_dest_fd is not None:
+                _remove_temp_residue(rec_dest_fd, (f".tmp-note-{cid}-",))
+            if rec_meta_fd is not None:
+                _remove_temp_residue(rec_meta_fd, (f".tmp-meta-{cid}-",))
+            _finish_publish_cleanup(candidates_dir_fd, cid)
+            return _build_approve_result(
+                cid=cid,
+                rel=rel,
+                sidecar_filename=sidecar_filename,
+                note_sha256=marker.note_sha256,
+                privacy=privacy_out,
+                replaces=marker.replaces,
+            )
+
+        # Not committed: only the human-run approve may undo, and only for a
+        # candidate that is still here (its bytes are what the marker names).
+        if cand_dir_fd < 0:
+            raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+
+        disk_note: bytes | None = None
+        if rec_dest_fd is not None:
+            disk_note = _read_optional_regular_file_nofollow(
+                note_filename, dir_fd=rec_dest_fd, unsafe_code=UNSAFE_DEST
+            )
+        disk_sidecar = None
+        if rec_meta_fd is not None:
+            disk_sidecar = _read_optional_regular_file_nofollow(
+                sidecar_filename, dir_fd=rec_meta_fd, unsafe_code=UNSAFE_VAULT
+            )
+
+        # Classify the note: absent / new / old; anything else is a human edit.
+        if disk_note is None:
+            if marker.target_existed_before:
+                raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+            note_state = "absent"
+        else:
+            disk_note_sha = hashlib.sha256(disk_note).hexdigest()
+            # "old" first: when old and new bytes are equal nothing needs undoing.
+            if marker.target_existed_before and disk_note_sha == marker.old_note_sha256:
+                note_state = "old"
+            elif disk_note_sha == marker.note_sha256:
+                note_state = "new"
+            else:
+                raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+
+        # Classify the sidecar: old (incl. absent) / interim / new.
+        if disk_sidecar is None:
+            if marker.old_sidecar_sha256 is not None:
+                raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+            meta_state = "old"
+        else:
+            disk_meta_sha = hashlib.sha256(disk_sidecar).hexdigest()
+            if disk_meta_sha == marker.old_sidecar_sha256:
+                meta_state = "old"
+            elif disk_meta_sha == marker.sidecar_sha256:
+                meta_state = "new"
+            elif disk_meta_sha == marker.interim_sidecar_sha256:
+                meta_state = "interim"
+            else:
+                raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+
+        # Q-A10 on the pre-publish state before any undo (also covers what used
+        # to be the "backfill" branch): the bytes we would put back, or the note
+        # we would remove, must be ones the ledger vouches for.
+        prev_approved = latest_approved_for_path(ledger, rel)
+        if marker.target_existed_before or (note_state == "new" and prev_approved is not None):
+            if prev_approved is None:
+                raise OcrIngestError(TARGET_MODIFIED, exit_code=1)
+            same_source = _extract_expected_source_sha256(prev_approved) == marker.source_sha256
+            supersedes_matches = cand_supersedes is not None and cand_supersedes == rel
+            if not same_source and not (supersedes_matches and allow_supersede):
+                raise OcrIngestError(
+                    TARGET_EXISTS,
+                    exit_code=1,
+                    replaces=rel if supersedes_matches else None,
+                )
+            pre_note_sha = (
+                marker.old_note_sha256
+                if marker.target_existed_before
+                else marker.note_sha256
+            )
+            if pre_note_sha != _extract_expected_note_sha256(prev_approved):
+                raise OcrIngestError(TARGET_MODIFIED, exit_code=1)
+
+        undo_note = note_state == "new"
+        undo_meta = meta_state != "old"
+        old_note_bytes: bytes | None = None
+        if undo_note and marker.target_existed_before:
+            if marker.old_note_sha256 is None:
+                raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+            old_note_bytes = _read_backup(
+                candidates_dir_fd, cid, _BACKUP_OLD_NOTE, marker.old_note_sha256
+            )
+        old_sidecar_bytes: bytes | None = None
+        if undo_meta and marker.old_sidecar_sha256 is not None:
+            old_sidecar_bytes = _read_backup(
+                candidates_dir_fd, cid, _BACKUP_OLD_META, marker.old_sidecar_sha256
+            )
+        interim_bytes = _render_sidecar(rel, _INTERIM_PRIVACY)
+        if (
+            marker.interim_sidecar_sha256 is not None
+            and hashlib.sha256(interim_bytes).hexdigest() != marker.interim_sidecar_sha256
+        ):
+            raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+
+        if undo_note or undo_meta:
+            if rec_dest_fd is None and undo_note:
+                raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+            if rec_meta_fd is None and undo_meta:
+                raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+            lock_fd = rec_dest_fd if rec_dest_fd is not None else rec_meta_fd
+            assert lock_fd is not None
+            with _dest_dir_lock(lock_fd):
+                _rollback_files(
+                    dest_dir_fd=rec_dest_fd if rec_dest_fd is not None else -1,
+                    meta_dir_fd=rec_meta_fd if rec_meta_fd is not None else -1,
+                    cid=cid,
+                    note_filename=note_filename,
+                    sidecar_filename=sidecar_filename,
+                    undo_note=undo_note,
+                    old_note_bytes=old_note_bytes,
+                    undo_meta=undo_meta,
+                    old_sidecar_bytes=old_sidecar_bytes,
+                    meta_is_final=meta_state == "new",
+                    interim_sidecar_bytes=interim_bytes,
+                )
+        if rec_dest_fd is not None:
+            _remove_temp_residue(rec_dest_fd, (f".tmp-note-{cid}-",))
+        if rec_meta_fd is not None:
+            _remove_temp_residue(rec_meta_fd, (f".tmp-meta-{cid}-",))
+        _finish_publish_cleanup(candidates_dir_fd, cid)
+        return None
+    finally:
+        if rec_meta_fd is not None:
+            os.close(rec_meta_fd)
+        if rec_dest_fd is not None:
+            os.close(rec_dest_fd)
+
+
 def approve_candidate(
     candidate_id: str,
     *,
@@ -1037,106 +1489,22 @@ def approve_candidate(
 
                 # Recovery path when an interrupted publish marker exists
                 if marker is not None:
-                    if cand_dir_fd < 0:
-                        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
-
-                    raw_note_bytes, privacy, title, source_sha256, supersedes = (
-                        _read_and_validate_candidate(cand_dir_fd, cid)
-                    )
-                    slug = make_slug(title, cid)
-                    note_filename = f"{slug}.md"
-                    rel = note_rel_path(dest_segments, slug)
-                    rel_sha256 = hashlib.sha256(rel.encode("utf-8")).hexdigest()
-                    sidecar_filename = f"{rel_sha256}.md"
-                    note_sha256 = hashlib.sha256(raw_note_bytes).hexdigest()
-                    sidecar_bytes = _render_sidecar(rel, privacy)
-                    sidecar_sha256 = hashlib.sha256(sidecar_bytes).hexdigest()
-
-                    if (
-                        marker.get("id") != cid
-                        or marker.get("path") != rel
-                        or marker.get("note_sha256") != note_sha256
-                        or marker.get("sidecar_sha256") != sidecar_sha256
-                        or marker.get("source_sha256") != source_sha256
-                    ):
-                        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
-
-                    rec_dest_fd = _verify_existing_dest_prefix(
-                        notes_root_fd, dest_segments, error_code=UNSAFE_DEST
-                    )
-                    rec_meta_fd = _verify_existing_dest_prefix(
-                        vault_fd, (_NOTE_META_DIRNAME,), error_code=UNSAFE_VAULT
-                    )
-                    try:
-                        if rec_dest_fd is None or rec_meta_fd is None:
-                            raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
-                        disk_note = _read_optional_regular_file_nofollow(
-                            note_filename,
-                            dir_fd=rec_dest_fd,
-                            unsafe_code=UNSAFE_DEST,
-                        )
-                        disk_sidecar = _read_optional_regular_file_nofollow(
-                            sidecar_filename,
-                            dir_fd=rec_meta_fd,
-                            unsafe_code=UNSAFE_VAULT,
-                        )
-                    finally:
-                        if rec_meta_fd is not None:
-                            os.close(rec_meta_fd)
-                        if rec_dest_fd is not None:
-                            os.close(rec_dest_fd)
-
-                    if disk_note is None or disk_sidecar is None:
-                        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
-                    if hashlib.sha256(disk_note).hexdigest() != note_sha256:
-                        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
-                    if hashlib.sha256(disk_sidecar).hexdigest() != sidecar_sha256:
-                        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
-
-                    ledger = read_ledger(candidates_path)
-                    count_before = marker.get("ledger_count_before")
-                    if isinstance(count_before, bool) or not isinstance(count_before, int):
-                        count_before = 0
-                    already_committed = any(
-                        rec.get("event") == "approved"
-                        and rec.get("id") == cid
-                        and rec.get("path") == rel
-                        and rec.get("note_sha256") == note_sha256
-                        and rec.get("source_sha256") == source_sha256
-                        for rec in ledger[max(0, count_before) :]
-                    )
-
-                    if not already_committed:
-                        _maybe_fail_approve("before_ledger")
-                        utc_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-                        append_ledger(
-                            candidates_path,
-                            {
-                                "event": "approved",
-                                "id": cid,
-                                "source_sha256": source_sha256,
-                                "path": rel,
-                                "note_sha256": note_sha256,
-                                "at": utc_iso,
-                            },
-                        )
-                        _maybe_fail_approve("after_ledger")
-
-                    _remove_candidate_dir(candidates_path, cid, cand_dir_stat)
-                    _unlink_publish_marker(candidates_dir_fd, cid)
-
-                    marker_replaces = marker.get("replaces")
-                    replaces_out = (
-                        marker_replaces if isinstance(marker_replaces, str) else None
-                    )
-                    return _build_approve_result(
+                    recovered = _recover_interrupted_publish(
+                        marker,
                         cid=cid,
-                        rel=rel,
-                        sidecar_filename=sidecar_filename,
-                        note_sha256=note_sha256,
-                        privacy=privacy,
-                        replaces=replaces_out,
+                        dest_segments=dest_segments,
+                        allow_supersede=allow_supersede,
+                        notes_root_fd=notes_root_fd,
+                        vault_fd=vault_fd,
+                        candidates_path=candidates_path,
+                        candidates_dir_fd=candidates_dir_fd,
+                        cand_dir_fd=cand_dir_fd,
+                        cand_dir_stat=cand_dir_stat,
                     )
+                    if recovered is not None:
+                        return recovered
+                    # Undone: the note and sidecar hold their pre-publish bytes and
+                    # the marker is gone; publish again with every check.
 
                 # Normal publish path
                 raw_note_bytes, privacy, title, source_sha256, supersedes = (
@@ -1203,11 +1571,15 @@ def approve_candidate(
                     error_code=UNSAFE_VAULT,
                 )
 
+                # Temp names carry the candidate id so a later approve can clear
+                # what a killed one left behind.
+                _remove_temp_residue(dest_dir_fd, (f".tmp-note-{cid}-",))
+                _remove_temp_residue(meta_dir_fd, (f".tmp-meta-{cid}-",))
                 tmp_note_name = _stage_temp_file(
-                    dest_dir_fd, ".tmp-note-", raw_note_bytes, error_code=UNSAFE_DEST
+                    dest_dir_fd, f".tmp-note-{cid}-", raw_note_bytes, error_code=UNSAFE_DEST
                 )
                 tmp_meta_name = _stage_temp_file(
-                    meta_dir_fd, ".tmp-meta-", sidecar_bytes, error_code=UNSAFE_VAULT
+                    meta_dir_fd, f".tmp-meta-{cid}-", sidecar_bytes, error_code=UNSAFE_VAULT
                 )
 
                 with _dest_dir_lock(dest_dir_fd):
@@ -1257,26 +1629,71 @@ def approve_candidate(
                     replaces_rel = (
                         rel if (target_existed_before and supersedes == rel) else None
                     )
+                    interim_sidecar_bytes = _render_sidecar(rel, _INTERIM_PRIVACY)
 
+                    # The marker goes down before anything in the notes tree or
+                    # vault changes; it says "publish in progress" until the
+                    # ledger commit, and carries every hash needed to finish or
+                    # undo after a crash (I-1).
                     _write_publish_marker(
                         candidates_dir_fd,
                         cid,
                         {
+                            "version": _MARKER_VERSION,
+                            "state": "in_progress",
                             "id": cid,
                             "path": rel,
+                            "privacy": privacy,
                             "note_sha256": note_sha256,
                             "sidecar_sha256": sidecar_sha256,
+                            "interim_sidecar_sha256": hashlib.sha256(
+                                interim_sidecar_bytes
+                            ).hexdigest(),
                             "source_sha256": source_sha256,
                             "target_existed_before": target_existed_before,
+                            "old_note_sha256": (
+                                hashlib.sha256(old_note_bytes).hexdigest()
+                                if target_existed_before and old_note_bytes is not None
+                                else None
+                            ),
+                            "old_sidecar_sha256": (
+                                hashlib.sha256(old_sidecar_bytes).hexdigest()
+                                if old_sidecar_bytes is not None
+                                else None
+                            ),
                             "replaces": replaces_rel,
                             "ledger_count_before": len(ledger),
                         },
                     )
 
                     note_installed = False
-                    meta_installed = False
+                    meta_stage = "none"
                     ledger_committed = False
                     try:
+                        _maybe_fail_approve("after_marker")
+                        if target_existed_before and old_note_bytes is not None:
+                            _write_backup(
+                                candidates_dir_fd, cid, _BACKUP_OLD_NOTE, old_note_bytes
+                            )
+                        if old_sidecar_bytes is not None:
+                            _write_backup(
+                                candidates_dir_fd, cid, _BACKUP_OLD_META, old_sidecar_bytes
+                            )
+                        _maybe_fail_approve("after_backup")
+
+                        # Interim sidecar first: while the note changes, the catalog
+                        # sees it as local-private, never looser than old or new.
+                        _install_bytes_atomically(
+                            meta_dir_fd,
+                            sidecar_filename,
+                            interim_sidecar_bytes,
+                            tmp_prefix=f".tmp-meta-{cid}-",
+                            error_code=UNSAFE_VAULT,
+                        )
+                        meta_stage = (
+                            "final" if interim_sidecar_bytes == sidecar_bytes else "interim"
+                        )
+
                         _maybe_fail_approve("before_note_rename")
 
                         if after_final_check_hook is not None:
@@ -1317,15 +1734,16 @@ def approve_candidate(
 
                         _maybe_fail_approve("after_note_rename")
 
-                        os.replace(
-                            tmp_meta_name,
-                            sidecar_filename,
-                            src_dir_fd=meta_dir_fd,
-                            dst_dir_fd=meta_dir_fd,
-                        )
-                        tmp_meta_name = None
-                        meta_installed = True
-                        _fsync_dir(meta_dir_fd, error_code=UNSAFE_VAULT)
+                        if meta_stage != "final":
+                            os.replace(
+                                tmp_meta_name,
+                                sidecar_filename,
+                                src_dir_fd=meta_dir_fd,
+                                dst_dir_fd=meta_dir_fd,
+                            )
+                            tmp_meta_name = None
+                            meta_stage = "final"
+                            _fsync_dir(meta_dir_fd, error_code=UNSAFE_VAULT)
 
                         _maybe_fail_approve("before_ledger")
 
@@ -1346,37 +1764,41 @@ def approve_candidate(
                         _maybe_fail_approve("after_ledger")
 
                         _remove_candidate_dir(candidates_path, cid, cand_dir_stat)
-                        _unlink_publish_marker(candidates_dir_fd, cid)
+                        _maybe_fail_approve("after_candidate_removed")
+                        _finish_publish_cleanup(candidates_dir_fd, cid)
                     except BaseException as exc:
                         if not ledger_committed:
-                            if target_existed_before:
-                                if note_installed and old_note_bytes is not None:
-                                    _restore_file_atomically(
-                                        dest_dir_fd, note_filename, old_note_bytes
+                            keep_for_retry = (
+                                not target_existed_before
+                                and note_installed
+                                and meta_stage == "final"
+                            )
+                            # A new note with its final sidecar stays for the
+                            # spec's list warning + approve retry; everything
+                            # else is undone now.  If the undo itself fails the
+                            # marker and backups stay, so list warns and the next
+                            # approve finishes the undo.
+                            if not keep_for_retry:
+                                try:
+                                    _rollback_files(
+                                        dest_dir_fd=dest_dir_fd,
+                                        meta_dir_fd=meta_dir_fd,
+                                        cid=cid,
+                                        note_filename=note_filename,
+                                        sidecar_filename=sidecar_filename,
+                                        undo_note=note_installed,
+                                        old_note_bytes=(
+                                            old_note_bytes if target_existed_before else None
+                                        ),
+                                        undo_meta=meta_stage != "none",
+                                        old_sidecar_bytes=old_sidecar_bytes,
+                                        meta_is_final=meta_stage == "final",
+                                        interim_sidecar_bytes=interim_sidecar_bytes,
                                     )
-                                if meta_installed:
-                                    if old_sidecar_bytes is not None:
-                                        _restore_file_atomically(
-                                            meta_dir_fd, sidecar_filename, old_sidecar_bytes
-                                        )
-                                    else:
-                                        try:
-                                            os.unlink(sidecar_filename, dir_fd=meta_dir_fd)
-                                            os.fsync(meta_dir_fd)
-                                        except OSError:
-                                            pass
-                                _unlink_publish_marker(candidates_dir_fd, cid)
-                            elif not (note_installed and meta_installed):
-                                if note_installed:
-                                    try:
-                                        os.unlink(note_filename, dir_fd=dest_dir_fd)
-                                        os.fsync(dest_dir_fd)
-                                    except OSError:
-                                        pass
-                                _unlink_publish_marker(candidates_dir_fd, cid)
-                            # else: new target with both note & sidecar installed and failure
-                            # at/before ledger commit -> keep note, sidecar, and marker intact
-                            # for list warning and retry recovery.
+                                except BaseException:
+                                    pass
+                                else:
+                                    _finish_publish_cleanup(candidates_dir_fd, cid)
                         if isinstance(exc, OcrIngestError):
                             raise
                         if isinstance(exc, OSError):
