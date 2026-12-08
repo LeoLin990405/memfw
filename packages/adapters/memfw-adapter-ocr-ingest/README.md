@@ -20,15 +20,15 @@
 
 两个包已登记在仓根 `[tool.uv.workspace].members` 中。
 
-1. **构建并安装两个 wheel（推荐离线/干净虚拟环境方式）**：
+1. **构建并安装两个 wheel（干净虚拟环境，Python ≥ 3.11）**：
 
 ```bash
 uv build --wheel --package memfw-mcp-stdio
 uv build --wheel --package memfw-adapter-ocr-ingest
-uv pip install --no-deps dist/memfw_mcp_stdio-*.whl dist/memfw_adapter_ocr_ingest-*.whl
+uv pip install dist/memfw_mcp_stdio-*.whl dist/memfw_adapter_ocr_ingest-*.whl
 ```
 
-（若虚拟环境尚未安装 `PyYAML==6.0.3`，去掉 `--no-deps` 或同时安装 `PyYAML==6.0.3`。）
+（不要加 `--no-deps`：唯一的第三方依赖 `PyYAML==6.0.3` 要一起装上，否则 `memfw-ocr-ingest` 一启动就因缺 `yaml` 失败。完全离线时先把 `PyYAML==6.0.3` 的 wheel 放进本地目录，再加 `--find-links <目录> --offline`。）
 
 2. **仓内可编辑开发安装**：
 

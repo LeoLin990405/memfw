@@ -460,3 +460,15 @@ def test_m1_forged_marker_cannot_launder_a_human_edit(tmp_path: Path) -> None:
     assert r.stderr == "error: target_modified\n"
     assert _snap(tmp_path) == before
     assert len(w.approved()) == 1
+
+
+def test_m2_readme_install_step_pulls_pyyaml() -> None:
+    """Audit M-2: README step 1 must work in a clean venv (no ``--no-deps``
+    without also naming PyYAML)."""
+
+    readme = (ADAPTER_SRC.parent / "README.md").read_text(encoding="utf-8")
+    block = readme.split("1. **", 1)[1].split("```bash", 1)[1].split("```", 1)[0]
+    install = [ln for ln in block.splitlines() if "pip install" in ln]
+    assert install, block
+    for line in install:
+        assert "--no-deps" not in line or "PyYAML" in line, line
