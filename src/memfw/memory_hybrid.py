@@ -60,6 +60,9 @@ SEMANTIC_PARTIAL = "semantic_partial"
 #: Levels an off-host embedder may receive without the opt-in.
 _EMBEDDABLE_LEVELS = frozenset({"public", "shared"})
 #: Manifest label recording that the index was built under the gate.
+#: Upper bound of a candidate fetch; the admitted-note count stops there too.
+FETCH_COUNT_CAP = 4096
+
 EMBEDDING_GATE_LABEL = "embedding_gate"
 EMBEDDING_GATE_VALUE = "public,shared"
 
@@ -531,8 +534,9 @@ class MemoryHybridRetriever:
             return 0
         try:
             if path_admit is not None:
+                # ``_fetch_limit`` only compares the count with FETCH_COUNT_CAP.
                 return self.notes_index.count_admitted_notes(
-                    path_admit, change_event_mode=change_event_mode,
+                    path_admit, change_event_mode=change_event_mode, cap=FETCH_COUNT_CAP,
                 )
             with closing(sqlite3.connect(path)) as connection:
                 row = connection.execute("SELECT COUNT(*) FROM notes").fetchone()
@@ -560,7 +564,9 @@ class MemoryHybridRetriever:
             self._memories_count() if use_repo_count
             else self._notes_count(path_admit, change_event_mode=change_event_mode)
         )
-        return min(max(target * 4, self.candidates, min(total, 4096)), 4096)
+        return min(
+            max(target * 4, self.candidates, min(total, FETCH_COUNT_CAP)), FETCH_COUNT_CAP,
+        )
 
     def _touch_hit(
         self, document: MemoryDocument, operation: str, errors: list[str],

@@ -2,6 +2,7 @@
 
 from memfw.core.vault_yaml import (
     MAX_VAULT_YAML_BYTES,
+    UniqueCSafeLoader,
     UniqueSafeLoader,
     VaultYamlError,
     VaultYamlGeneration,
@@ -14,6 +15,7 @@ from memfw.core.vault_yaml import (
 
 __all__ = [
     "MAX_VAULT_YAML_BYTES",
+    "UniqueCSafeLoader",
     "UniqueSafeLoader",
     "VaultYamlError",
     "VaultYamlGeneration",

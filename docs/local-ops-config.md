@@ -55,8 +55,18 @@ Restart the server to apply edits to `runtime.usage.enabled` (usage signals),
 (the current context slot) or `runtime.context.current_ttl_days` (its lifetime
 in days). Each Runtime keeps the options from its first successful read.
 
+`runtime.memory_parse_cache` (default `true`) keeps parsed memory files in the
+process, keyed by each file's device, inode, mode, size, mtime and ctime, so a
+search re-parses only files that changed. Output is byte-identical either way;
+`false` drops the cache on the next search (a rollback switch, no restart).
+`runtime.conversations.list_timeout_ms` (default 20000, 1000 to 120000) stops a
+conversation list with `conversation_list_timeout`.
+
 ```yaml
 runtime:
+  memory_parse_cache: true
+  conversations:
+    list_timeout_ms: 20000
   status:
     # Optional directory where memfw-pipeline writes <stage>/status.json files.
     # Unset (null): memory_status omits the pipeline block and keeps default output.

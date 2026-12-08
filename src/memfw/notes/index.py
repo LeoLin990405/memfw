@@ -931,12 +931,23 @@ class NotesIndex:
 
     def count_admitted_notes(
         self, path_admit: Callable[[str], bool], *, change_event_mode: str,
+        cap: int | None = None,
     ) -> int:
-        """Count notes in the same scope used to choose search candidates."""
+        """Count notes in the same scope used to choose search candidates.
+
+        ``cap`` stops the count once it reaches that many (``None``: count all),
+        so a caller that only compares the count with a bound does not admit
+        the rest of the vault.
+        """
 
         with closing(self._connect()) as connection:
             filters = self._filters(connection, change_event_mode=change_event_mode)
-            return sum(1 for _ in self._admitted_note_ids(connection, filters, path_admit))
+            admitted = self._admitted_note_ids(connection, filters, path_admit)
+            if cap is not None:
+                from itertools import islice  # local: keeps the module's line numbers
+
+                admitted = islice(admitted, max(0, cap))
+            return sum(1 for _ in admitted)
 
     def _load_vec(self, connection: sqlite3.Connection) -> bool:
         try:

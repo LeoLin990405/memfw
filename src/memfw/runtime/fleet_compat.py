@@ -32,7 +32,9 @@ from typing import Any, Literal
 import yaml
 
 from memfw.conversations.store import DATA_NOTICE, check_id, safe_text
+from memfw.core import parse_cache
 from memfw.core.errors import IntegrityError, MemfwError
+from memfw.core.markdown_parse import libyaml_safe
 from memfw.core.models import MemoryDocument, fold_temporal_aliases
 from memfw.core.repository import Repository
 from memfw.index import MemoryIndex, readonly
@@ -91,6 +93,7 @@ from memfw.runtime.recall_adapters import RecallAdapterError, public_config_toke
 from memfw.runtime.recall_wiring import RecallConfigError, RecallWiring
 from memfw.runtime.usage import env_switch
 from memfw.runtime.vault_yaml import (
+    UniqueCSafeLoader,
     UniqueSafeLoader,
     VaultYamlReadError,
     VaultYamlSnapshot,
@@ -935,6 +938,36 @@ def _fm_privacy_level(metadata: Mapping[str, Any], legacy_privacy: str) -> str:
     )
 
 
+def _strict_block_mapping_with(fm_text: str, loader: Any) -> Any:
+    for token in yaml.scan(fm_text, Loader=loader):
+        if isinstance(token, (yaml.AliasToken, yaml.AnchorToken)):
+            raise ValueError("YAML aliases/anchors are not allowed")
+    node = yaml.compose(fm_text, Loader=loader)
+    if node is None:
+        return {}
+    if not isinstance(node, yaml.MappingNode) or node.flow_style:
+        raise ValueError("frontmatter must be a block YAML mapping")
+    return yaml.load(fm_text, Loader=loader)  # noqa: S506 - SafeLoader based
+
+
+def _strict_block_mapping(fm_text: str) -> Any:
+    """Scan, compose and load ``fm_text``: libyaml first, the Python loader as referee.
+
+    Any exception on the libyaml path re-runs the whole check with the
+    pure-Python ``UniqueSafeLoader``, whose value or exception stands, so the
+    accepted inputs and every error text are the Python loader's. Text that
+    ``libyaml_safe`` refuses (libyaml accepts some of it that PyYAML does not)
+    goes straight to Python.
+    """
+
+    if UniqueCSafeLoader is not None and libyaml_safe(fm_text):
+        try:
+            return _strict_block_mapping_with(fm_text, UniqueCSafeLoader)
+        except Exception:  # noqa: BLE001 - the Python loader below decides
+            pass
+    return _strict_block_mapping_with(fm_text, UniqueSafeLoader)
+
+
 def _parse_live_memory_markdown(
     text: str, *, max_fm_lines: int = _MAX_FM_LINES
 ) -> tuple[dict[str, Any], str]:
@@ -956,16 +989,7 @@ def _parse_live_memory_markdown(
     if fm_text.lstrip().startswith("{"):
         raise ValueError("flow-map frontmatter is rejected")
     if fm_text.strip():
-        for token in yaml.scan(fm_text, Loader=UniqueSafeLoader):
-            if isinstance(token, (yaml.AliasToken, yaml.AnchorToken)):
-                raise ValueError("YAML aliases/anchors are not allowed")
-        node = yaml.compose(fm_text, Loader=UniqueSafeLoader)
-        if node is None:
-            parsed: Any = {}
-        else:
-            if not isinstance(node, yaml.MappingNode) or node.flow_style:
-                raise ValueError("frontmatter must be a block YAML mapping")
-            parsed = yaml.load(fm_text, Loader=UniqueSafeLoader)
+        parsed: Any = _strict_block_mapping(fm_text)
     else:
         parsed = {}
     if not isinstance(parsed, dict):
@@ -974,6 +998,34 @@ def _parse_live_memory_markdown(
     if body.endswith("\n"):
         body = body[:-1]
     return dict(parsed), body
+
+
+def _read_live_memory_cached(
+    cache: parse_cache.MemoryParseCache, path: Path, resolved_root: Path,
+) -> tuple[str, dict[str, Any], str]:
+    """``_open_regular_under_root`` + decode + parse, keyed by the file signature.
+
+    The same descriptor (opened one component at a time with ``O_NOFOLLOW``)
+    gives the signature and, on a miss, the bytes; every check and every error
+    is the uncached path's own. Only a successful parse is stored.
+    """
+
+    key = (os.fspath(path), "live")
+    with _regular_fd_under_root(path, resolved_root) as fd:
+        info = os.fstat(fd)
+        if info.st_size > _MAX_MEMORY_FILE_BYTES:
+            raise ValueError("file exceeds maximum size")
+        signature = parse_cache.file_signature(info)
+        cached = cache.live_lookup(key, signature)
+        if cached is not None:
+            return cached
+        data = _read_some(fd, _MAX_MEMORY_FILE_BYTES + 1)
+    if len(data) > _MAX_MEMORY_FILE_BYTES:
+        raise ValueError("file exceeds maximum size")
+    raw_text = data.decode("utf-8")
+    fm_raw, body = _parse_live_memory_markdown(raw_text)
+    cache.live_store(key, signature, raw_text, fm_raw, body)
+    return raw_text, fm_raw, body
 
 
 @dataclass(frozen=True, slots=True)
@@ -997,9 +1049,15 @@ def _inspect_live_memory_file(
     """Strictly read and validate one memory file under ``resolved_root/memories``."""
 
     try:
-        raw_bytes = _open_regular_under_root(path, resolved_root, max_bytes=_MAX_MEMORY_FILE_BYTES)
-        raw_text = raw_bytes.decode("utf-8")
-        fm_raw, body = _parse_live_memory_markdown(raw_text)
+        cache = parse_cache.for_root(resolved_root)
+        if cache is not None:
+            raw_text, fm_raw, body = _read_live_memory_cached(cache, path, resolved_root)
+        else:
+            raw_bytes = _open_regular_under_root(
+                path, resolved_root, max_bytes=_MAX_MEMORY_FILE_BYTES,
+            )
+            raw_text = raw_bytes.decode("utf-8")
+            fm_raw, body = _parse_live_memory_markdown(raw_text)
         raw_valid_until = fm_raw.get("valid_until")
         fm = fold_temporal_aliases(fm_raw, strict=False)
         raw_id = fm.get("id")
@@ -5331,6 +5389,11 @@ class FleetCompatEngine:
             share = self._runtime.conversation_share(
                 caller_app, repository=repository, vault_yaml=vault_yaml,
             )
+            source = getattr(share, "source", None)
+            if source is not None and hasattr(source, "deadline"):
+                # Interrupt the store query at the cutoff this source is awaited
+                # for, so an abandoned search frees its slot and read lock.
+                source.deadline = cutoff
             result = share.search(
                 query, since=since_iso, limit=min(50, max(limit * 3, 20)), offset=0,
             )
