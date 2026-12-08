@@ -434,25 +434,242 @@ def object_ref_to_edge(ref: object) -> str:
     return memory[0]
 
 
+# ---------------------------------------------------------------------------
+# REF-TABLE evidence references (GLOSSARY.md).
+# Additions here do not alter CITATION_REF_KINDS, citation_ref_kind or ObjectRef.
+
+MAX_EVIDENCE_REF_BYTES: Final = 512
+_WORKING_NODE_ID_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_FILE_LINE_RE: Final = re.compile(r"^L([1-9][0-9]{0,8})(?:-([1-9][0-9]{0,8}))?$")
+_EXPERIENCE_ID_RE: Final = _MEMORY_ID_RE
+
+EvidenceRefKind = Literal[
+    "memory",
+    "note_segment",
+    "attachment_segment",
+    "conversation_offset",
+    "conversation_object",
+    "conversation_turn",
+    "working_graph",
+    "file",
+    "experience",
+]
+EVIDENCE_REF_KINDS: Final[tuple[str, ...]] = get_args(EvidenceRefKind)
+
+
+def _valid_ref_envelope(ref: object) -> str | None:
+    """Common REF-TABLE envelope: non-empty str, <= 512 UTF-8 bytes, no whitespace or controls."""
+
+    if type(ref) is not str or not ref:
+        return None
+    try:
+        encoded = ref.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if len(encoded) > MAX_EVIDENCE_REF_BYTES:
+        return None
+    if _CONTROL_RE.search(ref):
+        return None
+    for char in ref:
+        if char.isspace() or unicodedata.category(char)[0] == "C":
+            return None
+    return ref
+
+
+def parse_conversation_turn_ref(ref: object) -> tuple[str, str, int | None] | None:
+    """``(app, session_id, turn_index_or_None)`` for ``conversation:<app>/<session>[#t<n>]``."""
+
+    text = _valid_ref_envelope(ref)
+    if text is None or not text.startswith("conversation:"):
+        return None
+    body = text[len("conversation:") :]
+    app, slash, rest = body.partition("/")
+    if not slash or not _APP_ID_RE.fullmatch(app):
+        return None
+    if "#" in rest:
+        session_id, _hash, frag = rest.partition("#")
+        if not frag.startswith("t"):
+            return None
+        raw_index = frag[1:]
+        if not _valid_decimal(raw_index, positive=False):
+            return None
+        turn_index: int | None = int(raw_index)
+    else:
+        session_id = rest
+        turn_index = None
+    if "/" in session_id or ".." in session_id or not _SESSION_ID_RE.fullmatch(session_id):
+        return None
+    return app, session_id, turn_index
+
+
+def parse_working_graph_ref(ref: object) -> tuple[str, str] | None:
+    """``(session_ref, node_id)`` for ``wg:<session_ref>/<node_id>``, or ``None``."""
+
+    text = _valid_ref_envelope(ref)
+    if text is None or not text.startswith("wg:"):
+        return None
+    body = text[3:]
+    session_ref, slash, node_id = body.partition("/")
+    if not slash or "/" in node_id:
+        return None
+    if not _SESSION_ID_RE.fullmatch(session_ref) or not _WORKING_NODE_ID_RE.fullmatch(node_id):
+        return None
+    return session_ref, node_id
+
+
+def _parse_conversation_offset_ref(text: str) -> tuple[str, str, int] | None:
+    """``(app, session_id, offset)`` for ``<app>:<session>@<offset>``."""
+
+    app, colon, rest = text.partition(":")
+    if not colon or "@" not in rest or not _APP_ID_RE.fullmatch(app):
+        return None
+    if app in ("mem", "kh", "att", "wiki", "conv", "conversation", "wg", "file", "exp"):
+        return None
+    session_id, _at, offset = rest.rpartition("@")
+    if "/" in session_id or ".." in session_id or not _SESSION_ID_RE.fullmatch(session_id):
+        return None
+    if not _valid_decimal(offset, positive=False):
+        return None
+    return app, session_id, int(offset)
+
+
+def _parse_conv_object_ref(text: str) -> tuple[str, str, str] | None:
+    """``(app, session_id, suffix)`` for ``conv:<app>:<session>@<offset>|#turn<n>``."""
+
+    if not text.startswith("conv:"):
+        return None
+    body = text[5:]
+    app, colon, position = body.partition(":")
+    if not colon or not _APP_ID_RE.fullmatch(app):
+        return None
+    if "@" in position:
+        session_id, _sep, offset = position.rpartition("@")
+        if not _valid_decimal(offset, positive=False):
+            return None
+        suffix = f"@{offset}"
+    elif "#turn" in position:
+        session_id, _sep, turn = position.rpartition("#turn")
+        if not _valid_decimal(turn, positive=True):
+            return None
+        suffix = f"#turn{turn}"
+    else:
+        return None
+    if "/" in session_id or ".." in session_id or not _SESSION_ID_RE.fullmatch(session_id):
+        return None
+    return app, session_id, suffix
+
+
+def parse_file_ref(ref: str) -> tuple[str, int | None, int | None] | None:
+    """``(path, start_line, end_line)`` of ``file:<rel>[#L<n>[-<m>]]``, or ``None``."""
+
+    if not isinstance(ref, str) or not ref.startswith("file:"):
+        return None
+    body = ref[5:]
+    path, sep, locator = body.partition("#")
+    if not path or path.startswith(("/", "~")) or "\\" in path or _CONTROL_RE.search(path):
+        return None
+    if any(part in ("", ".", "..") for part in path.split("/")):
+        return None
+    if " " in path:
+        return None
+    start: int | None = None
+    end: int | None = None
+    if sep:
+        matched = _FILE_LINE_RE.fullmatch(locator)
+        if matched is None:
+            return None
+        start = int(matched.group(1))
+        if matched.group(2) is not None:
+            end = int(matched.group(2))
+            if end < start:
+                return None
+    return path, start, end
+
+
+def parse_experience_ref(ref: str) -> str | None:
+    """The ``<id>`` of ``exp:<id>``, or ``None``."""
+
+    if type(ref) is not str or not ref.startswith("exp:"):
+        return None
+    exp_id = ref[4:]
+    return exp_id if _EXPERIENCE_ID_RE.fullmatch(exp_id) else None
+
+
+def evidence_ref_kind(ref: object, *, allow_working_graph: bool = True) -> EvidenceRefKind | None:
+    """Classify a REF-TABLE evidence reference, or ``None`` if not a valid evidence ref.
+
+    ``wiki:`` is a generated artifact and never accepted as evidence.
+    ``wg:`` is accepted when ``allow_working_graph`` is ``True`` (e.g. writeback
+    suggestions) and refused when ``False`` (e.g. working-graph node ``source``).
+    """
+
+    text = _valid_ref_envelope(ref)
+    if text is None:
+        return None
+    if text.startswith("wiki:"):
+        return None
+    if text.startswith("mem:"):
+        parsed = parse_memory_ref(text)
+        if parsed is None or parsed[0].startswith(WIKI_RECORD_PREFIX):
+            return None
+        return "memory" if canonical_ref(text) == text else None
+    if text.startswith("kh:"):
+        if parse_note_ref(text) is None:
+            return None
+        return "note_segment" if canonical_ref(text) == text else None
+    if text.startswith("att:"):
+        return "attachment_segment" if parse_attachment_ref(text) is not None else None
+    if text.startswith("conv:"):
+        return "conversation_object" if _parse_conv_object_ref(text) is not None else None
+    if text.startswith("conversation:"):
+        return "conversation_turn" if parse_conversation_turn_ref(text) is not None else None
+    if text.startswith("file:"):
+        return "file" if parse_file_ref(text) is not None else None
+    if text.startswith("exp:"):
+        return "experience" if parse_experience_ref(text) is not None else None
+    if text.startswith("wg:"):
+        if not allow_working_graph:
+            return None
+        return "working_graph" if parse_working_graph_ref(text) is not None else None
+    if _parse_conversation_offset_ref(text) is not None:
+        return "conversation_offset"
+    return None
+
+
+def is_valid_evidence_ref(ref: object, *, allow_working_graph: bool = True) -> bool:
+    """Whether ``ref`` is a valid REF-TABLE evidence reference."""
+
+    return evidence_ref_kind(ref, allow_working_graph=allow_working_graph) is not None
+
+
 __all__ = [
     "CITATION_REF_KINDS",
+    "EVIDENCE_REF_KINDS",
     "MAX_CITATION_REF_CHARS",
+    "MAX_EVIDENCE_REF_BYTES",
     "MAX_OBJECT_REF_CHARS",
     "WIKI_PAGE_KEY_RE",
     "WIKI_RECORD_PREFIX",
     "WIKI_SECTIONS",
     "CitationRefError",
+    "CitationRefKind",
+    "EvidenceRefKind",
     "ObjectRef",
     "canonical_ref",
-    "note_ref",
-    "CitationRefKind",
     "citation_ref_kind",
+    "evidence_ref_kind",
+    "is_valid_evidence_ref",
+    "note_ref",
     "normalize_object_ref",
     "object_ref_from_edge",
     "object_ref_to_edge",
     "parse_attachment_ref",
+    "parse_conversation_turn_ref",
+    "parse_experience_ref",
+    "parse_file_ref",
     "parse_memory_ref",
     "parse_note_ref",
     "parse_object_ref",
     "parse_wiki_ref",
+    "parse_working_graph_ref",
 ]

@@ -72,7 +72,7 @@ do not contain `memfw/__init__.py`, so this does not affect them.
 - **memfw does not depend on the wheels.** It still ships `src/memfw/ports` and
   `src/memfw/recall` itself; `import memfw.ports` and every memfw output are unchanged. Making
   memfw depend on `memfw-ports` (and re-export it) is a later step (architecture section 6).
-- **Versions.** Both wheels carry `memfw.ports.PORTS_API_VERSION` (semver, `0.4.0` since W1-1 added `EntailmentChecker`, the wiki formats and `Citation.ref`; `0.3.0` was K3's `ProjectionStore` and MM2a's `memfw.ports.proxies`), and
+- **Versions.** Both wheels carry `memfw.ports.PORTS_API_VERSION` (semver, `0.5.0` since adding `WorkingGraphStore` and the `file:` / `exp:` evidence ref parsers; `0.4.0` was W1-1's `EntailmentChecker`, the wiki formats and `Citation.ref`; `0.3.0` was K3's `ProjectionStore` and MM2a's `memfw.ports.proxies`), and
   `memfw-recall` pins `memfw-ports` to it; a test keeps the three equal. Bump it with every
   change to the ports API (major for a breaking one). The members pin their build backend
   (`hatchling==1.33.0`) and ship memfw's `LICENSE` and `NOTICE` (symlinks in each package
@@ -88,20 +88,21 @@ do not contain `memfw/__init__.py`, so this does not affect them.
 <!-- port-versions:start -->
 | Package | Version | Port | PORT_VERSION |
 |---|---|---|---|
-| `memfw-ports` | 0.4.0 | `RecallProvider` | 1 |
-| `memfw-ports` | 0.4.0 | `Projector` | 1 |
-| `memfw-ports` | 0.4.0 | `Ingestor` | 1 |
-| `memfw-ports` | 0.4.0 | `Deriver` | 1 |
-| `memfw-ports` | 0.4.0 | `Clock` | 1 |
-| `memfw-ports` | 0.4.0 | `IdGen` | 1 |
-| `memfw-ports` | 0.4.0 | `ClaimVerifier` | 1 |
-| `memfw-ports` | 0.4.0 | `ClaimStager` | 1 |
-| `memfw-ports` | 0.4.0 | `ContextSlotProvider` | 1 |
-| `memfw-ports` | 0.4.0 | `UsageSink` | 1 |
-| `memfw-ports` | 0.4.0 | `ModelBackend` | 1 |
-| `memfw-ports` | 0.4.0 | `ProjectionStore` | 1 |
-| `memfw-ports` | 0.4.0 | `EntailmentChecker` | 1 |
-| `memfw-recall` | 0.4.0 | `RecallProvider` | 1 |
+| `memfw-ports` | 0.5.0 | `RecallProvider` | 1 |
+| `memfw-ports` | 0.5.0 | `Projector` | 1 |
+| `memfw-ports` | 0.5.0 | `Ingestor` | 1 |
+| `memfw-ports` | 0.5.0 | `Deriver` | 1 |
+| `memfw-ports` | 0.5.0 | `Clock` | 1 |
+| `memfw-ports` | 0.5.0 | `IdGen` | 1 |
+| `memfw-ports` | 0.5.0 | `ClaimVerifier` | 1 |
+| `memfw-ports` | 0.5.0 | `ClaimStager` | 1 |
+| `memfw-ports` | 0.5.0 | `ContextSlotProvider` | 1 |
+| `memfw-ports` | 0.5.0 | `UsageSink` | 1 |
+| `memfw-ports` | 0.5.0 | `ModelBackend` | 1 |
+| `memfw-ports` | 0.5.0 | `ProjectionStore` | 1 |
+| `memfw-ports` | 0.5.0 | `EntailmentChecker` | 1 |
+| `memfw-ports` | 0.5.0 | `WorkingGraphStore` | 1 |
+| `memfw-recall` | 0.5.0 | `RecallProvider` | 1 |
 | `memfw-pipeline` | 0.1.0 | `Clock` | 1 |
 | `memfw-adapter-deepseek` | 0.1.2 | `ModelBackend` | 1 |
 | `memfw-adapter-bm25s` | 0.1.2 | `RecallProvider` | 1 |
@@ -130,7 +131,7 @@ scores come from the caller's own checker).
 <!-- ports-api-pins:start -->
 | Package | Version | memfw-ports | Uses |
 |---|---|---|---|
-| `memfw-wiki-gate` | 0.1.0 | 0.4.0 | `memfw.ports.wiki` formats, `Citation`, privacy levels |
+| `memfw-wiki-gate` | 0.1.0 | 0.5.0 | `memfw.ports.wiki` formats, `Citation`, privacy levels |
 <!-- ports-api-pins:end -->
 
 Standalone catalog packages (these are not ports API consumers):

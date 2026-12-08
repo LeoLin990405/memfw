@@ -18,7 +18,7 @@ from __future__ import annotations
 import os
 import re
 import stat
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -789,7 +789,7 @@ def verify_writeback_outer(
         for item in raw_cited:
             if len(filtered_cited) >= max_cited_ids:
                 break
-            if type(item) is not str or item in seen_cited:
+            if type(item) is not str or item in seen_cited or item.startswith("working:"):
                 continue
             kind, target = classify_context_item_id(item)
             if kind == "mem":
@@ -883,10 +883,89 @@ def verify_writeback_outer(
     return out
 
 
+def filter_working_nodes(
+    nodes: Sequence[Mapping[str, Any]],
+    *,
+    vault_root: Path,
+    memory_visible: Callable[[str], bool],
+    task_visible: Callable[[str], bool],
+) -> list[dict[str, Any]]:
+    """Drop working-graph content closing would not show this caller.
+
+    Invisible ``mem:`` and ``task:`` refs are removed at output time. A node
+    whose text mentions an invisible id is omitted entirely, the same way a
+    closing suggestion is dropped. Other refs stay. Clearance is the caller's:
+    when it was never set, the caller passes the remote set.
+    """
+
+    invisible_mem_ids: set[str] = set()
+    invisible_task_ids: set[str] = set()
+    memories_dir = vault_root / "memories"
+
+    def _cited_memory_visible(memory_id: str) -> bool:
+        # A dangling ``mem:`` id is a scratch citation, not a vault disclosure.
+        # Only a memory that exists and fails the closing check is removed.
+        try:
+            exists = os.path.lexists(memories_dir / f"{memory_id}.md")
+        except OSError:
+            exists = False
+        if not exists:
+            return True
+        return memory_visible(memory_id)
+
+    staged: list[dict[str, Any]] = []
+    if isinstance(nodes, (str, bytes)) or not isinstance(nodes, Sequence):
+        return []
+    for node in nodes:
+        if not isinstance(node, Mapping):
+            continue
+        entry = dict(node)
+        raw_source = entry.get("source", ())
+        filtered: list[str] = []
+        seen: set[str] = set()
+        if isinstance(raw_source, Sequence) and not isinstance(raw_source, (str, bytes)):
+            for ref in raw_source:
+                if type(ref) is not str or ref in seen:
+                    continue
+                kind, target = classify_context_item_id(ref)
+                if kind == "mem":
+                    if _cited_memory_visible(target):
+                        seen.add(ref)
+                        filtered.append(ref)
+                    else:
+                        invisible_mem_ids.add(target)
+                elif kind == "task":
+                    if task_visible(target):
+                        seen.add(ref)
+                        filtered.append(ref)
+                    else:
+                        invisible_task_ids.add(target)
+                elif kind == "external":
+                    seen.add(ref)
+                    filtered.append(ref)
+        entry["source"] = filtered
+        staged.append(entry)
+
+    kept: list[dict[str, Any]] = []
+    for entry in staged:
+        if _text_mentions_invisible(
+            entry.get("text"),
+            memories_dir=memories_dir,
+            memory_visible=_cited_memory_visible,
+            task_visible=task_visible,
+            invisible_mem_ids=invisible_mem_ids,
+            invisible_task_ids=invisible_task_ids,
+        ):
+            continue
+        kept.append(entry)
+    return kept
+
+
 __all__ = [
     "MemoryAuthMeta",
     "auth_meta_to_memory_meta",
     "classify_context_item_id",
+    "filter_working_nodes",
     "is_auth_meta_current",
     "is_memory_auth_visible",
     "read_memory_auth_meta",

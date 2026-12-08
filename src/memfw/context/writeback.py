@@ -11,7 +11,7 @@ envelope (``advisory: true``). Follow-up changes such as
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -27,9 +27,16 @@ from memfw.ports.refs import (
     parse_note_ref,
 )
 from memfw.ports.usage import APP_RULE, MEMORY_ID_RULE, SESSION_REF_RULE
+from memfw.ports.working import (
+    WRITEBACK_KIND_MAP,
+    WorkingStoreError,
+    WorkingTimeoutError,
+    order_nodes_for_writeback,
+)
 
 WRITEBACK_SCHEMA: Final[str] = "memfw-writeback/1"
 FREE_GENERATOR_NAME: Final[str] = "free"
+WORKING_GENERATOR_NAME: Final[str] = "working"
 
 _CONTROL_OR_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"[\s\x00-\x1f\x7f]")
 _MAX_EVIDENCE_REF_BYTES: Final[int] = 512
@@ -140,6 +147,8 @@ class WritebackContext:
     used_ids: tuple[str, ...]
     cited_basis: str
     now: datetime
+    working_enabled: bool = False
+    working_nodes_reader: Callable[[], Sequence[Mapping[str, Any]]] | None = None
 
 
 @runtime_checkable
@@ -184,11 +193,50 @@ class FreeWritebackGenerator:
         ]
 
 
+class WorkingWritebackGenerator:
+    """Closing writeback generator backed by the session's working graph (ADR-engine-04)."""
+
+    def applicable(self, ctx: WritebackContext) -> bool:
+        return bool(ctx.working_enabled and ctx.session_ref is not None)
+
+    def generate(self, ctx: WritebackContext) -> list[dict[str, Any]]:
+        if ctx.working_nodes_reader is None or ctx.session_ref is None:
+            return []
+        try:
+            raw_nodes = ctx.working_nodes_reader()
+        except WorkingTimeoutError:
+            raise
+        except WorkingStoreError:
+            return []
+        suggestions: list[dict[str, Any]] = []
+        for node in order_nodes_for_writeback(raw_nodes):
+            node_id = str(node.get("id", ""))
+            node_type = str(node.get("type", ""))
+            if not node_id or node_type not in WRITEBACK_KIND_MAP:
+                continue
+            wg_ref = f"wg:{ctx.session_ref}/{node_id}"
+            evidence = [str(ref) for ref in node.get("source", ()) if isinstance(ref, str)]
+            if wg_ref not in evidence:
+                evidence.append(wg_ref)
+            suggestions.append(
+                {
+                    "kind": WRITEBACK_KIND_MAP[node_type],
+                    "text": str(node.get("text", "")),
+                    "evidence": evidence,
+                    "node_id": node_id,
+                    "tool": "memory_remember",
+                }
+            )
+        return suggestions
+
+
+_WORKING_GENERATOR = WorkingWritebackGenerator()
 _FREE_GENERATOR = FreeWritebackGenerator()
 
 #: Read-only registry of writeback generators; ``free`` is always last.
 WRITEBACK_GENERATORS: Final[Mapping[str, WritebackGenerator]] = MappingProxyType(
     {
+        WORKING_GENERATOR_NAME: _WORKING_GENERATOR,
         FREE_GENERATOR_NAME: _FREE_GENERATOR,
     }
 )
@@ -221,9 +269,11 @@ def build_writeback(
 
 __all__ = [
     "FREE_GENERATOR_NAME",
+    "WORKING_GENERATOR_NAME",
     "WRITEBACK_GENERATORS",
     "WRITEBACK_SCHEMA",
     "FreeWritebackGenerator",
+    "WorkingWritebackGenerator",
     "WritebackContext",
     "WritebackGenerator",
     "build_writeback",

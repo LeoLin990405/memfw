@@ -765,9 +765,7 @@ def _root_path_strings(*roots: Path) -> tuple[str, ...]:
     for root in roots:
         for cand in (root, root.expanduser()):
             cand_str = str(cand)
-            if cand.is_absolute() or (
-                len(cand_str) > 1 and ("/" in cand_str or "\\" in cand_str)
-            ):
+            if cand.is_absolute() or (len(cand_str) > 1 and ("/" in cand_str or "\\" in cand_str)):
                 bases.add(cand_str)
             try:
                 bases.add(str(cand.resolve()))
@@ -892,9 +890,7 @@ def _compat_privacy_level(
     """Compat privacy level: ``fleet`` maps to ``shared``; unrecognised stays ``unknown``."""
 
     mapped_privacy = (
-        "shared"
-        if isinstance(privacy, str) and privacy.strip().lower() == "fleet"
-        else privacy
+        "shared" if isinstance(privacy, str) and privacy.strip().lower() == "fleet" else privacy
     )
     if isinstance(tags, str):
         norm_tags: Iterable[Any] = [item.strip() for item in tags.split(",") if item.strip()]
@@ -1244,11 +1240,7 @@ def _meta_privacy_admitted(
     """Compute effective privacy with ``meta_item`` override and check ``clearance``."""
 
     eff_privacy = base_privacy
-    if (
-        meta_item is not None
-        and "privacy" in meta_item
-        and meta_item.get("privacy") is not None
-    ):
+    if meta_item is not None and "privacy" in meta_item and meta_item.get("privacy") is not None:
         meta_priv = _compat_privacy_level(
             meta_item.get("privacy"), (), present=True, legacy=legacy_privacy
         )
@@ -1378,8 +1370,10 @@ def _build_strict_memory_meta(
 
     fm = live.frontmatter
     raw_tenant = fm.get("tenant")
-    tenant_val = raw_tenant if isinstance(raw_tenant, str) else (
-        "" if raw_tenant is None else str(raw_tenant)
+    tenant_val = (
+        raw_tenant
+        if isinstance(raw_tenant, str)
+        else ("" if raw_tenant is None else str(raw_tenant))
     )
     if "source" in fm:
         raw_source = fm.get("source")
@@ -1399,9 +1393,7 @@ def _build_strict_memory_meta(
     tier_val = str(raw_tier or "hot").strip().lower()
     is_stub_val = bool(fm.get("is_stub"))
     layer_val = str(fm.get("layer") or "current")
-    join_state: str = (
-        "unjoined" if join_failed else ("ok" if meta_item is not None else "")
-    )
+    join_state: str = "unjoined" if join_failed else ("ok" if meta_item is not None else "")
     return MemoryMeta(
         memory_id=live.memory_id,
         tenant=tenant_val,
@@ -1790,9 +1782,7 @@ def _probe_row_to_search_row(
         "id": live.memory_id,
         "title": str(fm.get("title") or probe_item.get("title") or ""),
         "summary": str(
-            probe_item.get("summary")
-            or fm.get("summary")
-            or " ".join(live.body.split())[:500]
+            probe_item.get("summary") or fm.get("summary") or " ".join(live.body.split())[:500]
         ),
         "layer": str(fm.get("layer") or probe_item.get("layer") or "current"),
         "tier": str(fm.get("tier") or probe_item.get("tier") or "hot"),
@@ -2542,9 +2532,7 @@ class FleetCompatEngine:
             raise ValueError("query required")
         query = raw_query
         limit = _check_clamped_limit(args.get("limit"), default=10, maximum=50)
-        max_tokens = _check_int(
-            args.get("max_tokens", 2000), "max_tokens", default=2000, minimum=1
-        )
+        max_tokens = _check_int(args.get("max_tokens", 2000), "max_tokens", default=2000, minimum=1)
         include_retired = _flag(args, "include_retired", False)
         fresh_only = _flag(args, "fresh_only", False)
 
@@ -2986,9 +2974,7 @@ class FleetCompatEngine:
         raw_query = args.get("query")
         if not isinstance(raw_query, str) or "\x00" in raw_query or not raw_query.strip():
             raise ValueError("query required")
-        max_tokens = _check_int(
-            args.get("max_tokens", 2000), "max_tokens", default=2000, minimum=1
-        )
+        max_tokens = _check_int(args.get("max_tokens", 2000), "max_tokens", default=2000, minimum=1)
         top = _check_int(args.get("top", 2), "top", default=2, minimum=1, maximum=10)
         max_lines = _check_int(
             args.get("max_lines", 120), "max_lines", default=120, minimum=1, maximum=2000
@@ -3204,9 +3190,7 @@ class FleetCompatEngine:
                 ),
             }
             if meta_item is not None:
-                sanitized_meta = _sanitize_meta_index_value(
-                    meta_item, self._root, resolved_root
-                )
+                sanitized_meta = _sanitize_meta_index_value(meta_item, self._root, resolved_root)
                 if isinstance(sanitized_meta, dict):
                     payload["meta_index"] = sanitized_meta
             return payload
@@ -4156,10 +4140,7 @@ class FleetCompatEngine:
         if raw_meta is None:
             meta_arg: dict[str, str] | None = None
         elif isinstance(raw_meta, Mapping) and all(
-            isinstance(k, str)
-            and isinstance(v, str)
-            and "\x00" not in k
-            and "\x00" not in v
+            isinstance(k, str) and isinstance(v, str) and "\x00" not in k and "\x00" not in v
             for k, v in raw_meta.items()
         ):
             meta_arg = {k: v for k, v in raw_meta.items()} or None
@@ -4437,9 +4418,7 @@ class FleetCompatEngine:
                 abstain_reason = "no candidates"
             else:
                 top_hit = pool[0]
-                cov = query_coverage(
-                    query, f"{top_hit.title} {top_hit.heading} {top_hit.content}"
-                )
+                cov = query_coverage(query, f"{top_hit.title} {top_hit.heading} {top_hit.content}")
                 if cov < min_cov:
                     visible = []
                     abstained = True
@@ -5519,9 +5498,7 @@ class FleetCompatEngine:
             reasons.add(f"withheld:other:{withheld_other}")
 
         all_failed = (
-            bool(scope_rows)
-            and all(r.status != "ok" for r in scope_rows)
-            and not final_results
+            bool(scope_rows) and all(r.status != "ok" for r in scope_rows) and not final_results
         )
         rh = health.derive(
             result_count=len(final_results),
@@ -5667,9 +5644,7 @@ class FleetCompatEngine:
         app_norm, agent_norm = self._compat_app_agent_args(args, aliases)
         raw_since = args.get("since")
         since_dt = (
-            _parse_iso_dt(raw_since, "since")
-            if raw_since is not None and raw_since != ""
-            else None
+            _parse_iso_dt(raw_since, "since") if raw_since is not None and raw_since != "" else None
         )
         limit = _check_int(args.get("limit", 20), "limit", default=20, minimum=1, maximum=50)
         offset = _check_int(args.get("offset", 0), "offset", default=0, minimum=0)
@@ -5693,9 +5668,7 @@ class FleetCompatEngine:
             raise ValueError("query must be a string")
         raw_since = args.get("since")
         since_dt = (
-            _parse_iso_dt(raw_since, "since")
-            if raw_since is not None and raw_since != ""
-            else None
+            _parse_iso_dt(raw_since, "since") if raw_since is not None and raw_since != "" else None
         )
         limit = _check_int(args.get("limit", 10), "limit", default=10, minimum=1, maximum=50)
         offset = _check_int(args.get("offset", 0), "offset", default=0, minimum=0)
@@ -5741,9 +5714,7 @@ class FleetCompatEngine:
         app_norm = self._normalize_optional_app_arg(args.get("app"), "app", aliases)
         start = _check_int(args.get("start", 0), "start", default=0, minimum=0)
         end = _check_int(args["end"], "end", minimum=start) if args.get("end") is not None else None
-        max_bytes = _check_int(
-            args.get("max_bytes", 16384), "max_bytes", default=16384, minimum=1
-        )
+        max_bytes = _check_int(args.get("max_bytes", 16384), "max_bytes", default=16384, minimum=1)
         out = dict(
             share.get(
                 session_id,
@@ -5765,20 +5736,31 @@ class FleetCompatEngine:
         if for_app is not None and for_agent is not None and for_app != for_agent:
             raise ValueError("for_app and for_agent name different apps")
         target = for_agent if for_agent is not None else for_app
-        max_bytes = _check_int(
-            args.get("max_bytes", 16384), "max_bytes", default=16384, minimum=1
-        )
+        max_bytes = _check_int(args.get("max_bytes", 16384), "max_bytes", default=16384, minimum=1)
+        extra_wg: dict[str, Any] = {}
+        if "session_ref" in args:
+            extra_wg["session_ref"] = args["session_ref"]
+        if "include_working" in args:
+            extra_wg["include_working"] = args["include_working"]
+        fleet_extra: dict[str, Any] = {"as_app": caller}
+        if target is not None:
+            fleet_extra["for_app"] = target
+
+        def _fleet_sizer(candidate: Any) -> int:
+            return len(json.dumps({**candidate, **fleet_extra}, ensure_ascii=False).encode("utf-8"))
+
         out = dict(
             share.handoff(
                 session_id,
                 app=app_norm,
                 for_agent=target,
                 max_bytes=max_bytes,
+                output_sizer=_fleet_sizer,
+                working_app_unpinned=not bool(getattr(self.gateway, "app", "")),
+                **extra_wg,
             )
         )
-        out["as_app"] = caller
-        if target is not None:
-            out["for_app"] = target
+        out.update(fleet_extra)
         return out
 
     # --- (15) & (16) okf_propose + okf_status -------------------------------
@@ -6069,9 +6051,7 @@ class FleetCompatEngine:
         return out
 
 
-def _check_clamped_limit_or_strict(
-    val: Any, *, default: int, maximum: int
-) -> int:
+def _check_clamped_limit_or_strict(val: Any, *, default: int, maximum: int) -> int:
     return _check_int(val, "limit", default=default, minimum=1, maximum=maximum)
 
 

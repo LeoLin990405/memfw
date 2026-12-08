@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from memfw.ports.privacy import REMOTE_CLEARANCE
+from memfw.ports.working import WorkingRequestError
 from memfw.runtime import build_runtime, history_refresh_seconds, resolve_settings
 from memfw.runtime.vault_yaml import VaultYamlReadError, VaultYamlSnapshot, read_vault_yaml
 
@@ -106,6 +107,7 @@ class GatewayBase:
             embedding_allow_remote=settings.embedding_allow_remote,
             source_app=settings.app or None,
             fts_term_fallback=settings.fts_term_fallback,
+            working_graph=settings.working_graph,
         )
         if vault_yaml.generation is not None:
             self.runtime.vault_yaml_snapshot(self.root, startup_snapshot=vault_yaml)
@@ -139,6 +141,17 @@ class GatewayBase:
         if self._notes_gateway_owned and state is not None:
             self._notes_gateway_owned = False
             close_notes_gateway(state.close)
+    def _is_fleet_app_unpinned(self) -> bool:
+        """True in fleet compat mode when no server-side app identity is pinned."""
+
+        return bool(getattr(self, "_fleet_compat", False)) and not bool(self.app)
+
+    def _working_caller_app(self) -> str:
+        """Return server-pinned caller app for working graph; fail closed if unpinned in fleet."""
+
+        if self._is_fleet_app_unpinned():
+            raise WorkingRequestError("app_unpinned")
+        return self.app
 
     def _effective_caller_app(self) -> str:
         """Return effective caller app, honoring compat-locked ``clientInfo.name``."""

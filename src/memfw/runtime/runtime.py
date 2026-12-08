@@ -29,6 +29,7 @@ from memfw.context import (
     SLOT_NAMES,
     TASK_SLOT,
     TOPICS_SLOT,
+    WORKING_SLOT,
     WRITEBACK_GENERATORS,
     CoreSlotProvider,
     CurrentSlotProvider,
@@ -39,6 +40,7 @@ from memfw.context import (
     SlotInflight,
     TaskSlotProvider,
     TopicsSlotProvider,
+    WorkingSlotProvider,
     WritebackContext,
     WritebackGenerator,
     assemble_pack,
@@ -57,6 +59,7 @@ from memfw.ports.context import (
     MAX_CLOSING_CITED_IDS,
     MAX_METERING_SLOT_IDS,
     ContextPack,
+    ContextSlot,
     ContextSlotProvider,
     SlotRequest,
 )
@@ -76,6 +79,17 @@ from memfw.ports.privacy import (
 from memfw.ports.types import PATH_REF_RE
 from memfw.ports.usage import MEMORY_ID_RULE, UsageSignal, UsageSink
 from memfw.ports.vault_yaml_io import adapter_vault_config, verify_readable_generation
+from memfw.ports.working import (
+    WORKING_IO_TIMEOUT_S,
+    WorkingGraphStore,
+    WorkingRequestError,
+    WorkingStoreError,
+    WorkingTimeoutError,
+    validate_app_identity,
+    validate_include_removed,
+    validate_ops_container,
+    validate_session_ref,
+)
 from memfw.ports.write_gate import WriteGateHook, WriteGateMode
 from memfw.recall.coordinator import MAX_LIMIT, CandidateAdmission, InflightRegistry
 from memfw.retrieval.health import HEALTH_KEY, from_context_pack, from_memory_search
@@ -88,6 +102,7 @@ from memfw.searchable import (
 
 from .auth_meta import (
     classify_context_item_id,
+    filter_working_nodes,
     is_memory_auth_visible,
     read_vault_memory_auth_meta,
     verify_writeback_outer,
@@ -338,6 +353,9 @@ class Runtime:
         write_gate_hook: WriteGateHook | None = None,
         source_app: str | None = None,
         fts_term_fallback: str | None = None,
+        working_graph: bool | None = None,
+        working_store: WorkingGraphStore | None = None,
+        working_clock: Callable[[], datetime] | None = None,
         optional_slot_specs: Mapping[str, OptionalSlotSpec] | None = None,
         slot_providers: Mapping[str, ContextSlotProvider] | None = None,
         writeback_generators: Mapping[str, WritebackGenerator] | None = None,
@@ -407,7 +425,9 @@ class Runtime:
         self._usage_signal = usage_signal
         self._record_access = record_access
         self._context_current = context_current
+        self._working_graph = working_graph
         self._usage_sink = usage_sink
+        self._working_store = working_store
         self._options: RuntimeOptions | None = None
         self._options_lock = threading.Lock()
         #: Configured adapters live for the accepted file generation.
@@ -425,6 +445,11 @@ class Runtime:
         ) = None
         #: The time a usage signal is stamped with (a seam for tests).
         self.usage_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+        #: The time a working graph write is stamped with (CLI passes
+        #: ``invocation.clock()`` via ``working_clock``; otherwise UTC wall clock).
+        self.working_clock: Callable[[], datetime] = (
+            working_clock if working_clock is not None else (lambda: datetime.now(UTC))
+        )
         #: Bounded synchronous wait (seconds) for context metering writes (I6: 50 ms max).
         self.context_metering_timeout_s: float = 0.05
         #: Closing history read deadline (seconds, capped by ``context_slot_timeouts["closing"]``).
@@ -624,6 +649,13 @@ class Runtime:
                     else self._context_current
                 ),
                 current_ttl_days=from_vault.current_ttl_days,
+                working_enabled=(
+                    from_vault.working_enabled
+                    if self._working_graph is None
+                    else self._working_graph
+                ),
+                working_max_age_days=from_vault.working_max_age_days,
+                working_max_rows=from_vault.working_max_rows,
                 context_extended=from_vault.context_extended,
                 context_task=from_vault.context_task,
                 context_recall=from_vault.context_recall,
@@ -676,6 +708,84 @@ class Runtime:
         """Whether ``memory_used`` is registered (default off)."""
 
         return self.options().usage_enabled
+
+    def working_enabled(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> bool:
+        """Whether the session working graph is enabled (L3b, default off)."""
+
+        return self.options(vault_yaml=vault_yaml).working_enabled
+
+    def working_store(self, repository: Repository) -> WorkingGraphStore:
+        """The working graph store for ``repository`` (never inside the vault)."""
+
+        if self._working_store is not None:
+            return self._working_store
+        from memfw.working.store import SqliteWorkingGraphStore, working_store_path
+
+        opts = self.options()
+        return SqliteWorkingGraphStore(
+            working_store_path(repository.root),
+            vault_root=repository.root,
+            max_age_days=opts.working_max_age_days,
+            max_rows=opts.working_max_rows,
+            clock=self.working_clock,
+        )
+
+    def working_update(
+        self,
+        *,
+        session_ref: object,
+        ops: object,
+        app: str,
+    ) -> dict[str, Any]:
+        """Validate and apply working graph ops for ``(app, session_ref)``."""
+
+        norm_app = validate_app_identity(signal_app(app))
+        ref = validate_session_ref(session_ref)
+        op_list = validate_ops_container(ops)
+        repository = self.open_repository()
+        try:
+            return self.working_store(repository).update(
+                app=norm_app,
+                session_ref=ref,
+                ops=op_list,
+                deadline=time.monotonic() + WORKING_IO_TIMEOUT_S,
+            )
+        except WorkingTimeoutError as exc:
+            raise WorkingStoreError("store_unavailable") from exc
+
+    def working_read(
+        self,
+        *,
+        session_ref: object,
+        include_removed: object = False,
+        app: str,
+    ) -> dict[str, Any]:
+        """Read working graph nodes for ``(app, session_ref)`` without creating storage."""
+
+        norm_app = validate_app_identity(signal_app(app))
+        ref = validate_session_ref(session_ref)
+        show_removed = validate_include_removed(include_removed)
+        repository = self.open_repository()
+        try:
+            payload = self.working_store(repository).read(
+                app=norm_app,
+                session_ref=ref,
+                include_removed=show_removed,
+                deadline=time.monotonic() + WORKING_IO_TIMEOUT_S,
+            )
+        except WorkingTimeoutError as exc:
+            raise WorkingStoreError("store_unavailable") from exc
+        # One catalog verdict for this read. Admission off excludes nothing;
+        # an unreadable catalog excludes every memory id and does not raise.
+        catalog_excluded = self._catalog_memory_exclusion()
+        payload["nodes"] = self._filter_working_nodes(
+            repository,
+            payload["nodes"],
+            policy_name="compat_fts",
+            now=datetime.now(UTC),
+            catalog_excluded=catalog_excluded,
+        )
+        return payload
 
     def record_access(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> bool:
         """Whether search modes append ``memory_access`` events and warm hits (default on)."""
@@ -747,9 +857,7 @@ class Runtime:
         now = self.usage_clock()
         normalized_app = signal_app(app)
         if kept:
-            signal = UsageSignal(
-                memory_ids=kept, session_ref=ref, app=normalized_app, at=now
-            )
+            signal = UsageSignal(memory_ids=kept, session_ref=ref, app=normalized_app, at=now)
             try:
                 self.usage_sink(repository, vault_yaml=snapshot).record(signal)
             except Exception:  # noqa: BLE001 - best effort; the answer must not depend on it
@@ -934,9 +1042,11 @@ class Runtime:
             except (OSError, sqlite3.Error, TypeError, ValueError):
                 projections = None
             health["projections"] = projections or []
-            unavailable = {"catalog"} if projections is None else {
-                str(row["name"]) for row in projections if not row["fresh"]
-            }
+            unavailable = (
+                {"catalog"}
+                if projections is None
+                else {str(row["name"]) for row in projections if not row["fresh"]}
+            )
             if unavailable:
                 health["reasons"] = sorted(
                     set(health["reasons"])
@@ -1043,13 +1153,10 @@ class Runtime:
         from .settings import embedder_from_env
 
         embedder = self.embedder
-        if (
-            os.environ.get("MEMFW_CATALOG_EMBEDDER_RELATED") == "1"
-            and os.environ.get("MEMFW_EMBEDDING_URL")
+        if os.environ.get("MEMFW_CATALOG_EMBEDDER_RELATED") == "1" and os.environ.get(
+            "MEMFW_EMBEDDING_URL"
         ):
-            embedder = embedder_from_env(
-                os.environ, switch="MEMFW_CATALOG_EMBEDDER_RELATED"
-            )
+            embedder = embedder_from_env(os.environ, switch="MEMFW_CATALOG_EMBEDDER_RELATED")
         with related_query_embedder(embedder):
             return related_memories(
                 self.root,
@@ -1072,6 +1179,26 @@ class Runtime:
 
     # --- conversations and history (A3b) ----------------------------------------
 
+    def _working_graph_reader(
+        self, repository: Repository
+    ) -> Callable[[str, str], list[dict[str, Any]]]:
+        store = self.working_store(repository)
+
+        def _read(owner_app: str, session_ref: str) -> list[dict[str, Any]]:
+            result = store.read(app=owner_app, session_ref=session_ref, include_removed=False)
+            # One catalog verdict for this handoff attachment. Unset clearance
+            # is the remote set. The filter does not read the catalog again.
+            catalog_excluded = self._catalog_memory_exclusion()
+            return self._filter_working_nodes(
+                repository,
+                result["nodes"],
+                policy_name="compat_fts",
+                now=datetime.now(UTC),
+                catalog_excluded=catalog_excluded,
+            )
+
+        return _read
+
     def conversation_share(
         self, app: str, *, repository: Repository | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
@@ -1089,8 +1216,15 @@ class Runtime:
             repository = self.open_repository(vault_yaml=vault_yaml)
         root = repository.root
         snapshot = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
+        working_reader = (
+            self._working_graph_reader(repository)
+            if self.working_enabled(vault_yaml=snapshot)
+            else None
+        )
         # The embedder serves only ``conversations_search(mode=two_stage)``.
-        return open_share(root, app, embedder=self.embedder, vault_yaml=snapshot)
+        return open_share(
+            root, app, embedder=self.embedder, vault_yaml=snapshot, working_graph=working_reader,
+        )
 
     def history_scoped(
         self, repository: Repository, app: str, *, refresh_seconds: float
@@ -2682,8 +2816,15 @@ class Runtime:
         return if_version_request(v, if_version)
 
     def context_slot_provider(
-        self, name: str, repository: Repository, *, keep: Keep, app: str, policy_name: str = "",
+        self,
+        name: str,
+        repository: Repository,
+        *,
+        keep: Keep,
+        app: str,
+        policy_name: str = "",
         vault_yaml: VaultYamlSnapshot | None = None,
+        session_ref: str | None = None,
     ) -> ContextSlotProvider:
         """The provider of slot ``name`` for one call (a seam for tests).
 
@@ -2749,6 +2890,29 @@ class Runtime:
             if not (opts.context_extended and opts.context_recall):
                 raise ValueError("unknown slot")
             return RecallSlotProvider(recall_feed(self, Repository(root), app=app))
+        if name == WORKING_SLOT:
+            if not (self.options().context_extended and self.working_enabled()):
+                raise ValueError("unknown slot")
+            store = self.working_store(Repository(root))
+            norm_app = signal_app(app)
+            ref = session_ref or ""
+            slot_repo = Repository(root)
+
+            def _read_working_slot() -> list[dict[str, Any]]:
+                # The slot's own 2s wait lives in assemble_pack. This read uses
+                # the 5s port budget so a stuck lock cannot outlive that budget.
+                # Catalog is read once for this slot, not once per node.
+                nodes = store.read_for_context(app=norm_app, session_ref=ref)
+                catalog_excluded = self._catalog_memory_exclusion()
+                return self._filter_working_nodes(
+                    slot_repo,
+                    nodes,
+                    policy_name=policy_name,
+                    now=datetime.now(UTC),
+                    catalog_excluded=catalog_excluded,
+                )
+
+            return WorkingSlotProvider(_read_working_slot)
         raise ValueError("unknown slot")
 
     def context_pack(
@@ -2763,6 +2927,8 @@ class Runtime:
         vault_yaml: VaultYamlSnapshot | None = None,
         slot_budgets: Mapping[str, int] | None = None,
         query: str | None = None,
+        session_ref: str | None = None,
+        working_app_unpinned: bool = False,
     ) -> ContextPack:
         """The ``memory_context`` v2 pack for the caller's open vault."""
 
@@ -2784,8 +2950,15 @@ class Runtime:
             if any(name not in known for name in names):
                 raise ValueError("unknown slot")
         providers = [
-            self.context_slot_provider(
-                name, repository, keep=keep, app=app, policy_name=policy_name,
+            ContextSlot.degraded_slot(name, "app_unpinned")
+            if name == WORKING_SLOT and working_app_unpinned
+            else self.context_slot_provider(
+                name,
+                repository,
+                keep=keep,
+                app=app,
+                policy_name=policy_name,
+                session_ref=session_ref,
                 vault_yaml=vault_yaml,
             )
             for name in names
@@ -2937,6 +3110,50 @@ class Runtime:
             return lambda _memory_id: False
         refs = tombstoned
         return lambda memory_id: f"mem:{memory_id}" in refs
+
+    def _filter_working_nodes(
+        self,
+        repository: Repository,
+        nodes: Sequence[Mapping[str, Any]],
+        *,
+        policy_name: str,
+        now: datetime,
+        legacy_privacy: str | None = None,
+        lifecycle: Any = None,
+        clearance: frozenset[str] | None = None,
+        cache: dict[str, bool] | None = None,
+        catalog_excluded: Callable[[str], bool],
+    ) -> list[dict[str, Any]]:
+        """Re-check ``mem:`` / ``task:`` refs the way closing does, at output time.
+
+        ``catalog_excluded`` is that stage's one ``_catalog_memory_exclusion``
+        result. This method does not read the catalog again.
+        """
+
+        legacy = vault_legacy_privacy(repository.root) if legacy_privacy is None else legacy_privacy
+        if clearance is None:
+            effective = REMOTE_CLEARANCE if self.clearance is None else self.clearance
+        else:
+            effective = clearance
+        seen = cache if cache is not None else {}
+        return filter_working_nodes(
+            nodes,
+            vault_root=repository.root,
+            memory_visible=lambda memory_id: self._memory_id_visible_for_closing(
+                repository.root,
+                memory_id,
+                policy_name=policy_name,
+                now=now,
+                legacy_privacy=legacy,
+                lifecycle=lifecycle,
+                clearance=effective,
+                cache=seen,
+                catalog_excluded=catalog_excluded,
+            ),
+            task_visible=lambda task_id: self._task_item_visible(
+                task_id, clearance=effective, vault_root=repository.root
+            ),
+        )
 
     def _memory_id_visible_for_closing(
         self,
@@ -3223,6 +3440,7 @@ class Runtime:
         app: str,
         now: datetime,
         policy_name: str = "compat_fts",
+        working_app_unpinned: bool = False,
     ) -> dict[str, Any]:
         """Build the advisory ``phase="closing"`` writeback response (never writes vault)."""
 
@@ -3339,6 +3557,35 @@ class Runtime:
                 used_ids = ()
                 cited_basis = "unavailable"
 
+        # An unpinned fleet caller must not use its self-reported name to read
+        # a working graph. Closing still returns the non-working writeback.
+        working_on = bool(
+            self.options().context_extended
+            and self.working_enabled()
+            and not working_app_unpinned
+        )
+        def _read_closing_nodes() -> list[dict[str, Any]]:
+            # One catalog verdict for this closing working stage. History and
+            # the output phase keep their own reads.
+            nodes = self.working_store(repository).read_for_context(
+                app=normalized_app,
+                session_ref=session_ref or "",
+                deadline=read_deadline,
+            )
+            catalog_excluded = self._catalog_memory_exclusion()
+            return self._filter_working_nodes(
+                repository,
+                nodes,
+                policy_name=policy_name,
+                now=now,
+                legacy_privacy=closing_legacy_privacy,
+                lifecycle=closing_lifecycle,
+                clearance=closing_clearance,
+                cache=closing_cache,
+                catalog_excluded=catalog_excluded,
+            )
+
+        working_reader = _read_closing_nodes if working_on and session_ref is not None else None
         ctx = WritebackContext(
             session_ref=session_ref,
             app=normalized_app,
@@ -3346,8 +3593,18 @@ class Runtime:
             used_ids=used_ids,
             cited_basis=cited_basis,
             now=now,
+            working_enabled=working_on,
+            working_nodes_reader=working_reader,
         )
-        raw_writeback = build_writeback(ctx, self.writeback_generators)
+        working_timed_out = False
+        try:
+            raw_writeback = build_writeback(ctx, self.writeback_generators)
+        except WorkingTimeoutError:
+            # The graph read shared the closing budget and missed it. Return the
+            # free pack instead of an empty working generator.
+            working_timed_out = True
+            ctx = replace(ctx, working_enabled=False, working_nodes_reader=None)
+            raw_writeback = build_writeback(ctx, self.writeback_generators)
         # r22 C1: the output phase re-confirms every id AFTER the generator
         # returned. Authorization metadata and policy state (legacy privacy
         # default, strict lifecycle) are read again and cached only inside this
@@ -3419,12 +3676,74 @@ class Runtime:
                     self._run_context_metering(_write_closing, deadline=closing_deadline)
             except Exception:  # noqa: BLE001 - best effort; never alters closing response
                 pass
-        return {
+        response = {
             "v": 2,
             "phase": "closing",
             "generated_at": now.isoformat(),
             "writeback": writeback,
         }
+        if working_timed_out:
+            response["degraded"] = "working_timeout"
+        return response
+
+    def allows_anonymous_working_context(
+        self,
+        *,
+        v: Any = 1,
+        policy: Any = "compat_fts",
+        slots: Any = None,
+        if_version: Any = None,
+        slot_budgets: Any = None,
+        phase: Any = None,
+        query: Any = None,
+        session_ref: Any = None,
+    ) -> bool:
+        """Reject a reserved fleet name that asks for closing or the working slot.
+
+        Ordinary and anonymous clients do not call this. A reserved name gets
+        ``app_unpinned`` for both shapes. Other requests return false so the
+        gateway keeps its existing reserved-name error.
+        """
+
+        if not self.working_enabled():
+            return False
+
+        extended = self.context_extended_enabled()
+        known = self.context_slot_names() if extended or slots is not None else SLOT_NAMES
+        try:
+            checked = validate_context_call(
+                v=v,
+                policy=policy,
+                slots=slots,
+                if_version=if_version,
+                slot_budgets=slot_budgets,
+                phase=phase,
+                query=query,
+                session_ref=session_ref,
+                extended=extended,
+                known_slots=known,
+                optional_slot_specs=self.optional_slot_specs,
+            )
+        except ValueError as exc:
+            targets_working = (isinstance(slots, list) and WORKING_SLOT in slots) or (
+                phase == "closing" and session_ref is not None
+            )
+            if (
+                extended
+                and targets_working
+                and str(exc).startswith("invalid_argument:session_ref:")
+            ):
+                raise
+            return False
+
+        # Reserved fleet names report app_unpinned for both closing and the
+        # working slot. Ordinary and anonymous callers never reach this method.
+        if extended and (
+            WORKING_SLOT in checked.slots
+            or (checked.phase == "closing" and checked.session_ref is not None)
+        ):
+            raise WorkingRequestError("app_unpinned")
+        return False
 
     def memory_context(
         self,
@@ -3439,6 +3758,7 @@ class Runtime:
         query: Any = None,
         session_ref: Any = None,
         app: str = "",
+        working_app_unpinned: bool = False,
         now: datetime | None = None,
         repository_factory: Callable[[], Repository] | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
@@ -3503,6 +3823,7 @@ class Runtime:
                 app=app,
                 now=metering_now,
                 policy_name=checked.policy_name,
+                working_app_unpinned=working_app_unpinned,
             )
         pack = self.context_pack(
             repository,
@@ -3514,6 +3835,8 @@ class Runtime:
             slot_budgets=checked.slot_budgets,
             query=checked.query,
             vault_yaml=snapshot,
+            session_ref=checked.session_ref,
+            working_app_unpinned=working_app_unpinned,
         )
         self._record_context_metering(
             repository,
@@ -3631,6 +3954,9 @@ def build_runtime(
     write_gate_hook: WriteGateHook | None = None,
     source_app: str | None = None,
     fts_term_fallback: str | None = None,
+    working_graph: bool | None = None,
+    working_store: WorkingGraphStore | None = None,
+    working_clock: Callable[[], datetime] | None = None,
     optional_slot_specs: Mapping[str, OptionalSlotSpec] | None = None,
     slot_providers: Mapping[str, ContextSlotProvider] | None = None,
     writeback_generators: Mapping[str, WritebackGenerator] | None = None,
@@ -3666,6 +3992,9 @@ def build_runtime(
         write_gate_hook=write_gate_hook,
         source_app=source_app,
         fts_term_fallback=fts_term_fallback,
+        working_graph=working_graph,
+        working_store=working_store,
+        working_clock=working_clock,
         optional_slot_specs=optional_slot_specs,
         slot_providers=slot_providers,
         writeback_generators=writeback_generators,

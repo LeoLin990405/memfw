@@ -18,6 +18,7 @@ from memfw.ports import (
     PORT_VERSIONS,
     PORTS_API_VERSION,
     USAGE_PORT_VERSION,
+    WORKING_GRAPH_PORT_VERSION,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -153,6 +154,7 @@ def test_named_port_constants_feed_the_table() -> None:
     assert PORT_VERSIONS["ClaimVerifier"] == PORT_VERSIONS["ClaimStager"] == CLAIMS_PORT_VERSION
     assert PORT_VERSIONS["UsageSink"] == USAGE_PORT_VERSION
     assert PORT_VERSIONS["ModelBackend"] == MODELS_PORT_VERSION
+    assert PORT_VERSIONS["WorkingGraphStore"] == WORKING_GRAPH_PORT_VERSION
 
 
 def test_every_exported_protocol_has_a_port_version() -> None:

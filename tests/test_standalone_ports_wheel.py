@@ -77,7 +77,7 @@ def test_model_reply_finish_reason_is_optional_at_ports_0_4_0() -> None:
     """``finish_reason`` is on ``ModelReply`` and defaults to empty.
 
     Positional ``ModelReply(text, tokens_in, tokens_out)`` still builds.
-    ``PORTS_API_VERSION`` stays ``0.4.0`` and ``MODELS_PORT_VERSION`` stays 1:
+    ``PORTS_API_VERSION`` is ``0.5.0`` and ``MODELS_PORT_VERSION`` stays 1:
     the field does not break that call, and the standalone wheel copies this
     module as it is. A bump would move every adapter pin.
     """
@@ -85,7 +85,7 @@ def test_model_reply_finish_reason_is_optional_at_ports_0_4_0() -> None:
     from memfw.ports import PORTS_API_VERSION
     from memfw.ports.models import MODELS_PORT_VERSION, ModelReply
 
-    assert PORTS_API_VERSION == "0.4.0"
+    assert PORTS_API_VERSION == "0.5.0"
     assert MODELS_PORT_VERSION == 1
     reply = ModelReply("ok", 3, 4)
     assert reply.finish_reason == ""

@@ -19,7 +19,7 @@ from .backends import (
     conversation_labels,
 )
 from .policy import SharePolicy
-from .share import ConversationShare
+from .share import ConversationShare, WorkingGraphLookup
 from .store import ConversationError, ConversationSource
 from .worker import Budgets, ConversationWorker, Judge, WorkState, state_path
 
@@ -44,6 +44,7 @@ def open_share(
     embedder: Any = None,
     state: Path | Literal[False] | None = None,
     vault_yaml: VaultYamlSnapshot | None = None,
+    working_graph: WorkingGraphLookup | None = None,
 ) -> ConversationShare:
     """The share as ``caller`` sees it.
 
@@ -76,6 +77,7 @@ def open_share(
         labels=work,
         embedder=embedder,
         embed_cloud=_cloud(config) if embedder is not None else False,
+        working_graph=working_graph,
     )
 
 

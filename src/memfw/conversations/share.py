@@ -17,9 +17,11 @@ without tags never matches one. ``mode="two_stage"`` is the two-stage search of
 
 from __future__ import annotations
 
+import copy
 import json
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any, TypeVar
 
 from memfw.handoff.schema import (
@@ -29,6 +31,13 @@ from memfw.handoff.schema import (
     listed_omissions,
 )
 from memfw.history.simple_fts import conversation_query_terms
+from memfw.ports.usage import SESSION_REF_RULE
+from memfw.ports.working import (
+    WORKING_GRAPH_LABEL,
+    WORKING_GRAPH_SCHEMA,
+    WorkingStoreError,
+    order_nodes_for_context,
+)
 from memfw.retrieval.health import HEALTH_KEY, from_conversation_search
 
 from .policy import SharePolicy
@@ -62,6 +71,14 @@ TURN_CHARS = 8 * 1024
 DEFAULT_BYTES = 16 * 1024
 MAX_BYTES = 64 * 1024
 MIN_BYTES = 4096
+WORKING_GRAPH_MAX_BYTES = 2048
+LONGEST_WORKING_OMITTED_REASON = "session_mismatch"
+WORKING_OMITTED_RESERVE_BYTES = len(
+    f', "working_omitted": "{LONGEST_WORKING_OMITTED_REASON}"'.encode()
+)
+# Drop the project label before the more actionable working directory.
+HANDOFF_SOURCE_BUDGET_ORDER = ("project", "cwd")
+HANDOFF_BUDGET_ERROR = "invalid_argument:max_bytes:handoff_budget"
 MAX_RANGE = 200
 HANDOFF_MAX_TURNS = 5000
 GOAL_CHARS = 2048
@@ -72,6 +89,10 @@ MAX_FILES = 50
 
 SummaryLookup = Callable[[str, str], "str | None"]
 """``(app, session_id) -> session summary`` from the worker, if there is one."""
+WorkingGraphLookup = Callable[[str, str], Sequence[Mapping[str, Any]]]
+"""``(owner_app, session_ref) -> visible working graph nodes`` (read-only)."""
+_UNSET: Any = object()
+_WG_OMITTED_KEY = "working_graph.text"
 
 _EDIT_TOOL = re.compile(r"(?i)edit|write|patch|str_replace|create_file|multiedit|apply")
 _PATHLIKE = re.compile(r"(?:~|\.{0,2}/)?(?:[\w@+.-]+/)*[\w@+-][\w@+.-]*\.[A-Za-z0-9]{1,8}\b")
@@ -139,6 +160,19 @@ def _size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False).encode())
 
 
+def working_omitted_reserve_bytes(
+    sizer: Callable[[Mapping[str, Any]], int],
+    *,
+    sample: Mapping[str, Any],
+) -> int:
+    """UTF-8 bytes needed to append the longest ``working_omitted`` reason under ``sizer``."""
+
+    return max(
+        0,
+        sizer({**sample, "working_omitted": LONGEST_WORKING_OMITTED_REASON}) - sizer(sample),
+    )
+
+
 def _trim_bytes(text: str, limit: int) -> str:
     """``text`` cut to at most ``limit`` UTF-8 bytes (on a character boundary)."""
 
@@ -194,6 +228,7 @@ class ConversationShare:
         labels: LabelLookup | None = None,
         embedder: Any = None,
         embed_cloud: bool = False,
+        working_graph: WorkingGraphLookup | None = None,
     ) -> None:
         self.source = source
         self.policy = policy
@@ -205,6 +240,8 @@ class ConversationShare:
         self.embedder = embedder
         #: ``conversations.cloud``: a non-loopback embedder may receive summaries.
         self.embed_cloud = embed_cloud
+        #: Working graph reader (L3b); ``None`` when working graph is disabled.
+        self.working_graph = working_graph
 
     # -- helpers ----------------------------------------------------------------
 
@@ -630,7 +667,24 @@ class ConversationShare:
         for_agent: str | None = None,
         max_bytes: int = DEFAULT_BYTES,
         recent: int = 12,
+        session_ref: Any = _UNSET,
+        include_working: Any = _UNSET,
+        output_sizer: Callable[[Mapping[str, Any]], int] | None = None,
+        section_sizer: Callable[[Mapping[str, Any]], int] | None = None,
+        working_app_unpinned: bool = False,
     ) -> dict[str, Any]:
+        wg_ref: str | None = None
+        include_working_explicit: bool | None = None
+        if self.working_graph is not None:
+            if include_working is not _UNSET:
+                if type(include_working) is not bool:
+                    raise ConversationError("invalid_argument:include_working:not_boolean")
+                include_working_explicit = include_working
+            if session_ref is not _UNSET:
+                if type(session_ref) is not str or not SESSION_REF_RULE.fullmatch(session_ref):
+                    raise ConversationError("invalid_argument:session_ref:invalid")
+                wg_ref = session_ref
+
         self._ready()
         info = self._resolve(session_id, app)
         target = check_app(for_agent) if for_agent else None
@@ -713,9 +767,251 @@ class ConversationShare:
                     "summary": text,
                 }
         pack["truncated"] = True  # sized with the flag present
-        pack["truncated"] = self._fit(pack, cap, omitted)
+        sizer = output_sizer if output_sizer is not None else _size
+        pre_fit_omitted = set(omitted)
+        original_system = copy.deepcopy(pack["system"])
+        original_summary = (
+            copy.deepcopy(pack["model_summarized"]) if "model_summarized" in pack else None
+        )
+        if self.working_graph is not None:
+            reserve = working_omitted_reserve_bytes(sizer, sample=pack)
+            base_cap = max(0, cap - reserve)
+
+            def _worst_truncated_sizer(candidate: Mapping[str, Any]) -> int:
+                other = {**candidate, "truncated": not bool(candidate.get("truncated"))}
+                return max(sizer(candidate), sizer(other))
+
+            def _source_field_shown(key: str) -> bool:
+                """False when this serializer never prints ``source[key]``.
+
+                Markdown has no project line. Cutting that field only adds an
+                omission line, so the output gets larger. Skip it.
+                """
+
+                if not pack["source"].get(key):
+                    return False
+                probe = copy.deepcopy(pack)
+                source = dict(probe["source"])
+                del source[key]
+                probe["source"] = source
+                return sizer(probe) < sizer(pack)
+
+            fit_truncated = self._fit(pack, base_cap, omitted, sizer=_worst_truncated_sizer)
+        else:
+            fit_truncated = self._fit(pack, cap, omitted)
+        pack["truncated"] = bool(fit_truncated)
         pack["omitted_fields"] = listed_omissions(omitted)
+        if self.working_graph is not None and _worst_truncated_sizer(pack) > base_cap:
+            # Keep cutting optional source fields until the omission reserve fits.
+            # A field this output format does not print is not a cut.
+            for key in HANDOFF_SOURCE_BUDGET_ORDER:
+                if _worst_truncated_sizer(pack) <= base_cap:
+                    break
+                if not pack["source"].get(key) or not _source_field_shown(key):
+                    continue
+                source = dict(pack["source"])
+                del source[key]
+                omitted.add(key)
+                pack = {
+                    **pack,
+                    "source": source,
+                    "source_omissions": {**pack.get("source_omissions", {}), key: "budget"},
+                    "truncated": True,
+                    "omitted_fields": listed_omissions(omitted),
+                }
+            if pack.get("source_omissions"):
+                # Give the bytes those fields freed back to the original system.
+                pack["system"] = copy.deepcopy(original_system)
+                if original_summary is not None:
+                    pack["model_summarized"] = copy.deepcopy(original_summary)
+                elif "model_summarized" in pack:
+                    del pack["model_summarized"]
+                omitted.clear()
+                omitted.update(pre_fit_omitted)
+                omitted.update(pack.get("source_omissions", {}))
+                fit_truncated = self._fit(pack, base_cap, omitted, sizer=_worst_truncated_sizer)
+                pack["truncated"] = bool(fit_truncated)
+                pack["omitted_fields"] = listed_omissions(omitted)
+            if _worst_truncated_sizer(pack) > base_cap:
+                # --no-working and a mismatched session_ref both stop here,
+                # before either path adds or omits the graph.
+                raise ConversationError(HANDOFF_BUDGET_ERROR)
+
+        if wg_ref is not None and self.working_graph is not None:
+            if include_working_explicit is not None:
+                wants_working = include_working_explicit
+            else:
+                # Cross-vendor handoff defaults to NOT attaching working graph unless explicit.
+                is_cross_vendor = target is not None and target != info.app
+                wants_working = not is_cross_vendor
+
+            if wants_working:
+                if working_app_unpinned:
+                    pack["working_omitted"] = "app_unpinned"
+                elif wg_ref != info.session_id:
+                    pack["working_omitted"] = "session_mismatch"
+                else:
+                    try:
+                        raw_nodes = self.working_graph(info.app, wg_ref)
+                    except WorkingStoreError as exc:
+                        raise ConversationError("store_unavailable") from exc
+                    wg_obj, wg_truncated, wg_had_withheld = self._build_working_graph(
+                        pack=pack,
+                        session_ref=wg_ref,
+                        raw_nodes=raw_nodes,
+                        cap=cap,
+                        fit_truncated=fit_truncated,
+                        omitted=omitted,
+                        sizer=sizer,
+                        section_sizer=section_sizer,
+                    )
+                    if wg_obj is None:
+                        pack["working_omitted"] = "budget"
+                    else:
+                        pack["working_graph"] = wg_obj
+                        pack["truncated"] = bool(fit_truncated or wg_truncated)
+                        if wg_had_withheld:
+                            omitted.add(_WG_OMITTED_KEY)
+                            omitted_list = listed_omissions(omitted)
+                            omitted_list.append(_WG_OMITTED_KEY)
+                            pack["omitted_fields"] = omitted_list
+        if self.working_graph is not None and sizer(pack) > cap:
+            raise ConversationError(HANDOFF_BUDGET_ERROR)
         return pack
+
+    @staticmethod
+    def _redact_working_text(text: str) -> tuple[str, bool]:
+        home = Path.home()
+        bases = sorted(
+            {b for b in (str(home), str(home.resolve())) if b and b != "/"},
+            key=len,
+            reverse=True,
+        )
+        pre = text
+        for base in bases:
+            pre = pre.replace(base, "[REDACTED:home]")
+        cleaned, withheld = safe_text(pre)
+        if withheld:
+            return "", True
+        for base in bases:
+            cleaned = cleaned.replace(base, "[REDACTED:home]")
+        return cleaned, False
+
+    @classmethod
+    def _build_working_graph(
+        cls,
+        *,
+        pack: Mapping[str, Any],
+        session_ref: str,
+        raw_nodes: Sequence[Mapping[str, Any]],
+        cap: int,
+        fit_truncated: bool,
+        omitted: set[str],
+        sizer: Callable[[Mapping[str, Any]], int],
+        section_sizer: Callable[[Mapping[str, Any]], int] | None = None,
+    ) -> tuple[dict[str, Any] | None, bool, bool]:
+        """Fit ``working_graph`` strictly inside remaining budget <= min(2048, cap - base).
+
+        Never modifies ``pack["system"]`` or any existing field. Whole nodes are packed in
+        priority order; remaining nodes get full (never truncated) IDs in ``truncated_ids``;
+        any IDs that still do not fit are counted in ``omitted_count``. Returns
+        ``(None, False, False)`` when remaining budget cannot fit even the minimal shell.
+        A custom ``section_sizer`` measures the graph within a candidate final pack.
+        """
+
+        ordered = order_nodes_for_context(raw_nodes)
+        redacted_nodes: list[tuple[dict[str, Any], bool]] = []
+        for node in ordered:
+            node_withheld = False
+            text, text_withheld = cls._redact_working_text(str(node.get("text") or ""))
+            if text_withheld:
+                node_withheld = True
+            clean_sources: list[str] = []
+            for src in node.get("source") or ():
+                cleaned_src, src_withheld = cls._redact_working_text(str(src))
+                if src_withheld:
+                    node_withheld = True
+                else:
+                    clean_sources.append(cleaned_src)
+            entry: dict[str, Any] = {
+                "id": str(node.get("id") or ""),
+                "type": str(node.get("type") or ""),
+                "text": text,
+                "status": str(node.get("status") or "open"),
+                "parents": [str(p) for p in (node.get("parents") or ())],
+                "source": clean_sources,
+            }
+            if text_withheld:
+                entry["withheld"] = True
+            redacted_nodes.append((entry, node_withheld))
+
+        base_omitted = listed_omissions(omitted)
+        total = len(redacted_nodes)
+        all_ids = [item["id"] for item, _ in redacted_nodes]
+
+        def make_wg(
+            nodes_list: list[dict[str, Any]],
+            ids_list: list[str],
+            omitted_count: int,
+        ) -> dict[str, Any]:
+            is_trunc = len(nodes_list) < total
+            return {
+                "schema": WORKING_GRAPH_SCHEMA,
+                "label": WORKING_GRAPH_LABEL,
+                "session_ref": session_ref,
+                "nodes": nodes_list,
+                "truncated_ids": ids_list,
+                "truncated": is_trunc,
+                "omitted_count": omitted_count,
+            }
+
+        def fits(wg_candidate: dict[str, Any], had_withheld: bool) -> bool:
+            trial = dict(pack)
+            trial["working_graph"] = wg_candidate
+            trial["truncated"] = bool(fit_truncated or wg_candidate["truncated"])
+            if had_withheld:
+                trial["omitted_fields"] = [*base_omitted, _WG_OMITTED_KEY]
+            section_bytes = _size(wg_candidate) if section_sizer is None else section_sizer(trial)
+            return section_bytes <= WORKING_GRAPH_MAX_BYTES and sizer(trial) <= cap
+
+        # A complete Markdown graph has no omission diagnostics or truncation
+        # footer, so it can fit in less space than an incomplete candidate.
+        complete_wg = make_wg([item for item, _ in redacted_nodes], [], 0)
+        complete_withheld = any(withheld for _, withheld in redacted_nodes)
+        if fits(complete_wg, complete_withheld):
+            return complete_wg, False, complete_withheld
+
+        minimal_wg = make_wg([], [], total)
+        if not fits(minimal_wg, False):
+            return None, False, False
+
+        # Phase 1: greedily pack whole nodes in priority order.
+        carried: list[dict[str, Any]] = []
+        carried_withheld = False
+        for idx, (item, item_withheld) in enumerate(redacted_nodes):
+            rem = total - (idx + 1)
+            next_withheld = carried_withheld or item_withheld
+            candidate = make_wg([*carried, item], [], rem)
+            if fits(candidate, next_withheld):
+                carried.append(item)
+                carried_withheld = next_withheld
+            else:
+                break
+
+        # Phase 2: pack as many complete IDs as fit into truncated_ids; rest go to omitted_count.
+        kept_ids: list[str] = []
+        remaining_ids = all_ids[len(carried) :]
+        for idx, node_id in enumerate(remaining_ids):
+            omitted_after = len(remaining_ids) - (idx + 1)
+            candidate = make_wg(carried, [*kept_ids, node_id], omitted_after)
+            if fits(candidate, carried_withheld):
+                kept_ids.append(node_id)
+            else:
+                break
+
+        final_omitted_count = total - len(carried) - len(kept_ids)
+        final_wg = make_wg(carried, kept_ids, final_omitted_count)
+        return final_wg, bool(final_wg["truncated"]), carried_withheld
 
     # -- handoff parts ----------------------------------------------------------
 
@@ -763,13 +1059,20 @@ class ConversationShare:
         return found[-MAX_ITEMS:]
 
     @staticmethod
-    def _fit(pack: dict[str, Any], cap: int, omitted: set[str]) -> bool:
+    def _fit(
+        pack: dict[str, Any],
+        cap: int,
+        omitted: set[str],
+        *,
+        sizer: Callable[[Mapping[str, Any]], int] | None = None,
+    ) -> bool:
         """Trim to ``cap`` bytes: recent turns, then files, then the model part.
 
         ``files`` and ``evidence_refs`` stay aligned with what remains. Refs are the
         turn refs still in ``recent_turns`` (``app:session@offset``), never new text.
         """
 
+        measure = _size if sizer is None else sizer
         system = pack["system"]
         truncated = False
 
@@ -777,36 +1080,66 @@ class ConversationShare:
             system["files"] = list(system["files_touched"])
             system["evidence_refs"] = [turn["ref"] for turn in system["recent_turns"]]
 
-        while _size(pack) > cap and system["recent_turns"]:
+        while measure(pack) > cap and system["recent_turns"]:
             system["recent_turns"].pop(0)
             sync()
             omitted.add("recent_turns")
             truncated = True
-        while _size(pack) > cap and system["files_touched"]:
+        while measure(pack) > cap and system["files_touched"]:
             system["files_touched"].pop()
             sync()
             omitted.add("files_touched")
             omitted.add("files")
             truncated = True
-        if _size(pack) > cap and "model_summarized" in pack:
+        if measure(pack) > cap and "model_summarized" in pack:
             del pack["model_summarized"]
             omitted.add("model_summarized")
             truncated = True
         for key in ("decisions", "open_questions"):
-            while _size(pack) > cap and system[key]:
+            while measure(pack) > cap and system[key]:
                 system[key].pop(0)
                 omitted.add(key)
                 truncated = True
-        if _size(pack) > cap:
-            shortened = system["goal"][: max(0, len(system["goal"]) - (_size(pack) - cap))]
-            if shortened != system["goal"]:
-                system["goal"] = shortened
-                omitted.add("goal")
-            truncated = True
+        if measure(pack) > cap:
+            if sizer is None:
+                shortened = system["goal"][: max(0, len(system["goal"]) - (_size(pack) - cap))]
+                if shortened != system["goal"]:
+                    system["goal"] = shortened
+                    omitted.add("goal")
+                truncated = True
+            else:
+                goal_text_val = system["goal"]
+                if goal_text_val:
+                    lo, hi = 0, len(goal_text_val)
+                    while lo < hi:
+                        mid = (lo + hi + 1) // 2
+                        system["goal"] = goal_text_val[:mid]
+                        if measure(pack) <= cap:
+                            lo = mid
+                        else:
+                            hi = mid - 1
+                    system["goal"] = goal_text_val[:lo]
+                    if system["goal"] != goal_text_val:
+                        omitted.add("goal")
+                        truncated = True
         return truncated
 
 
-def render_markdown(pack: dict[str, Any]) -> str:
+def render_working_graph_markdown(graph: Mapping[str, Any], *, followed_by_footer: bool) -> str:
+    lines = ["## Working graph", "", graph["label"], ""]
+    for node in graph["nodes"]:
+        status_part = f" ({node['status']})" if node["status"] != "open" else ""
+        lines.append(f"- [{node['type']}{status_part}] `{node['id']}`: {node['text']}")
+    if graph["truncated"]:
+        if graph["truncated_ids"]:
+            ids = ", ".join(f"`{node_id}`" for node_id in graph["truncated_ids"])
+            lines.append(f"Truncated IDs: {ids}")
+        lines.append(f"Omitted count: {graph['omitted_count']}")
+    body = "\n".join(lines).rstrip()
+    return body + ("\n\n" if followed_by_footer else "\n")
+
+
+def render_markdown(pack: Mapping[str, Any]) -> str:
     """A handoff pack as Markdown to paste into another agent."""
 
     system = pack["system"]
@@ -822,6 +1155,10 @@ def render_markdown(pack: dict[str, Any]) -> str:
     ]
     if source.get("cwd"):
         lines.append(f"- cwd: {source['cwd']}")
+    for field, reason in pack.get("source_omissions", {}).items():
+        lines.append(f"- Source omitted: {field} ({reason})")
+    if "working_omitted" in pack:
+        lines.append(f"- Working graph omitted: {pack['working_omitted']}")
     lines += ["", "## Goal", "", system["goal"] or "(no user message)", ""]
     for title, key in (
         ("Files touched", "files_touched"),
@@ -836,6 +1173,10 @@ def render_markdown(pack: dict[str, Any]) -> str:
     lines += ["## Recent turns", ""]
     for turn in system["recent_turns"]:
         lines += [f"**{turn['role']}** `{turn['ref']}`", "", turn["text"], ""]
-    if pack.get("truncated"):
+    truncated = bool(pack.get("truncated"))
+    if "working_graph" in pack:
+        graph = render_working_graph_markdown(pack["working_graph"], followed_by_footer=truncated)
+        lines.append(graph.removesuffix("\n"))
+    if truncated:
         lines.append("_(truncated to the size cap)_")
     return "\n".join(lines).rstrip() + "\n"
