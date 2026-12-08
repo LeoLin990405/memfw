@@ -111,14 +111,42 @@ def _fold(text: str) -> str:
     return unicodedata.normalize("NFC", text).casefold()
 
 
-def vault_key(root: Path | str) -> str:
-    """The first 24 hex digits of sha256 of the vault's canonical path (:func:`canonical_path`).
+def canonical_keys(root: Path | str) -> bool:
+    """Whether the vault's keys use :func:`canonical_path`: its delete-cascade switch is on.
 
-    The same as :func:`legacy_vault_key` unless the vault was named in
-    another letter case than its stored spelling.
+    ``delete: {cascade_derived: false}`` (only the boolean ``false``) keeps the
+    baseline key, the resolved path as the caller spelled it, so the switch
+    off is the earlier behaviour byte for byte. A config that cannot be read
+    leaves the switch on (as :func:`memfw.storage.cascade.cascade_enabled_for_root`).
     """
 
-    return hashlib.sha256(canonical_path(root).encode("utf-8")).hexdigest()[:24]
+    from .vault_yaml import read_vault_yaml
+
+    try:
+        config = read_vault_yaml(Path(root)).checked_config()
+    except Exception:  # noqa: BLE001 - fail closed: the switch stays on
+        return True
+    section = config.get("delete") if isinstance(config, Mapping) else None
+    return not (isinstance(section, Mapping) and section.get("cascade_derived") is False)
+
+
+def vault_path(root: Path | str) -> str:
+    """The path a vault key is derived from: canonical with the switch on, else as spelled."""
+
+    if canonical_keys(root):
+        return canonical_path(root)
+    return str(Path(root).expanduser().resolve())
+
+
+def vault_key(root: Path | str) -> str:
+    """The first 24 hex digits of sha256 of :func:`vault_path`.
+
+    The same as :func:`legacy_vault_key` unless the delete-cascade switch is
+    on and the vault was named in another letter case than its stored
+    spelling.
+    """
+
+    return hashlib.sha256(vault_path(root).encode("utf-8")).hexdigest()[:24]
 
 
 def legacy_vault_key(root: Path | str) -> str:
@@ -440,7 +468,7 @@ def vault_identity(host: VaultHost, *, config: Mapping[str, Any] | None = None) 
         genesis = _first_line_hash(host.events_path)
     if genesis is None:
         genesis = _genesis_from_log(host)
-    return VaultIdentity(canonical_path(host.root), vault_id, genesis)
+    return VaultIdentity(vault_path(host.root), vault_id, genesis)
 
 
 __all__ = [

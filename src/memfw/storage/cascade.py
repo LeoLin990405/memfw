@@ -90,7 +90,6 @@ from urllib.parse import quote
 import yaml
 
 from ..core import local_data
-from ..core.vault_yaml import read_vault_yaml
 from . import derived_read
 from .candidate_files import parse_candidate_bytes, validate_candidate_hash
 
@@ -226,11 +225,7 @@ def cascade_enabled(config: Mapping[str, Any] | None) -> bool:
 def cascade_enabled_for_root(root: Path | str) -> bool:
     """:func:`cascade_enabled` for the vault at ``root``; an unreadable config leaves it on."""
 
-    try:
-        config = read_vault_yaml(Path(root)).checked_config()
-    except Exception:  # noqa: BLE001 - fail closed: the cascade stays on
-        return True
-    return cascade_enabled(config if isinstance(config, Mapping) else None)
+    return local_data.canonical_keys(root)
 
 
 # --- id matching --------------------------------------------------------------
@@ -1123,6 +1118,188 @@ def purge_bm25s(root: Path | str, memory_id: str, *, home: Path | None = None) -
     return removed
 
 
+# --- stores under another vault key (upgrade path) ----------------------------
+
+#: ``origin`` of a store found under a vault key other than :func:`vault_keys`.
+OTHER_KEY_ORIGIN: Final = "other_key"
+_KEY_NAME: Final = re.compile(r"^[0-9a-f]{24}$")
+#: Per store kind: the table and the condition naming the memory (``?`` is bound
+#: to the id, or to ``mem:<id>`` for the catalog).
+_NAMING: Final = {
+    "related": ("related_items", "source = 'memory' AND id = ?"),
+    "catalog": ("objects", "ref = ?"),
+    "corroboration": ("mentions", "memory_id = ?"),
+    "usage": ("used", "memory_id = ?"),
+}
+
+
+@dataclass(frozen=True)
+class OtherKeyStore:
+    """A store of ``kind`` under a vault key not in :func:`vault_keys` that lists the id.
+
+    Before r4 a vault named in another letter case than its stored spelling
+    wrote its stores under the key of that spelling, and nothing records
+    which spelling it was. ``claimed`` is True only when the store records
+    this vault's path (corroboration ``meta.vault_path``, compared after
+    Unicode and case folding): then it is this vault's and is cleaned. An
+    unclaimed one may be another vault's (a copy of this vault), so it is
+    reported and the step fails, but it is never changed.
+    """
+
+    kind: str
+    path: Path
+    key: str
+    claimed: bool
+
+
+def _ro_count(path: Path, kind: str, memory_id: str) -> int:
+    """Rows naming the id in one store of ``kind`` (read-only, creates nothing)."""
+
+    table, where = _NAMING[kind]
+    value = f"mem:{memory_id}" if kind == "catalog" else memory_id
+    derived_read.regular_file(path)
+    derived_read.sqlite_check(path)
+    uri = f"file:{quote(str(path), safe='/')}?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+        if table not in _tables(connection):
+            return 0
+        row = connection.execute(f'SELECT COUNT(*) FROM "{table}" WHERE {where}', (value,))
+        return int(row.fetchone()[0])
+
+
+def _recorded_path(path: Path) -> str | None:
+    uri = f"file:{quote(str(path), safe='/')}?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+        if "meta" not in _tables(connection):
+            return None
+        row = connection.execute("SELECT value FROM meta WHERE key = 'vault_path'").fetchone()
+    return str(row[0]) if row else None
+
+
+def _other_keys(directory: Path, keys: set[str], *, files: bool) -> list[tuple[str, Path]]:
+    """``(key, path)`` of the key-named entries in ``directory`` that are not ``keys``."""
+
+    out: list[tuple[str, Path]] = []
+    for entry in derived_read.entries(directory) or []:
+        name = entry.name
+        stem = name.removesuffix(".sqlite3").removesuffix(".json") if files else name
+        if not _KEY_NAME.fullmatch(stem) or stem in keys:
+            continue
+        if files and name not in (f"{stem}.sqlite3", f"{stem}.json"):
+            continue
+        ok = derived_read.is_file_entry(entry) if files else derived_read.is_dir_entry(entry)
+        if ok:
+            out.append((stem, directory / name))
+    return out
+
+
+def other_key_stores(
+    root: Path | str, memory_id: str, *, home: Path | None = None
+) -> list[OtherKeyStore]:
+    """Stores under another vault key that list ``memory_id`` (:class:`OtherKeyStore`).
+
+    Looked at: the corroboration and usage projections, the bm25s builds
+    (``idx-*`` and ``.tmp-*``) and the related/catalog files named by the
+    registries of other keys. Anything there that cannot be read is skipped:
+    it is not known to be this vault's.
+    """
+
+    keys = set(vault_keys(root))
+    try:
+        mine = _fold(canonical_path(root))
+    except (OSError, ValueError, RuntimeError):
+        mine = None
+    out: list[OtherKeyStore] = []
+
+    def guarded(action: Callable[[], None]) -> None:
+        try:
+            action()
+        except Exception:  # noqa: BLE001 - another vault's data: skip what cannot be read
+            _LOG.debug("skipped a store under another vault key")
+
+    base = derived_read.attempt(lambda: local_data.cache_root(home=home), location=True)
+    for kind in ("corroboration", "usage"):
+
+        def projections(kind: str = kind) -> None:
+            for key, path in _other_keys(base / kind, keys, files=True):
+
+                def one(key: str = key, path: Path = path) -> None:
+                    if _ro_count(path, kind, memory_id):
+                        recorded = _recorded_path(path) if kind == "corroboration" else None
+                        claimed = recorded is not None and mine is not None
+                        claimed = claimed and _fold(str(recorded)) == mine
+                        out.append(OtherKeyStore(kind, path, key, claimed))
+
+                guarded(one)
+
+        guarded(projections)
+
+    def bm25s() -> None:
+        data = (home if home is not None else Path.home()) / BM25S_DATA_DIR
+        for key, directory in _other_keys(data, keys, files=False):
+
+            def builds(key: str = key, directory: Path = directory) -> None:
+                for entry in derived_read.entries(directory) or []:
+                    name = entry.name
+                    if not name.startswith(("idx-", BM25S_TEMPORARY_PREFIX)):
+                        continue
+                    if not derived_read.is_dir_entry(entry):
+                        continue
+
+                    def one(build: Path = directory / name) -> None:
+                        if bm25s_build_listing(build, memory_id):
+                            out.append(OtherKeyStore("bm25s", build, key, False))
+
+                    guarded(one)
+
+            guarded(builds)
+
+    guarded(bm25s)
+
+    def registries() -> None:
+        for key, registry in _other_keys(base / REGISTRY_KIND, keys, files=True):
+
+            def stores(key: str = key, registry: Path = registry) -> None:
+                listed = _read_registry(registry, strict=True)
+                for kind in REGISTRY_KINDS:
+                    for value in listed.get(kind, []):
+
+                        def one(kind: str = kind, value: str = value) -> None:
+                            path = derived_read.plain_absolute(value)
+                            if _ro_count(path, kind, memory_id):
+                                out.append(OtherKeyStore(kind, path, key, False))
+
+                        guarded(one)
+
+            guarded(stores)
+
+    guarded(registries)
+    return out
+
+
+def _fold(text: str) -> str:
+    import unicodedata
+
+    return unicodedata.normalize("NFC", text).casefold()
+
+
+def _purge_other_keys(root: Path, memory_id: str, kind: str, home: Path | None) -> int:
+    """Clean the claimed stores of ``kind`` under other keys; fail on unclaimed ones."""
+
+    removed = 0
+    unclaimed = False
+    for store in other_key_stores(root, memory_id, home=home):
+        if store.kind != kind:
+            continue
+        if store.claimed:
+            removed += _purge_column(store.path, _NAMING[kind][0], memory_id)
+        else:
+            unclaimed = True
+    if unclaimed:
+        raise OSError("a store under another vault key lists the memory")
+    return removed
+
+
 # --- candidates ---------------------------------------------------------------
 
 #: Forms a file under ``_candidates/`` is read as (see :func:`scan_candidate`).
@@ -1480,6 +1657,15 @@ def cascade_delete(
     for kind, table in (("corroboration", "mentions"), ("usage", "used")):
         _step(report, kind, partial(_purge_projection, vault, kind, table, memory_id, home))
     _step(report, "candidates", partial(mark_candidates, vault, memory_id))
+    # Stores left under another vault key by an earlier release (the vault
+    # named in another letter case): claimed ones are cleaned, the others fail
+    # their step so the delete does not read as complete.
+    try:
+        others = {store.kind for store in other_key_stores(vault, memory_id, home=home)}
+    except Exception:  # noqa: BLE001 - the scan is best effort; residue repeats it
+        others = set()
+    for kind in sorted(others):
+        _step(report, kind, partial(_purge_other_keys, vault, memory_id, kind, home))
     return report
 
 

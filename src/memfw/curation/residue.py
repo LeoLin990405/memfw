@@ -115,6 +115,12 @@ UNVERIFIED: Final = "unverified"
 REASONS: Final = derived.REASONS
 #: Remedy of a ``.tmp-*`` directory a killed bm25s build left behind.
 TEMPORARY_BUILD_REMEDY: Final = "remove the leftover bm25s temporary directory, then rebuild"
+#: Remedy of a store under another vault key that lists the memory.
+OTHER_KEY_REMEDY: Final = (
+    "a store under the vault key in detail lists the memory: if it is this vault's "
+    "(written before the upgrade under another spelling of the vault path), remove or "
+    "rebuild it; if it belongs to another vault (a copy), delete the memory there"
+)
 
 #: Stable remedy codes; the CLI prints them, it never runs them.
 REMEDIES: Final = {
@@ -1197,6 +1203,25 @@ def _cascade_checks(
     for store, manifest in (("qdrant", qdrant_manifest), ("qmd", qmd_manifest)):
         if manifest is not None:
             checks.append(_strict_json(Path(manifest), memory_id, store, gone))
+
+    if gone:
+        try:
+            others = derived.other_key_stores(root, memory_id, home=home)
+        except Exception:  # noqa: BLE001 - the cache root cannot be used: the
+            # corroboration and usage checks above already report it unverified.
+            others = []
+        for other in others:
+            checks.append(
+                StoreCheck(
+                    store=other.kind,
+                    present=True,
+                    rows={"memory_id": 1},
+                    residue=True,
+                    origin=derived.OTHER_KEY_ORIGIN,
+                    detail=f"vault key {other.key}",
+                    remedy=OTHER_KEY_REMEDY,
+                )
+            )
 
     checks.append(_strict_candidates(root, memory_id, gone))
     if worker_state is not None:

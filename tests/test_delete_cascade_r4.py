@@ -694,3 +694,174 @@ def test_registry_kind_missing_is_nothing_registered(tmp_path: Path, home: Path)
     _delete(repository)
     report = projection_residue(repository.root, TARGET, home=home)
     assert report["clean"] is True, report
+
+
+# --- I-4: case canonicalisation only with the switch on; old keys checked -----
+
+
+def _case_insensitive(directory: Path) -> bool:
+    probe = directory / "CaseProbe"
+    probe.mkdir()
+    try:
+        return (directory / "caseprobe").exists()
+    finally:
+        probe.rmdir()
+
+
+def _case_vault(tmp_path: Path, *, switch_off: bool) -> Repository:
+    if not _case_insensitive(tmp_path):
+        pytest.skip("the file system is case-sensitive: one spelling per directory")
+    repository = Repository(tmp_path / "MemVault")
+    repository.init()
+    extra = "legacy_privacy_default: public\n"
+    if switch_off:
+        extra += "delete:\n  cascade_derived: false\n"
+    repository.config_path.write_text(
+        repository.config_path.read_text(encoding="utf-8") + extra, encoding="utf-8"
+    )
+    repository.add("Target note", f"target body {SECRET}", memory_id=TARGET)
+    repository.add("Other note", "other body", memory_id=OTHER)
+    return repository
+
+
+def _literal_key(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()[:24]
+
+
+def test_switch_off_keys_follow_the_spelling_as_before(tmp_path: Path, home: Path) -> None:
+    """D4: with the switch off every key is the baseline one (the spelling as given)."""
+
+    from memfw_adapter_bm25s import store as bm25s_store
+
+    from memfw.core import local_data
+
+    repository = _case_vault(tmp_path, switch_off=True)
+    upper = tmp_path / "MEMVAULT"
+    literal = _literal_key(upper)
+    assert local_data.vault_key(upper) == literal
+    assert bm25s_store.vault_key(upper) == literal
+    assert usage_path(upper, home=home).name == f"{literal}.sqlite3"
+    assert corroboration_path(upper, home=home).name == f"{literal}.sqlite3"
+    host = Repository(upper)
+    assert local_data.vault_identity(host).path == str(upper.resolve())
+    # The switch on: one key for every spelling (r3 behaviour kept).
+    text = repository.config_path.read_text(encoding="utf-8")
+    text = text.replace("cascade_derived: false", "cascade_derived: true")
+    repository.config_path.write_text(text)
+    assert local_data.vault_key(upper) == local_data.vault_key(repository.root)
+    assert bm25s_store.vault_key(upper) == local_data.vault_key(repository.root)
+
+
+def test_switch_off_residue_finds_usage_under_the_spelled_key(tmp_path: Path, home: Path) -> None:
+    """D5: r3 reported clean (it looked under the canonical key only)."""
+
+    repository = _case_vault(tmp_path, switch_off=True)
+    upper = tmp_path / "MEMVAULT"
+    used = home / ".local" / "share" / "memfw" / "usage" / f"{_literal_key(upper)}.sqlite3"
+    _sqlite(used, "used")
+    Repository(repository.root).delete(TARGET)
+
+    result = _memfw_cli(home, "forget", "residue", TARGET, "-r", str(upper))
+    assert result.returncode == 1, result.stdout[-2000:]
+    report = json.loads(result.stdout)
+    (usage,) = _checks(report, "usage")
+    assert usage["present"] is True and usage["rows"] == {"used": 1}, usage
+    assert report["clean"] is False and result.stderr == ""
+
+
+def _old_release_stores(tmp_path: Path, home: Path, spelling: Path) -> dict[str, Path]:
+    """What 0.8.1/r2 left for a vault opened as ``spelling``: stores under its literal key."""
+
+    key = _literal_key(spelling)
+    data = home / ".local" / "share" / "memfw"
+    usage = _sqlite(data / "usage" / f"{key}.sqlite3", "used")
+    corroboration = data / "corroboration" / f"{key}.sqlite3"
+    corroboration.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(corroboration)) as connection, connection:
+        connection.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        connection.execute("INSERT INTO meta VALUES ('vault_path', ?)", (str(spelling.resolve()),))
+        connection.execute("CREATE TABLE mentions (memory_id TEXT NOT NULL, app TEXT NOT NULL)")
+        connection.execute("INSERT INTO mentions VALUES (?, 'app')", (TARGET,))
+    build = data / "adapters" / "bm25s" / key / "idx-old"
+    build.mkdir(parents=True)
+    (build / "docs.json").write_text(json.dumps({"ids": [TARGET, OTHER], "tenants": ["", ""]}))
+    related = tmp_path / "outside-old" / "rel.sqlite"
+    related.parent.mkdir()
+    with closing(sqlite3.connect(related)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE related_items (source TEXT, id TEXT, title TEXT, path TEXT)"
+        )
+        connection.execute(
+            "INSERT INTO related_items VALUES ('memory', ?, 'Target note', 'x')", (TARGET,)
+        )
+    registry = data / "derived" / f"{key}.json"
+    registry.parent.mkdir(parents=True)
+    registry.write_text(
+        json.dumps(
+            {
+                "format": cascade.REGISTRY_FORMAT,
+                "stores": {"related": [str(related.resolve())], "catalog": []},
+            }
+        )
+    )
+    return {"usage": usage, "corroboration": corroboration, "bm25s": build, "related": related}
+
+
+@pytest.mark.parametrize("residue_spelling", ["MemVault", "memvault"])
+def test_upgrade_path_old_spelling_then_canonical_delete(
+    tmp_path: Path, home: Path, residue_spelling: str
+) -> None:
+    """F-A1: built under the old key of ``MEMVAULT``, deleted as ``MemVault``: r3 said clean."""
+
+    repository = _case_vault(tmp_path, switch_off=False)
+    stores = _old_release_stores(tmp_path, home, tmp_path / "MEMVAULT")
+    root = str(repository.root)  # the canonical spelling
+
+    deleted = _memfw_cli(home, "delete", TARGET, "-r", root, "--apply")
+    residue = _memfw_cli(
+        home, "forget", "residue", TARGET, "-r", str(tmp_path / residue_spelling)
+    )
+
+    assert deleted.returncode == 0, deleted.stderr[-2000:]
+    lines = deleted.stderr.strip().splitlines()
+    assert len(lines) == 1, deleted.stderr
+    for store in ("usage", "bm25s", "related"):
+        assert store in lines[0], lines[0]
+    assert str(tmp_path) not in deleted.stderr and "Traceback" not in deleted.stderr
+    # The corroboration projection records this vault's path: claimed and cleaned.
+    with closing(sqlite3.connect(stores["corroboration"])) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM mentions").fetchone()[0] == 0
+    # The others cannot be told apart from another vault's: reported, never changed.
+    assert (stores["bm25s"] / "docs.json").exists()
+    with closing(sqlite3.connect(stores["usage"])) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM used").fetchone()[0] == 1
+
+    assert residue.returncode == 1, residue.stdout[-2000:]
+    report = json.loads(residue.stdout)
+    assert report["clean"] is False
+    other = {
+        c["store"]
+        for c in report["checks"]
+        if c.get("origin") == "other_key" and c["residue"] is True
+    }
+    assert other == {"usage", "bm25s", "related"}, report
+    assert all(
+        str(tmp_path) not in json.dumps(c) for c in report["checks"]
+    ), "no host path in the report"
+
+
+def test_other_vault_key_without_the_id_is_not_reported(tmp_path: Path, home: Path) -> None:
+    """Another vault's stores that do not list the id stay out of the report (guard)."""
+
+    repository = _vault(tmp_path)
+    data = home / ".local" / "share" / "memfw"
+    _sqlite(data / "usage" / ("0" * 24 + ".sqlite3"), "used")
+    with closing(sqlite3.connect(data / "usage" / ("0" * 24 + ".sqlite3"))) as connection:
+        with connection:
+            connection.execute("UPDATE used SET memory_id = 'mem-elsewhere'")
+    _delete(repository)
+    report = projection_residue(repository.root, TARGET, home=home)
+    assert report["clean"] is True, report
+

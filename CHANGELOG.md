@@ -63,10 +63,20 @@ projections out of the vault; see the 0.4.0
   directory (residue when their `docs.json` lists the memory or is missing or unreadable;
   remedy "remove the leftover bm25s temporary directory, then rebuild"); neither the cascade
   nor the check removes them.
-- The vault key (`~/.local/share/memfw/<kind>/<key>.sqlite3`, the bm25s adapter's index
-  directory, the derived-store registry) is computed from the vault path in the file system's
-  stored letter case, in memfw and in `memfw-adapter-bm25s` alike, so a vault named in another
-  letter case on a case-insensitive volume (APFS, HFS+) is the same vault.
+- With the cascade switch on (`delete.cascade_derived`, the default), the vault key
+  (`~/.local/share/memfw/<kind>/<key>.sqlite3`, the bm25s adapter's index directory, the
+  derived-store registry, the `vault_path` a projection records) is computed from the vault
+  path in the file system's stored letter case (macOS `F_GETPATH`; on other systems the resolved
+  path, as before), in memfw and in `memfw-adapter-bm25s` alike, so a vault named in another
+  letter case, or another Unicode normalisation (NFC/NFD), on a case-insensitive volume (APFS,
+  HFS+) is the same vault. With the switch off every key is the earlier one (the resolved path
+  as spelled), byte for byte. With the switch on the cascade and `forget residue` also look
+  under the key of the spelling used now and, for a forgotten memory, at every other key's
+  corroboration and usage files, bm25s builds and registered related/catalog files: one that
+  records this vault's path (corroboration) is cleaned; one that cannot be told apart from
+  another vault's (usage, bm25s, registered files carry no vault path) is never changed, but
+  when it lists the memory the delete's stderr line names its store and `forget residue`
+  reports it as residue with `origin: "other_key"`, `detail: "vault key <key>"` and a remedy.
 - Candidate files are treated as untrusted: a file under `_candidates/` larger than 4 MiB, a
   YAML cycle, alias bomb or merge key (`<<`), or deeply nested JSON is reported as unreadable
   instead of hanging a delete or crashing `forget residue`.
@@ -85,12 +95,16 @@ projections out of the vault; see the 0.4.0
   remove the file and rebuild it with `memfw memory-related-build --embedding-url`.
 - One candidate file that cannot be scanned makes every `forget residue` report `candidates`
   as unreadable residue until the file is fixed or removed.
-- Vault key: for a vault path already in its stored spelling the key is unchanged. A vault
-  used through another letter case on a case-insensitive volume now uses the key of its stored
-  spelling; projections, bm25s builds and registry files written under the old key are no
-  longer read (the cascade and `forget residue` still clean and check the old-key bm25s
-  directory, usage and corroboration files and registry when the vault is named in that same
-  spelling). Rebuild them, then delete the old-key files.
+- Vault key (switch on only): for a vault path already in its stored spelling the key is
+  unchanged. A vault that was used through another letter case (for example `cd vault` then
+  `-r .` in a shell that kept another case, or a path typed in another case) on a
+  case-insensitive volume now keys its projections, bm25s builds and registry under the
+  stored spelling. What an earlier release wrote under the other spelling's key is no longer
+  read by recall, usage or the write gate (usage history and `write-gate/<key>/shadow.jsonl`
+  stay behind under the old key; they are not rebuilt). A delete still finds it: corroboration
+  is cleaned; usage, bm25s and registered related/catalog files that list the memory are
+  reported (stderr line, `origin: "other_key"` in `forget residue`) and must be removed or
+  rebuilt by hand. Rebuild the projections, then remove the old-key files.
 - Candidates marked for another memory (`target_deleted` without this id) now count as
   pending for this memory and are marked again (the id is appended to `target_deleted`).
 - Not cascaded, only checked: conversation summaries, handoff packs, OKF export directories,
@@ -115,10 +129,14 @@ projections out of the vault; see the 0.4.0
 - Candidate scan scope: only lower-case `.md` and `.json` files are read; files whose name
   starts with `.` are skipped while directories whose name starts with `.` are walked; other
   extensions (`.MD`, `.yaml`, `.jsonl`) are not read. No memfw writer produces those.
-- A projection, bm25s build or registry file written under a vault key from a third letter
-  case spelling before this release (neither the stored spelling nor the spelling a later
-  delete uses) is neither cleaned nor checked. An unmounted volume holding a recorded store
-  reads as "no file" (`ENOENT`), not `unverified`.
+- Vault key upgrade path (switch on): usage rows, bm25s builds and registered related/catalog
+  files that an earlier release wrote under the key of another spelling of this vault carry
+  no vault path, so a delete cannot prove they are this vault's: it leaves them unchanged and
+  fails the step, and `forget residue` reports each one that lists the memory (`other_key`)
+  until it is removed by hand. The same report appears for a copy of this vault elsewhere on
+  the machine that still holds the memory. Under another vault key, a store that cannot be
+  read is skipped (it is not known to be this vault's). An unmounted volume holding a
+  recorded store reads as "no file" (`ENOENT`), not `unverified`.
 - Only the CLI entry points print the stderr line; deletes through MCP, HTTP or budget
   enforcement outside the CLI cascade the same way but report a failed step only in the
   debug log (run `memfw forget residue <id>` to check).

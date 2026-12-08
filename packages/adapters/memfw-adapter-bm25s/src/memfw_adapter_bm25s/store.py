@@ -59,6 +59,7 @@ from ._ports import (
     legacy_default_from_config,
     memory_ids,
     read_adapter_vault_config,
+    read_document,
     verify_searchable_accounting,
 )
 
@@ -146,10 +147,39 @@ def canonical_path(root: Path | str) -> str:
     return resolved
 
 
-def vault_key(root: Path | str) -> str:
-    """The first 24 hex digits of sha256 of the vault's canonical path (``memfw.usage``)."""
+def canonical_keys(root: Path | str) -> bool:
+    """Whether this vault's key uses :func:`canonical_path` (as ``memfw.core.local_data``).
 
-    return hashlib.sha256(canonical_path(root).encode("utf-8")).hexdigest()[:24]
+    Only while the vault's ``delete.cascade_derived`` switch is on (default
+    on; only the boolean ``false`` turns it off; a config that cannot be
+    read leaves it on). With the switch off the key is the baseline one: the
+    resolved path as the caller spelled it.
+    """
+
+    import yaml
+
+    try:
+        snapshot = read_document(Path(root).expanduser().resolve(), yaml)
+    except Exception:  # noqa: BLE001 - fail closed: the switch stays on
+        return True
+    if snapshot.error_code or not isinstance(snapshot.config, dict):
+        return True
+    section = snapshot.config.get("delete")
+    return not (isinstance(section, dict) and section.get("cascade_derived") is False)
+
+
+def vault_key(root: Path | str) -> str:
+    """The first 24 hex digits of sha256 of the vault's path (``memfw.usage``).
+
+    The canonical path (:func:`canonical_path`) with the delete-cascade switch
+    on, the resolved path as spelled with it off (:func:`canonical_keys`).
+    """
+
+    if canonical_keys(root):
+        path = canonical_path(root)
+    else:
+        path = str(Path(root).expanduser().resolve())
+    return hashlib.sha256(path.encode("utf-8")).hexdigest()[:24]
 
 
 def read_vault_config(vault: Path) -> AdapterVaultConfig:
