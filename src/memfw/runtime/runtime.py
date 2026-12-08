@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
+import json
 import os
 import sqlite3
+import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from memfw.context import (
@@ -19,15 +24,25 @@ from memfw.context import (
     CURRENT_SLOT,
     DEFAULT_SLOTS,
     HANDOFF_SLOT,
+    OPTIONAL_SLOT_SPECS,
+    RECALL_SLOT,
     SLOT_NAMES,
+    TASK_SLOT,
     TOPICS_SLOT,
+    WRITEBACK_GENERATORS,
     CoreSlotProvider,
     CurrentSlotProvider,
     HandoffSlotProvider,
     Keep,
+    OptionalSlotSpec,
+    RecallSlotProvider,
     SlotInflight,
+    TaskSlotProvider,
     TopicsSlotProvider,
+    WritebackContext,
+    WritebackGenerator,
     assemble_pack,
+    build_writeback,
     context_request,
     core_context_v1,
     if_version_request,
@@ -36,16 +51,30 @@ from memfw.context import (
 from memfw.core.errors import MemfwError, NotFoundError
 from memfw.core.models import EventKind, MemoryDocument, Tier
 from memfw.core.repository import Repository
-from memfw.index.readonly import CjkShortAdmission, has_cjk
-from memfw.ports.context import ContextPack, ContextSlotProvider, SlotRequest
+from memfw.index.readonly import CjkShortAdmission, has_cjk, vault_legacy_privacy
+from memfw.ports.context import (
+    CLOSING_READ_TIMEOUT_S,
+    MAX_CLOSING_CITED_IDS,
+    MAX_METERING_SLOT_IDS,
+    ContextPack,
+    ContextSlotProvider,
+    SlotRequest,
+)
 from memfw.ports.fts import (
     DEFAULT_FTS_TERM_FALLBACK,
     FTS_TERM_FALLBACK_ENV,
     FtsTermFallback,
     validate_fts_term_fallback,
 )
-from memfw.ports.privacy import admits, effective_level, legacy_default_from_config, privacy_value
-from memfw.ports.usage import UsageSignal, UsageSink
+from memfw.ports.privacy import (
+    REMOTE_CLEARANCE,
+    admits,
+    effective_level,
+    legacy_default_from_config,
+    privacy_value,
+)
+from memfw.ports.types import PATH_REF_RE
+from memfw.ports.usage import MEMORY_ID_RULE, UsageSignal, UsageSink
 from memfw.ports.vault_yaml_io import adapter_vault_config, verify_readable_generation
 from memfw.ports.write_gate import WriteGateHook, WriteGateMode
 from memfw.recall.coordinator import MAX_LIMIT, CandidateAdmission, InflightRegistry
@@ -57,8 +86,15 @@ from memfw.searchable import (
     validate_searchable_scope,
 )
 
+from .auth_meta import (
+    classify_context_item_id,
+    is_memory_auth_visible,
+    read_vault_memory_auth_meta,
+    verify_writeback_outer,
+)
 from .context_cache import ContextCache, cached_core_candidates
-from .context_sources import concept_catalogue, share_feed
+from .context_sources import concept_catalogue, recall_feed, share_feed
+from .context_validation import ValidatedContextRequest, validate_context_call
 from .index import ensure_search_index
 from .recall_adapters import LoadedAdapter, RecallAdapterError, load_adapters, parse_entries
 from .recall_wiring import RecallConfigError, RecallWiring, parse_wiring
@@ -67,7 +103,7 @@ from .usage import (
     RuntimeOptions,
     checked_used_request,
     options_from_config,
-    readable_ids,
+    read_options_from_root,
     signal_app,
 )
 from .vault_yaml import (
@@ -103,6 +139,7 @@ CONTEXT_SLOT_TIMEOUTS: dict[str, float] = {
     HANDOFF_SLOT: 3.0,
     TOPICS_SLOT: 3.0,
     CURRENT_SLOT: 10.0,
+    **{name: spec.timeout_s for name, spec in OPTIONAL_SLOT_SPECS.items()},
 }
 
 #: What one provider's ``observe`` hook recorded: its raw index rows keyed by
@@ -138,12 +175,39 @@ def _with_builtin_fts(providers: Sequence[Any], names: frozenset[str]) -> frozen
 class _CatalogTombstones:
     """Active catalog tombstones, read through one ``mode=ro`` connection per recall."""
 
-    def __init__(self, database: str) -> None:
+    def __init__(self, database: str, *, strict_readonly: bool = False) -> None:
         self._connection: sqlite3.Connection | None = None
+        connection: sqlite3.Connection | None = None
         try:
-            uri = f"{Path(database).absolute().as_uri()}?mode=ro"
-            self._connection = sqlite3.connect(uri, uri=True, timeout=5)
+            raw_path = Path(database).expanduser()
+            if strict_readonly:
+                if raw_path.is_symlink() or not raw_path.is_file():
+                    return
+                db_path = raw_path.resolve()
+                for base in (raw_path, db_path):
+                    for suffix in ("-wal", "-journal"):
+                        sidecar = Path(f"{base}{suffix}")
+                        if sidecar.is_symlink() or (
+                            sidecar.exists() and sidecar.stat().st_size > 0
+                        ):
+                            return
+                uri = f"{db_path.as_uri()}?mode=ro&immutable=1"
+            else:
+                db_path = raw_path.absolute()
+                has_sidecar = (
+                    Path(f"{db_path}-wal").exists() or Path(f"{db_path}-journal").exists()
+                )
+                query = "mode=ro" if has_sidecar else "mode=ro&immutable=1"
+                uri = f"{db_path.as_uri()}?{query}"
+            connection = sqlite3.connect(uri, uri=True, timeout=5)
+            connection.execute("PRAGMA query_only = ON")
+            self._connection = connection
         except (OSError, sqlite3.Error, ValueError):
+            if connection is not None:
+                try:
+                    connection.close()
+                except sqlite3.Error:
+                    pass
             # The admission callback turns the unavailable reader into a closed verdict.
             self._connection = None
 
@@ -274,6 +338,9 @@ class Runtime:
         write_gate_hook: WriteGateHook | None = None,
         source_app: str | None = None,
         fts_term_fallback: str | None = None,
+        optional_slot_specs: Mapping[str, OptionalSlotSpec] | None = None,
+        slot_providers: Mapping[str, ContextSlotProvider] | None = None,
+        writeback_generators: Mapping[str, WritebackGenerator] | None = None,
     ) -> None:
         resolved_term_fallback: FtsTermFallback | None = None
         if fts_term_fallback is not None:
@@ -314,7 +381,25 @@ class Runtime:
         self._on_mode_logs_lock = threading.Lock()
         #: Slot builds still running after their deadline, per slot name (C2).
         self.context_inflight = SlotInflight()
-        self.context_slot_timeouts = dict(CONTEXT_SLOT_TIMEOUTS)
+        self.optional_slot_specs: Mapping[str, OptionalSlotSpec] = (
+            MappingProxyType(dict(optional_slot_specs))
+            if optional_slot_specs is not None
+            else OPTIONAL_SLOT_SPECS
+        )
+        self._slot_providers: Mapping[str, ContextSlotProvider] = (
+            MappingProxyType(dict(slot_providers))
+            if slot_providers is not None
+            else MappingProxyType({})
+        )
+        self.writeback_generators: Mapping[str, WritebackGenerator] = (
+            MappingProxyType(dict(writeback_generators))
+            if writeback_generators is not None
+            else WRITEBACK_GENERATORS
+        )
+        self.context_slot_timeouts = {
+            **CONTEXT_SLOT_TIMEOUTS,
+            **{name: spec.timeout_s for name, spec in self.optional_slot_specs.items()},
+        }
         #: The ``core`` slot's id cache (C3), or None when disabled.
         self.context_cache: ContextCache | None = _context_cache(context_cache)
         # C5/C6 switches: an explicit value (MEMFW_*) wins; otherwise vault.yaml
@@ -340,6 +425,19 @@ class Runtime:
         ) = None
         #: The time a usage signal is stamped with (a seam for tests).
         self.usage_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+        #: Bounded synchronous wait (seconds) for context metering writes (I6: 50 ms max).
+        self.context_metering_timeout_s: float = 0.05
+        #: Closing history read deadline (seconds, capped by ``context_slot_timeouts["closing"]``).
+        self.closing_read_timeout_s: float = CLOSING_READ_TIMEOUT_S
+        self._context_metering_dropped: int = 0
+        self._metering_lock = threading.Lock()
+
+    @property
+    def context_metering_dropped(self) -> int:
+        """Number of context metering rows dropped after exceeding the 50 ms wait cap."""
+
+        with self._metering_lock:
+            return self._context_metering_dropped
 
     def ensure_index(self, repository: Repository | None = None) -> None:
         """Rebuild the memory index when it is stale (see ``ensure_search_index``).
@@ -495,31 +593,28 @@ class Runtime:
         """
 
         with self._options_lock:
-            from_vault, cacheable = RuntimeOptions(), True
-            # ``current_ttl_days`` has no override: an enabled slot needs the vault's.
+            # ADR-engine-02 (ctx): ``extended``, ``task``, ``recall`` and ``metering``
+            # have no override, so the vault's ``runtime:`` section is always read
+            # (one snapshot per request, 0.8.1 fix A); a cached read is reused only
+            # while the snapshot is readable.
+            snapshot = self.vault_yaml_snapshot() if vault_yaml is None else vault_yaml
             if (
-                self._usage_signal is None
-                or self._record_access is None
-                or self._context_current is not False
+                self._options is not None and not snapshot.error_code
+                and snapshot.config is not None
             ):
-                snapshot = self.vault_yaml_snapshot() if vault_yaml is None else vault_yaml
-                if (
-                    self._options is not None and not snapshot.error_code
-                    and snapshot.config is not None
-                ):
-                    return self._options
-                try:
-                    config = Repository._validate_config_mapping(snapshot.checked_config())
-                except (MemfwError, OSError, ValueError):
-                    from_vault, cacheable = CLOSED, False
-                else:
-                    from_vault = options_from_config(config)
-            elif self._options is not None:
                 return self._options
+            from_vault, cacheable = RuntimeOptions(), True
+            try:
+                config = Repository._validate_config_mapping(snapshot.checked_config())
+            except (MemfwError, OSError, ValueError):
+                from_vault, cacheable = CLOSED, False
+            else:
+                from_vault = options_from_config(config)
+            usage_enabled = (
+                from_vault.usage_enabled if self._usage_signal is None else self._usage_signal
+            )
             options = RuntimeOptions(
-                usage_enabled=(
-                    from_vault.usage_enabled if self._usage_signal is None else self._usage_signal
-                ),
+                usage_enabled=usage_enabled,
                 record_access=(
                     from_vault.record_access if self._record_access is None else self._record_access
                 ),
@@ -529,6 +624,13 @@ class Runtime:
                     else self._context_current
                 ),
                 current_ttl_days=from_vault.current_ttl_days,
+                context_extended=from_vault.context_extended,
+                context_task=from_vault.context_task,
+                context_recall=from_vault.context_recall,
+                context_metering=bool(
+                    from_vault.usage_enabled and from_vault.context_metering_flag and usage_enabled
+                ),
+                context_metering_flag=from_vault.context_metering_flag,
             )
             if cacheable:
                 self._options = options
@@ -616,15 +718,86 @@ class Runtime:
         wanted, ref = checked_used_request(ids, session_ref)
         snapshot = self.vault_yaml_snapshot() if vault_yaml is None else vault_yaml
         repository = self.open_repository(vault_yaml=snapshot)
-        kept = readable_ids(repository, wanted, partial(self._visible, vault_yaml=snapshot))
+        # 0.8.1 fix A: the request's one snapshot decides the legacy default.
+        legacy = str(legacy_default_from_config(snapshot.checked_config()))
+        kept_list: list[str] = []
+        # r22 I5: v0.8.0 read each id via ``Repository.get``, which refuses a vault
+        # with a pending multi-file transaction (``.pending.json``), so every id
+        # was silently omitted. Keep that exact check ahead of the minimal
+        # metadata read; the answer stays ``{"ok": True}``.
+        try:
+            repository.assert_no_pending()
+        except (MemfwError, OSError):
+            wanted = ()
+        for memory_id in wanted:
+            meta = read_vault_memory_auth_meta(repository.root, memory_id)
+            if meta is None:
+                continue
+            if is_memory_auth_visible(
+                meta,
+                tenant=self.tenant,
+                allowed_sources=self.allowed_sources,
+                clearance=self.clearance,
+                legacy_privacy=legacy,
+                policy_name="compat_fts",
+                exclude_change_events=False,
+            ):
+                kept_list.append(memory_id)
+        kept = tuple(kept_list)
+        now = self.usage_clock()
+        normalized_app = signal_app(app)
         if kept:
             signal = UsageSignal(
-                memory_ids=kept, session_ref=ref, app=signal_app(app), at=self.usage_clock()
+                memory_ids=kept, session_ref=ref, app=normalized_app, at=now
             )
             try:
                 self.usage_sink(repository, vault_yaml=snapshot).record(signal)
-            except (OSError, ValueError):
-                pass  # best effort; the answer must not depend on it
+            except Exception:  # noqa: BLE001 - best effort; the answer must not depend on it
+                pass
+        if self.context_metering_enabled(vault_yaml=snapshot) and isinstance(ids, list):
+            item_candidates = tuple(
+                dict.fromkeys(
+                    item
+                    for item in ids
+                    if isinstance(item, str)
+                    and not MEMORY_ID_RULE.fullmatch(item)
+                    and PATH_REF_RE.fullmatch(item)
+                )
+            )
+            if item_candidates:
+                try:
+                    sink = self.usage_sink(repository, vault_yaml=snapshot)
+                    returned_fn = getattr(sink, "returned_item_ids", None)
+                    record_items_fn = getattr(sink, "record_used_items", None)
+                    if callable(returned_fn) and callable(record_items_fn):
+                        from .search import _supports_kwarg
+
+                        scope_hash = self._context_scope_hash()
+                        returned_kwargs: dict[str, Any] = {
+                            "session_ref": ref,
+                            "app": normalized_app,
+                            "now": now,
+                        }
+                        if _supports_kwarg(returned_fn, "scope_hash"):
+                            returned_kwargs["scope_hash"] = scope_hash
+                        returned = set(returned_fn(**returned_kwargs))
+                        kept_items = tuple(
+                            item
+                            for item in item_candidates
+                            if item in returned
+                            and self._item_report_visible(item, vault_root=repository.root)
+                        )
+                        if kept_items:
+                            record_kwargs: dict[str, Any] = {
+                                "session_ref": ref,
+                                "app": normalized_app,
+                                "at": now,
+                            }
+                            if _supports_kwarg(record_items_fn, "scope_hash"):
+                                record_kwargs["scope_hash"] = scope_hash
+                            record_items_fn(kept_items, **record_kwargs)
+                except Exception:  # noqa: BLE001 - best effort; never alters the answer
+                    pass
         return {"ok": True}
 
     # --- memory_search (A3b) ----------------------------------------------------
@@ -653,6 +826,7 @@ class Runtime:
         shadow_keep: Callable[[MemoryDocument], bool] | None = None,
         shadow_event_keep: Callable[[MemoryDocument], bool] | None = None,
         shadow_log_runner: Any | None = None,
+        read_only: bool = False,
     ) -> dict[str, Any]:
         """``memory_search``: check the arguments, open the vault, run ``mode``.
 
@@ -724,6 +898,7 @@ class Runtime:
             shadow_keep=shadow_keep,
             shadow_event_keep=shadow_event_keep,
             shadow_log_runner=shadow_log_runner,
+            read_only=read_only,
         )
         accounting = count_vault_searchable(
             self._visible_vault_documents(repository, vault_yaml=vault_yaml)
@@ -753,7 +928,9 @@ class Runtime:
             from memfw.core.catalog_admit import registered_projection_health
 
             try:
-                projections = registered_projection_health(catalog_database)
+                projections = registered_projection_health(
+                    catalog_database, strict_readonly=read_only
+                )
             except (OSError, sqlite3.Error, TypeError, ValueError):
                 projections = None
             health["projections"] = projections or []
@@ -785,6 +962,7 @@ class Runtime:
         as_of: str | None = None,
         include_change_events: bool = False,
         app: str | None = None,
+        read_only: bool = False,
     ) -> dict[str, Any]:
         """Two-stage recall entry point with strict searchable-scope and intent handling."""
 
@@ -801,6 +979,7 @@ class Runtime:
             intent=intent,
             search_scope=validated_scope,
             app=app,
+            read_only=read_only,
         )
         if intent is not None and intent != PROGRESS_INTENT:
             payload["events"] = []
@@ -1023,6 +1202,7 @@ class Runtime:
         max_inflight: int = 1,
         cjk_short_admission: CjkShortAdmission | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
+        read_only: bool = False,
     ) -> tuple[list[Any], dict[str, Any]]:
         """The ``two_stage`` providers and their configs for one call.
 
@@ -1068,6 +1248,8 @@ class Runtime:
             fts_kwargs["cjk_short_admission"] = cjk_short_admission
         if vault_yaml is not None and _supports_kwarg(FtsProvider, "vault_yaml"):
             fts_kwargs["vault_yaml"] = vault_yaml
+        if read_only and _supports_kwarg(FtsProvider, "read_only"):
+            fts_kwargs["read_only"] = True
 
         providers: list[Any] = [
             FtsProvider(
@@ -1103,6 +1285,8 @@ class Runtime:
             elif change_event_mode == "include":
                 if _supports_kwarg(HybridProvider, "include_change_events"):
                     hybrid_kwargs["include_change_events"] = True
+            if read_only and _supports_kwarg(HybridProvider, "read_only"):
+                hybrid_kwargs["read_only"] = True
             providers.append(
                 HybridProvider(
                     root,
@@ -1297,7 +1481,8 @@ class Runtime:
         return load_lifecycle(root, source)
 
     def _notes_schemes(
-        self, repository: Repository, wiring: RecallWiring | None = None,
+        self, repository: Repository, wiring: RecallWiring | None = None, *,
+        read_only: bool = False,
     ) -> dict[str, Resolver] | None:
         """``{"kh": NotesSegmentResolver}`` when ``runtime.recall.notes`` is set, else ``None``.
 
@@ -1314,13 +1499,18 @@ class Runtime:
         from memfw.recall.builtin import NotesSegmentResolver
 
         clearance = REMOTE_CLEARANCE if self.clearance is None else self.clearance
+        resolver_kwargs: dict[str, Any] = {
+            "clearance": clearance,
+            "legacy_privacy_default": notes.legacy_privacy,
+            "tenant": notes.tenant,
+        }
+        if read_only and self._kwarg_supported(NotesSegmentResolver, "read_only"):
+            resolver_kwargs["read_only"] = True
         return {
             "kh": NotesSegmentResolver(
                 notes.root,
                 notes.index,
-                clearance=clearance,
-                legacy_privacy_default=notes.legacy_privacy,
-                tenant=notes.tenant,
+                **resolver_kwargs,
             )
         }
 
@@ -1355,6 +1545,7 @@ class Runtime:
         vault_yaml: VaultYamlSnapshot | None = None,
         shadow_keep: Callable[[MemoryDocument], bool] | None = None,
         shadow_log_runner: Any | None = None,
+        read_only: bool = False,
     ) -> RecallOutcome:
         """Run the ``two_stage`` providers through the coordinator.
 
@@ -1437,6 +1628,8 @@ class Runtime:
             provider_kwargs["cjk_short_admission"] = cjk_short_admission
         if _supports_kwarg(self._two_stage_providers, "vault_yaml"):
             provider_kwargs["vault_yaml"] = vault_yaml
+        if read_only and _supports_kwarg(self._two_stage_providers, "read_only"):
+            provider_kwargs["read_only"] = True
         providers, configs = self._two_stage_providers(
             root,
             source=source,
@@ -1526,7 +1719,7 @@ class Runtime:
                 resolvers=default_resolvers(
                     root,
                     lifecycle_source=wiring.lifecycle_source,
-                    schemes=self._notes_schemes(repository, wiring),
+                    schemes=self._notes_schemes(repository, wiring, read_only=read_only),
                     lifecycle=lifecycle,
                 ),
                 configs=configured,
@@ -1577,7 +1770,11 @@ class Runtime:
             selected: list[Any], configured: dict[str, Any], inflight: InflightRegistry,
             timeout: float, result_limit: int,
         ) -> RecallResult:
-            tombstones = _CatalogTombstones(catalog_database) if catalog_database else None
+            tombstones = (
+                _CatalogTombstones(catalog_database, strict_readonly=read_only)
+                if catalog_database
+                else None
+            )
             admission = catalog_admission_for(tombstones)
             try:
                 coordinator = make_coordinator(selected, configured, inflight, timeout, admission)
@@ -1596,9 +1793,12 @@ class Runtime:
             now=moment,
             keep=self._question_keep(vault_yaml),
             lifecycle=lifecycle,
+            strict_readonly=read_only,
         )
         errors: tuple[str, ...] = ()
-        if self.record_access(vault_yaml=vault_yaml):
+        if not read_only and self.record_access(vault_yaml=vault_yaml):
+            # The rows are cleared later (``_cleared_rows``); a hit the
+            # clearance withholds must not feed access or tier signals either.
             keep = self._access_keep(change_event_mode, vault_yaml)
             errors = _touch_returned(repository, [hit.memory_id for hit in result.hits], keep)
 
@@ -2193,6 +2393,7 @@ class Runtime:
         scope: str = "",
         now: datetime | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
+        strict_readonly: bool = False,
     ) -> dict[str, tuple[str, ...]]:
         """U2 labels for hits of the other ``memory_search`` modes (``labels: true``).
 
@@ -2222,7 +2423,8 @@ class Runtime:
         )
         vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
         wiring = self.recall_wiring(repository, vault_yaml=vault_yaml)
-        self.ensure_index(repository)
+        if not strict_readonly:
+            self.ensure_index(repository)
         moment = now if now is not None else datetime.now(UTC)
         return open_question_labels_for(
             repository,
@@ -2231,6 +2433,7 @@ class Runtime:
             now=moment,
             keep=self._question_keep(vault_yaml),
             lifecycle=self.configured_lifecycle(repository, wiring=wiring),
+            strict_readonly=strict_readonly,
         )
 
     def open_question_queue(
@@ -2425,12 +2628,31 @@ class Runtime:
 
         return self.options().context_current
 
-    def context_slot_names(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> tuple[str, ...]:
-        """The slots ``memory_context`` knows: ``SLOT_NAMES``, plus ``current`` when enabled."""
+    def context_extended_enabled(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> bool:
+        """Whether ``runtime.context.extended`` is enabled (default off)."""
 
-        if self.options(vault_yaml=vault_yaml).context_current:
-            return (*SLOT_NAMES, CURRENT_SLOT)
-        return SLOT_NAMES
+        return self.options(vault_yaml=vault_yaml).context_extended
+
+    def context_metering_enabled(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> bool:
+        """Whether ``runtime.context.metering`` is effective (requires ``usage_enabled``)."""
+
+        return self.options(vault_yaml=vault_yaml).context_metering
+
+    def context_slot_names_for(self, opts: RuntimeOptions) -> tuple[str, ...]:
+        """The slots known under ``opts``: ``SLOT_NAMES``, ``current``, and enabled specs."""
+
+        names: list[str] = list(SLOT_NAMES)
+        if opts.context_current:
+            names.append(CURRENT_SLOT)
+        for name, spec in self.optional_slot_specs.items():
+            if spec.enabled(opts) and name not in names:
+                names.append(name)
+        return tuple(names)
+
+    def context_slot_names(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> tuple[str, ...]:
+        """The slots ``memory_context`` knows: ``SLOT_NAMES``, ``current``, and enabled specs."""
+
+        return self.context_slot_names_for(self.options(vault_yaml=vault_yaml))
 
     def context_slots_request(
         self, v: int, slots: object, *,
@@ -2479,6 +2701,8 @@ class Runtime:
         root = repository.root
         vault_yaml = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
         vault_yaml.checked_config()
+        if name in self._slot_providers:
+            return self._slot_providers[name]
         if name == CORE_SLOT:
             if self.context_cache is None or not policy_name:
                 return CoreSlotProvider(repository, keep)
@@ -2500,6 +2724,31 @@ class Runtime:
         if name == CURRENT_SLOT:
             ttl_days = self.options(vault_yaml=vault_yaml).current_ttl_days
             return CurrentSlotProvider(Repository(root), keep, ttl_days=ttl_days)
+        if name == TASK_SLOT:
+            live_opts, _ = read_options_from_root(root)
+            task_cfg = (
+                live_opts.context_task
+                if live_opts.context_task is not None
+                else self.options(vault_yaml=vault_yaml).context_task
+            )
+            if task_cfg is None:
+                raise ValueError("unknown slot")
+            effective_clearance = REMOTE_CLEARANCE if self.clearance is None else self.clearance
+            task_kwargs: dict[str, Any] = {
+                "view_file": task_cfg.view_file,
+                "max_items": task_cfg.max_items,
+                "privacy": task_cfg.privacy,
+                "clearance": effective_clearance,
+                "base_dir": root,
+            }
+            if "max_items_cap" in TaskSlotProvider.__dataclass_fields__:
+                task_kwargs["max_items_cap"] = MAX_METERING_SLOT_IDS
+            return TaskSlotProvider(**task_kwargs)
+        if name == RECALL_SLOT:
+            opts = self.options(vault_yaml=vault_yaml)
+            if not (opts.context_extended and opts.context_recall):
+                raise ValueError("unknown slot")
+            return RecallSlotProvider(recall_feed(self, Repository(root), app=app))
         raise ValueError("unknown slot")
 
     def context_pack(
@@ -2512,33 +2761,28 @@ class Runtime:
         slots: Sequence[str] = DEFAULT_SLOTS,
         app: str = "",
         vault_yaml: VaultYamlSnapshot | None = None,
+        slot_budgets: Mapping[str, int] | None = None,
+        query: str | None = None,
     ) -> ContextPack:
-        """The ``memory_context`` v2 pack for the caller's open vault.
-
-        ``repository`` is the caller's per-call ``Repository`` (never one opened
-        from ``self.root``). ``policy_name`` is ``compat_fts`` or ``strict``;
-        anything else raises ``ValueError`` before the vault is read, and so
-        does an unknown slot name. ``slots`` (default ``("core",)``) are built
-        in parallel and returned in this order; each has its deadline in
-        ``context_slot_timeouts``, and one that raises, misses it or is still
-        busy from an earlier call is returned ``degraded`` (the rest are not
-        affected). The default ``("core",)`` alone runs inline with C1's error
-        behaviour: a vault error raises. ``app`` is the calling app, for ``handoff``.
-        ``current`` is known only while ``context_current_enabled()``.
-        """
+        """The ``memory_context`` v2 pack for the caller's open vault."""
 
         if policy_name not in RECALL_POLICIES:
             raise ValueError("unknown policy")
         names = tuple(slots)
-        if not names or any(name not in (*SLOT_NAMES, CURRENT_SLOT) for name in names):
+        statically_known = (*SLOT_NAMES, CURRENT_SLOT, *self.optional_slot_specs)
+        if not names or any(name not in statically_known for name in names):
             raise ValueError("unknown slot")
         vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
         moment = now if now is not None else datetime.now(UTC)
         keep = self.context_keep(
             policy_name, now=moment, repository=repository, vault_yaml=vault_yaml,
         )
-        if CURRENT_SLOT in names and not self.options(vault_yaml=vault_yaml).context_current:
-            raise ValueError("unknown slot")
+        if not set(names) <= set(SLOT_NAMES):
+            # ``current`` (U6) and the ADR-engine-02 optional slots exist only
+            # while the vault enables them.
+            known = self.context_slot_names(vault_yaml=vault_yaml)
+            if any(name not in known for name in names):
+                raise ValueError("unknown slot")
         providers = [
             self.context_slot_provider(
                 name, repository, keep=keep, app=app, policy_name=policy_name,
@@ -2546,13 +2790,25 @@ class Runtime:
             )
             for name in names
         ]
-        request = SlotRequest(limit_tokens=int(limit_tokens), policy=policy_name, now=moment)
+        request = SlotRequest(
+            limit_tokens=int(limit_tokens), policy=policy_name, now=moment, query=query
+        )
         if names == DEFAULT_SLOTS:
             # The default request keeps C1's semantics exactly: core runs in the
             # caller's thread and a vault error (a pending transaction, say)
             # propagates as the tool error it always was, never a degraded slot.
             core = providers[0]
-            slot = core.build_raw(request) if isinstance(core, CoreSlotProvider) else None
+            core_request = (
+                SlotRequest(
+                    limit_tokens=slot_budgets[CORE_SLOT],
+                    policy=policy_name,
+                    now=moment,
+                    query=query,
+                )
+                if slot_budgets is not None and CORE_SLOT in slot_budgets
+                else request
+            )
+            slot = core.build_raw(core_request) if isinstance(core, CoreSlotProvider) else None
             if slot is not None:
                 return ContextPack.build((slot,), policy=policy_name, generated_at=moment)
         return assemble_pack(
@@ -2561,7 +2817,738 @@ class Runtime:
             timeouts=self.context_slot_timeouts,
             default_timeout=max(self.context_slot_timeouts.values(), default=3.0),
             inflight=self.context_inflight,
+            slot_budgets=slot_budgets,
         )
+
+    def _context_scope_hash(self) -> str:
+        """Opaque hash binding metering history rows to the caller's authorization scope."""
+
+        payload = {
+            "tenant": self.tenant,
+            "allowed_sources": sorted(set(self.allowed_sources)),
+            "clearance": None if self.clearance is None else sorted(self.clearance),
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _task_item_visible(
+        self,
+        task_id: str,
+        *,
+        clearance: frozenset[str] | None,
+        vault_root: Path | None = None,
+    ) -> bool:
+        """Check ``task:<id>`` visibility live against ``runtime.context.task.privacy``."""
+
+        kind, _ = classify_context_item_id(task_id)
+        if kind != "task":
+            return False
+        root = self.root if vault_root is None else vault_root
+        live_opts, _ = read_options_from_root(root)
+        task_cfg = live_opts.context_task
+        if task_cfg is None:
+            return False
+        return admits(clearance, task_cfg.privacy)
+
+    def _item_report_visible(
+        self, item_id: str, *, vault_root: Path | None = None
+    ) -> bool:
+        """Re-verify current visibility for a non-memory item id reported via ``memory_used``."""
+
+        if item_id.startswith("task:"):
+            effective_clearance = REMOTE_CLEARANCE if self.clearance is None else self.clearance
+            return self._task_item_visible(
+                item_id, clearance=effective_clearance, vault_root=vault_root
+            )
+        return True
+
+    def context_usage_item_visible(
+        self, repository: Repository | None = None
+    ) -> Callable[[str], bool]:
+        """Read-only visibility predicate using ONLY shared ``auth_meta`` & task privacy rules.
+
+        - Memory ids (``MEMORY_ID_RULE`` / ``mem:<id>``): re-verified via the unbuffered
+          ``auth_meta`` reader without reading body bytes or retaining ``title``.
+        - ``task:<id>`` items: re-verified against ``runtime.context.task.privacy`` using
+          this caller's clearance (local operator for CLI ``eval context-usage``).
+        - Other external refs (e.g. ``kh:...``): preserved as-is.
+        """
+
+        vault_root = repository.root if repository is not None else self.root
+        legacy = self.legacy_privacy() if repository is None else vault_legacy_privacy(vault_root)
+        tenant = self.tenant
+        allowed_sources = self.allowed_sources
+        clearance = self.clearance
+        # r22 I2: the summary counts what default ``memfw search`` shows: current
+        # entries only (no superseded/expired), and with FTS catalog admission on,
+        # no catalog-tombstoned memory. An unreadable catalog cannot confirm any
+        # memory id, so all are omitted (fail closed). r23 N1: closing shares this
+        # catalog verdict through the same helper.
+        catalog_excluded = self._catalog_memory_exclusion()
+
+        def _check(item_id: str) -> bool:
+            kind, target = classify_context_item_id(item_id)
+            if kind == "mem":
+                if catalog_excluded(target):
+                    return False
+                meta = read_vault_memory_auth_meta(vault_root, target)
+                if meta is None:
+                    return False
+                return is_memory_auth_visible(
+                    meta,
+                    tenant=tenant,
+                    allowed_sources=allowed_sources,
+                    clearance=clearance,
+                    legacy_privacy=legacy,
+                    policy_name="compat_fts",
+                    exclude_change_events=True,
+                    require_current=True,
+                )
+            if kind == "task":
+                return self._task_item_visible(
+                    target, clearance=clearance, vault_root=vault_root
+                )
+            if kind == "external":
+                return True
+            return False
+
+        return _check
+
+    @staticmethod
+    def _catalog_memory_exclusion() -> Callable[[str], bool]:
+        """One read-only catalog verdict for memory ids: ``excluded(memory_id)``.
+
+        Shared by the CLI usage summary and both closing phases (r22 I2, r23 N1)
+        so they agree with ``memfw search`` under one catalog context: the same
+        switch (``MEMFW_CATALOG_ADMIT_FTS``) and tombstone read as
+        ``search_vault``. Admission off -> nothing excluded (behaviour unchanged).
+        A catalog that cannot be read confirms nothing -> every memory id is
+        excluded (fail closed). The tombstones are read once per call; the
+        caller calls it once per phase.
+        """
+
+        from memfw.index.readonly import catalog_tombstoned_refs
+
+        try:
+            tombstoned = catalog_tombstoned_refs(strict_readonly=True)
+        except Exception:  # noqa: BLE001 - unconfirmable -> omit memory ids
+            return lambda _memory_id: True
+        if tombstoned is None:
+            return lambda _memory_id: False
+        refs = tombstoned
+        return lambda memory_id: f"mem:{memory_id}" in refs
+
+    def _memory_id_visible_for_closing(
+        self,
+        vault_root: Path,
+        memory_id: str,
+        *,
+        policy_name: str,
+        now: datetime,
+        legacy_privacy: str,
+        lifecycle: Lifecycle | None,
+        clearance: frozenset[str] | None,
+        cache: dict[str, bool],
+        catalog_excluded: Callable[[str], bool],
+    ) -> bool:
+        cached = cache.get(memory_id)
+        if cached is not None:
+            return cached
+        if catalog_excluded(memory_id):
+            cache[memory_id] = False
+            return False
+        meta = read_vault_memory_auth_meta(vault_root, memory_id)
+        visible = (
+            meta is not None
+            and is_memory_auth_visible(
+                meta,
+                tenant=self.tenant,
+                allowed_sources=self.allowed_sources,
+                clearance=clearance,
+                legacy_privacy=legacy_privacy,
+                policy_name=policy_name,
+                now=now,
+                lifecycle=lifecycle,
+                exclude_change_events=True,
+            )
+        )
+        cache[memory_id] = visible
+        return visible
+
+    def _reverify_history_ids(
+        self,
+        repository: Repository,
+        item_ids: Sequence[str],
+        *,
+        policy_name: str,
+        now: datetime,
+        legacy_privacy: str,
+        lifecycle: Lifecycle | None,
+        clearance: frozenset[str] | None,
+        cache: dict[str, bool],
+        catalog_excluded: Callable[[str], bool],
+        invisible_mem_ids: set[str],
+        invisible_task_ids: set[str],
+        limit: int | None = None,
+    ) -> tuple[str, ...]:
+        """Re-verify historical ids against the current caller's vault scope and policy."""
+
+        kept: list[str] = []
+        seen: set[str] = set()
+        for item_id in item_ids:
+            if limit is not None and len(kept) >= limit:
+                break
+            if type(item_id) is not str or item_id in seen:
+                continue
+            kind, target = classify_context_item_id(item_id)
+            if kind == "mem":
+                if not self._memory_id_visible_for_closing(
+                    repository.root,
+                    target,
+                    policy_name=policy_name,
+                    now=now,
+                    legacy_privacy=legacy_privacy,
+                    lifecycle=lifecycle,
+                    clearance=clearance,
+                    cache=cache,
+                    catalog_excluded=catalog_excluded,
+                ):
+                    invisible_mem_ids.add(target)
+                    continue
+                seen.add(item_id)
+                kept.append(item_id)
+            elif kind == "task":
+                if not self._task_item_visible(
+                    target, clearance=clearance, vault_root=repository.root
+                ):
+                    invisible_task_ids.add(target)
+                    continue
+                seen.add(item_id)
+                kept.append(item_id)
+            elif kind == "external":
+                seen.add(item_id)
+                kept.append(item_id)
+        return tuple(kept)
+
+    @staticmethod
+    def _kwarg_supported(target: Any, name: str) -> bool:
+        """Return True if ``target`` accepts keyword argument ``name`` or ``**kwargs``."""
+
+        try:
+            params = inspect.signature(target).parameters
+        except (TypeError, ValueError):
+            return False
+        return name in params or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+
+    def _record_metering_drop(self) -> None:
+        with self._metering_lock:
+            self._context_metering_dropped += 1
+        sys.stderr.write("context_metering_dropped\n")
+        sys.stderr.flush()
+
+    def _run_context_metering(
+        self,
+        write_op_factory: Callable[..., None],
+        *,
+        timeout_s: float | None = None,
+        deadline: float | None = None,
+    ) -> None:
+        """Run one context metering write within ONE bounded budget (default 50 ms).
+
+        ``deadline`` is a ``time.monotonic()`` instant set at the metering entry
+        (r22 I1); without one the budget starts here. Thread start, the wait for
+        the worker and the pre-commit cancel all share what is left of it: the
+        wait after ``start()`` is only the remainder, never a fresh budget.
+
+        Coordinates commit/drop atomically via ``(cancel, commit_tx)`` so a write
+        that times out can never commit late after ``context_metering_dropped``
+        has been recorded. A COMMIT that already started is not waited for and
+        still lands (D19). Non-timeout failures are swallowed silently without
+        changing the response.
+        """
+
+        from memfw.usage import UsageStoreTimeoutError
+
+        if deadline is None:
+            raw_timeout = self.context_metering_timeout_s if timeout_s is None else timeout_s
+            deadline = time.monotonic() + max(0.001, float(raw_timeout))
+        done = threading.Event()
+        cancel = threading.Event()
+        state_lock = threading.Lock()
+        decision: list[str | None] = [None]
+        timed_out = [False]
+
+        def commit_tx(do_commit: Callable[[], None]) -> bool:
+            with state_lock:
+                if decision[0] is not None or cancel.is_set():
+                    return False
+                # Atomically claim the commit gate BEFORE releasing state_lock so
+                # the main response thread never blocks on an already-started COMMIT
+                # (L3 Round-21 Ruling 1 / D19-R3).
+                decision[0] = "committing"
+            try:
+                do_commit()
+            except BaseException:
+                with state_lock:
+                    if decision[0] == "committing":
+                        decision[0] = None
+                raise
+            with state_lock:
+                decision[0] = "committed"
+            return True
+
+        try:
+            params = list(inspect.signature(write_op_factory).parameters.values())
+            positional = [
+                p
+                for p in params
+                if p.kind
+                in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            accepts_two = len(positional) >= 2 or any(
+                p.kind is inspect.Parameter.VAR_POSITIONAL for p in params
+            )
+        except (TypeError, ValueError):
+            accepts_two = False
+
+        def runner() -> None:
+            try:
+                if accepts_two:
+                    write_op_factory(cancel, commit_tx)
+                else:
+                    write_op_factory()
+            except UsageStoreTimeoutError:
+                timed_out[0] = True
+            except Exception:  # noqa: BLE001 - best effort; metering failure never changes response
+                pass
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=runner, name="memfw-context-metering", daemon=True)
+        try:
+            worker.start()
+        except Exception:  # noqa: BLE001 - thread exhaustion drops silently
+            return
+        remaining = deadline - time.monotonic()
+        finished = done.is_set() if remaining <= 0 else done.wait(remaining)
+        should_drop = False
+        with state_lock:
+            if decision[0] is None and (not finished or timed_out[0]):
+                decision[0] = "dropped"
+                cancel.set()
+                should_drop = True
+        if should_drop:
+            self._record_metering_drop()
+
+    def _record_context_metering(
+        self,
+        repository: Repository,
+        *,
+        pack: ContextPack,
+        limit_tokens: int,
+        slot_budgets: Mapping[str, int] | None,
+        phase: str | None,
+        session_ref: str | None,
+        app: str,
+        at: datetime,
+        vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> None:
+        if not self.context_metering_enabled(vault_yaml=vault_yaml):
+            return
+        # r22 I1: the one metering budget starts at this entry.
+        max_wait = max(0.001, float(self.context_metering_timeout_s))
+        deadline = time.monotonic() + max_wait
+        try:
+            sink = self.usage_sink(repository, vault_yaml=vault_yaml)
+            record_fn = getattr(sink, "record_context_assembly", None)
+            if not callable(record_fn):
+                return
+            slot_rows: list[tuple[str, int, int, str, int, tuple[str, ...]]] = []
+            for slot in pack.slots:
+                budget = (
+                    slot_budgets[slot.name]
+                    if slot_budgets is not None and slot.name in slot_budgets
+                    else int(limit_tokens)
+                )
+                entry_ids = tuple(entry.id for entry in slot.entries)[:MAX_METERING_SLOT_IDS]
+                slot_rows.append(
+                    (
+                        slot.name,
+                        slot.used_tokens_est,
+                        slot.overflow,
+                        slot.degraded or "",
+                        budget,
+                        entry_ids,
+                    )
+                )
+            base_kwargs: dict[str, Any] = {
+                "at": at,
+                "app": signal_app(app),
+                "session_ref": session_ref or "",
+                "phase": phase or "",
+                "pack_version": pack.pack_version,
+                "call_id": uuid.uuid4().hex,
+                "slots": slot_rows,
+            }
+            if self._kwarg_supported(record_fn, "scope_hash"):
+                base_kwargs["scope_hash"] = self._context_scope_hash()
+            supports_timeout = self._kwarg_supported(record_fn, "timeout")
+            supports_cancel = self._kwarg_supported(record_fn, "cancel")
+            supports_commit_tx = self._kwarg_supported(record_fn, "commit_tx")
+
+            def _write_op(
+                cancel: threading.Event,
+                commit_tx: Callable[[Callable[[], None]], bool],
+            ) -> None:
+                kwargs = dict(base_kwargs)
+                if supports_timeout:
+                    kwargs["timeout"] = _store_timeout(deadline)
+                if supports_cancel:
+                    kwargs["cancel"] = cancel
+                if supports_commit_tx:
+                    kwargs["commit_tx"] = commit_tx
+                record_fn(**kwargs)
+
+            self._run_context_metering(_write_op, deadline=deadline)
+        except Exception:  # noqa: BLE001 - best effort; metering failure never changes response
+            pass
+
+    def context_closing(
+        self,
+        repository: Repository,
+        *,
+        session_ref: str | None,
+        app: str,
+        now: datetime,
+        policy_name: str = "compat_fts",
+    ) -> dict[str, Any]:
+        """Build the advisory ``phase="closing"`` writeback response (never writes vault)."""
+
+        closing_slot_timeout = float(
+            self.context_slot_timeouts.get("closing", self.closing_read_timeout_s)
+        )
+        read_timeout = max(0.001, min(float(self.closing_read_timeout_s), closing_slot_timeout))
+        read_deadline = time.monotonic() + read_timeout
+        normalized_app = signal_app(app)
+        scope_hash = self._context_scope_hash()
+        if policy_name not in RECALL_POLICIES:
+            raise ValueError("unknown policy")
+        closing_legacy_privacy = vault_legacy_privacy(repository.root)
+        closing_lifecycle = (
+            self.configured_lifecycle(repository) if policy_name == "strict" else None
+        )
+        closing_clearance = REMOTE_CLEARANCE if self.clearance is None else self.clearance
+        closing_cache: dict[str, bool] = {}
+        invisible_mem_ids: set[str] = set()
+        invisible_task_ids: set[str] = set()
+        cited_ids: tuple[str, ...] = ()
+        used_ids: tuple[str, ...] = ()
+        cited_basis = "unavailable"
+        if self.context_metering_enabled() and session_ref:
+            try:
+                sink = self.usage_sink(repository)
+                returned_fn = getattr(sink, "returned_item_ids", None)
+                used_fn = getattr(sink, "session_used_ids", None)
+                if callable(returned_fn) and callable(used_fn):
+                    # Correlate history strictly by (session_ref, app, now); do not
+                    # filter SQL by scope_hash so narrowing clearance or sources
+                    # retains still-visible memories. History reads have their own
+                    # monotonic deadline (min(CLOSING_READ_TIMEOUT_S, closing slot
+                    # timeout)), independent of vault re-verification and the 50 ms
+                    # metering write budget.
+                    remaining = read_deadline - time.monotonic()
+                    if remaining > 0:
+                        ret_supports_timeout = self._kwarg_supported(returned_fn, "timeout")
+                        used_supports_timeout = self._kwarg_supported(used_fn, "timeout")
+                        read_done = threading.Event()
+                        read_result: list[tuple[tuple[str, ...], tuple[str, ...]] | None] = [None]
+
+                        def _read_history() -> None:
+                            try:
+                                r_rem = read_deadline - time.monotonic()
+                                if r_rem <= 0:
+                                    return
+                                ret_kwargs: dict[str, Any] = {
+                                    "session_ref": session_ref,
+                                    "app": normalized_app,
+                                    "now": now,
+                                }
+                                if ret_supports_timeout:
+                                    ret_kwargs["timeout"] = max(0.001, r_rem)
+                                raw_cited = tuple(returned_fn(**ret_kwargs))
+
+                                u_rem = read_deadline - time.monotonic()
+                                if u_rem <= 0:
+                                    return
+                                used_kwargs: dict[str, Any] = {
+                                    "session_ref": session_ref,
+                                    "app": normalized_app,
+                                    "now": now,
+                                }
+                                if used_supports_timeout:
+                                    used_kwargs["timeout"] = max(0.001, u_rem)
+                                raw_used = tuple(used_fn(**used_kwargs))
+                                read_result[0] = (raw_cited, raw_used)
+                            except Exception:  # noqa: BLE001 - unreadable/timed-out usage store
+                                pass
+                            finally:
+                                read_done.set()
+
+                        reader = threading.Thread(
+                            target=_read_history,
+                            name="memfw-context-closing-read",
+                            daemon=True,
+                        )
+                        reader.start()
+                        if read_done.wait(max(0.001, remaining)) and read_result[0] is not None:
+                            raw_cited, raw_used = read_result[0]
+                            # r23 N1: the history phase reads the catalog verdict once.
+                            history_catalog_excluded = self._catalog_memory_exclusion()
+                            cited_ids = self._reverify_history_ids(
+                                repository,
+                                raw_cited,
+                                policy_name=policy_name,
+                                now=now,
+                                legacy_privacy=closing_legacy_privacy,
+                                lifecycle=closing_lifecycle,
+                                clearance=closing_clearance,
+                                cache=closing_cache,
+                                catalog_excluded=history_catalog_excluded,
+                                invisible_mem_ids=invisible_mem_ids,
+                                invisible_task_ids=invisible_task_ids,
+                                limit=MAX_CLOSING_CITED_IDS,
+                            )
+                            used_ids = self._reverify_history_ids(
+                                repository,
+                                raw_used,
+                                policy_name=policy_name,
+                                now=now,
+                                legacy_privacy=closing_legacy_privacy,
+                                lifecycle=closing_lifecycle,
+                                clearance=closing_clearance,
+                                cache=closing_cache,
+                                catalog_excluded=history_catalog_excluded,
+                                invisible_mem_ids=invisible_mem_ids,
+                                invisible_task_ids=invisible_task_ids,
+                            )
+                            cited_basis = "metering"
+            except Exception:  # noqa: BLE001 - unreadable usage store degrades cleanly
+                cited_ids = ()
+                used_ids = ()
+                cited_basis = "unavailable"
+
+        ctx = WritebackContext(
+            session_ref=session_ref,
+            app=normalized_app,
+            cited_ids=cited_ids,
+            used_ids=used_ids,
+            cited_basis=cited_basis,
+            now=now,
+        )
+        raw_writeback = build_writeback(ctx, self.writeback_generators)
+        # r22 C1: the output phase re-confirms every id AFTER the generator
+        # returned. Authorization metadata and policy state (legacy privacy
+        # default, strict lifecycle) are read again and cached only inside this
+        # phase; the history-phase cache is never reused here, so an id revoked or
+        # deleted while the generator ran cannot reach the response.
+        output_cache: dict[str, bool] = {}
+        output_legacy_privacy = vault_legacy_privacy(repository.root)
+        output_lifecycle = (
+            self.configured_lifecycle(repository) if policy_name == "strict" else None
+        )
+        # r23 N1: the output phase re-reads the catalog verdict the summary and
+        # search use, so a catalog-deleted memory never reaches the response.
+        output_catalog_excluded = self._catalog_memory_exclusion()
+        writeback = verify_writeback_outer(
+            raw_writeback,
+            vault_root=repository.root,
+            memory_visible=lambda mid: self._memory_id_visible_for_closing(
+                repository.root,
+                mid,
+                policy_name=policy_name,
+                now=now,
+                legacy_privacy=output_legacy_privacy,
+                lifecycle=output_lifecycle,
+                clearance=closing_clearance,
+                cache=output_cache,
+                catalog_excluded=output_catalog_excluded,
+            ),
+            task_visible=lambda tid: self._task_item_visible(
+                tid, clearance=closing_clearance, vault_root=repository.root
+            ),
+            invisible_mem_ids=invisible_mem_ids,
+            invisible_task_ids=invisible_task_ids,
+            max_cited_ids=MAX_CLOSING_CITED_IDS,
+        )
+        if self.context_metering_enabled():
+            # r22 I1: the one metering budget starts at this entry.
+            closing_deadline = time.monotonic() + max(0.001, float(self.context_metering_timeout_s))
+            try:
+                sink = self.usage_sink(repository)
+                record_closing = getattr(sink, "record_context_closing", None)
+                if callable(record_closing):
+                    closing_kwargs: dict[str, Any] = {
+                        "at": now,
+                        "app": normalized_app,
+                        "session_ref": session_ref or "",
+                        "call_id": uuid.uuid4().hex,
+                        "cited_count": len(writeback["cited_ids"]),
+                        "suggestion_count": len(writeback["suggestions"]),
+                    }
+                    if self._kwarg_supported(record_closing, "scope_hash"):
+                        closing_kwargs["scope_hash"] = scope_hash
+                    closing_supports_timeout = self._kwarg_supported(record_closing, "timeout")
+                    supports_cancel = self._kwarg_supported(record_closing, "cancel")
+                    supports_commit_tx = self._kwarg_supported(record_closing, "commit_tx")
+
+                    def _write_closing(
+                        cancel: threading.Event,
+                        commit_tx: Callable[[Callable[[], None]], bool],
+                    ) -> None:
+                        kwargs = dict(closing_kwargs)
+                        if closing_supports_timeout:
+                            kwargs["timeout"] = _store_timeout(closing_deadline)
+                        if supports_cancel:
+                            kwargs["cancel"] = cancel
+                        if supports_commit_tx:
+                            kwargs["commit_tx"] = commit_tx
+                        record_closing(**kwargs)
+
+                    self._run_context_metering(_write_closing, deadline=closing_deadline)
+            except Exception:  # noqa: BLE001 - best effort; never alters closing response
+                pass
+        return {
+            "v": 2,
+            "phase": "closing",
+            "generated_at": now.isoformat(),
+            "writeback": writeback,
+        }
+
+    def memory_context(
+        self,
+        limit_tokens: int = 2000,
+        *,
+        v: Any = 1,
+        policy: Any = "compat_fts",
+        slots: Any = None,
+        if_version: Any = None,
+        slot_budgets: Any = None,
+        phase: Any = None,
+        query: Any = None,
+        session_ref: Any = None,
+        app: str = "",
+        now: datetime | None = None,
+        repository_factory: Callable[[], Repository] | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> dict[str, Any]:
+        """Full ``memory_context`` entrypoint: validate first, then open vault and assemble.
+
+        ``vault_yaml`` (0.8.1 fix A) is the request's one ``vault.yaml``
+        snapshot; without it one is read lazily, at most once. With
+        ``runtime.context.extended`` off the request is validated by the 0.8.1
+        validators in the 0.8.1 order (the four ADR-engine-02 parameters are
+        ignored), so the closed state answers exactly as 0.8.1.
+        """
+
+        @cache
+        def request_snapshot() -> VaultYamlSnapshot:
+            return self.vault_yaml_snapshot() if vault_yaml is None else vault_yaml
+
+        extended = self.context_extended_enabled(vault_yaml=request_snapshot())
+        if not extended:
+            version, policy_name = self.context_request(v, policy)
+            names = self.context_slots_request(version, slots, read_snapshot=request_snapshot)
+            expected = self.context_if_version_request(version, if_version)
+            checked = ValidatedContextRequest(
+                version=version,
+                policy_name=policy_name,
+                slots=names,
+                if_version=expected,
+                slot_budgets=None,
+                phase=None,
+                query=None,
+                session_ref=None,
+            )
+        else:
+            known = self.context_slot_names(vault_yaml=request_snapshot())
+            checked = validate_context_call(
+                v=v,
+                policy=policy,
+                slots=slots,
+                if_version=if_version,
+                slot_budgets=slot_budgets,
+                phase=phase,
+                query=query,
+                session_ref=session_ref,
+                extended=extended,
+                known_slots=known,
+                optional_slot_specs=self.optional_slot_specs,
+            )
+        snapshot = request_snapshot()
+        repository = (
+            repository_factory()
+            if repository_factory is not None
+            else self.open_repository(vault_yaml=snapshot)
+        )
+        if checked.version == 1:
+            return self.context_v1(repository, limit_tokens=limit_tokens, vault_yaml=snapshot)
+        moment = now if now is not None else datetime.now(UTC)
+        metering_now = now if now is not None else self.usage_clock()
+        if checked.phase == "closing":
+            return self.context_closing(
+                repository,
+                session_ref=checked.session_ref,
+                app=app,
+                now=metering_now,
+                policy_name=checked.policy_name,
+            )
+        pack = self.context_pack(
+            repository,
+            policy_name=checked.policy_name,
+            limit_tokens=int(limit_tokens),
+            now=moment,
+            slots=checked.slots,
+            app=app,
+            slot_budgets=checked.slot_budgets,
+            query=checked.query,
+            vault_yaml=snapshot,
+        )
+        self._record_context_metering(
+            repository,
+            pack=pack,
+            limit_tokens=int(limit_tokens),
+            slot_budgets=checked.slot_budgets,
+            phase=checked.phase,
+            session_ref=checked.session_ref,
+            app=app,
+            at=metering_now,
+            vault_yaml=snapshot,
+        )
+        if checked.if_version is not None and pack.pack_version == checked.if_version:
+            payload: dict[str, Any] = {
+                "v": 2,
+                "limit_tokens": limit_tokens,
+                "pack_version": pack.pack_version,
+                "policy": pack.policy,
+                "generated_at": pack.generated_at.isoformat(),
+                "unchanged": True,
+            }
+            if checked.phase is not None:
+                payload["phase"] = checked.phase
+            if checked.slot_budgets is not None:
+                payload["slot_budgets"] = dict(checked.slot_budgets)
+            return payload
+        payload = {"v": 2, "limit_tokens": limit_tokens, **pack.as_dict()}
+        if checked.if_version is not None:
+            payload["unchanged"] = False
+        if checked.phase is not None:
+            payload["phase"] = checked.phase
+        if checked.slot_budgets is not None:
+            payload["slot_budgets"] = dict(checked.slot_budgets)
+        payload["retrieval_health"] = self.context_health(payload)
+        return payload
 
 
 def _context_cache(value: ContextCache | bool | None) -> ContextCache | None:
@@ -2589,6 +3576,7 @@ def _with_open_question_labels(
     now: datetime,
     keep: Callable[[MemoryDocument], bool] | None = None,
     lifecycle: Lifecycle | None = None,
+    strict_readonly: bool = False,
 ) -> RecallResult:
     """``result`` with each hit's open-question labels appended to its ``labels``."""
 
@@ -2605,6 +3593,7 @@ def _with_open_question_labels(
         now=now,
         keep=keep,
         lifecycle=lifecycle,
+        strict_readonly=strict_readonly,
     )
     if not extra:
         return result
@@ -2613,6 +3602,12 @@ def _with_open_question_labels(
         for hit in result.hits
     )
     return replace(result, hits=hits)
+
+
+def _store_timeout(deadline: float) -> float:
+    """SQLite busy timeout for a metering write: at most 40 ms, never past ``deadline``."""
+
+    return max(0.001, min(0.04, deadline - time.monotonic()))
 
 
 def build_runtime(
@@ -2636,6 +3631,9 @@ def build_runtime(
     write_gate_hook: WriteGateHook | None = None,
     source_app: str | None = None,
     fts_term_fallback: str | None = None,
+    optional_slot_specs: Mapping[str, OptionalSlotSpec] | None = None,
+    slot_providers: Mapping[str, ContextSlotProvider] | None = None,
+    writeback_generators: Mapping[str, WritebackGenerator] | None = None,
 ) -> Runtime:
     """The default assembly: today's behaviour unless a switch is set.
 
@@ -2668,6 +3666,9 @@ def build_runtime(
         write_gate_hook=write_gate_hook,
         source_app=source_app,
         fts_term_fallback=fts_term_fallback,
+        optional_slot_specs=optional_slot_specs,
+        slot_providers=slot_providers,
+        writeback_generators=writeback_generators,
     )
 
 

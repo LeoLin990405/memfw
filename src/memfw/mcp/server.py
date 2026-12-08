@@ -314,6 +314,10 @@ class Gateway(
                 policy=args.get("policy"),
                 slots=args.get("slots"),
                 if_version=args.get("if_version"),
+                slot_budgets=args.get("slot_budgets"),
+                phase=args.get("phase"),
+                query=args.get("query"),
+                session_ref=args.get("session_ref"),
             ),
             "memory_status": lambda _args: self.status(),
             "dream_run": lambda args: self.dream_run(

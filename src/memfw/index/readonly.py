@@ -188,9 +188,25 @@ def internal_error() -> ServiceError:
 # ---------------------------------------------------------------------------
 
 
-def _connect_index(root: Path) -> sqlite3.Connection:
+def _has_active_sqlite_sidecar(path: Path) -> bool:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _connect_index(root: Path, *, immutable: bool = False) -> sqlite3.Connection:
     path = root / "index.sqlite3"
-    uri = f"file:{quote(str(path), safe='/')}?mode=ro"
+    if immutable:
+        if path.is_symlink() or not path.is_file() or _has_active_sqlite_sidecar(path):
+            raise FileNotFoundError(path)
+        uri = f"{path.resolve().as_uri()}?mode=ro&immutable=1"
+    else:
+        uri = f"file:{quote(str(path), safe='/')}?mode=ro"
     connection = sqlite3.connect(uri, uri=True, timeout=5)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA query_only=ON")
@@ -744,13 +760,31 @@ def _catalog_admission_enabled() -> bool:
     return os.environ.get("MEMFW_CATALOG_ADMIT_FTS") == "1"
 
 
-def _load_catalog_tombstones() -> dict[str, Any]:
+def _load_catalog_tombstones(*, strict_readonly: bool = False) -> dict[str, Any]:
     database = os.environ.get("MEMFW_CATALOG_DB")
     if not database:
         return {}
     from ..core.catalog_admit import active_tombstones
 
-    return active_tombstones(database)
+    return (
+        active_tombstones(database, strict_readonly=True)
+        if strict_readonly
+        else active_tombstones(database)
+    )
+
+
+def catalog_tombstoned_refs(*, strict_readonly: bool = True) -> frozenset[str] | None:
+    """Refs FTS catalog admission rejects as tombstoned; ``None`` when admission is off.
+
+    The same switch (``MEMFW_CATALOG_ADMIT_FTS``) and the same tombstone read as
+    ``search_vault`` (r22 I2), so the CLI usage summary reaches the verdict
+    search reaches. Any read or validation error propagates: the caller cannot
+    confirm visibility and must omit memory ids (fail closed).
+    """
+
+    if not _catalog_admission_enabled():
+        return None
+    return frozenset(_load_catalog_tombstones(strict_readonly=strict_readonly))
 
 
 def _catalog_admit_document(
@@ -1708,6 +1742,7 @@ def search_vault(
     cjk_short_include_history: bool | None = None,
     include_change_events: bool = False,
     vault_yaml: VaultYamlSnapshot | Mapping[str, Any] | None = None,
+    immutable: bool = False,
 ) -> dict[str, Any]:
     """FTS search over the vault index; Markdown decides tenant and privacy.
 
@@ -1775,14 +1810,24 @@ def search_vault(
             raise ServiceError(500, "config_error", code="config_error")
         config = vault_yaml.config
         has_vault = vault_yaml.generation is not None
-    if not has_vault or not (base / "index.sqlite3").is_file():
+    index_path = base / "index.sqlite3"
+    if not has_vault:
+        raise internal_error()
+    if immutable:
+        if (
+            index_path.is_symlink()
+            or not index_path.is_file()
+            or _has_active_sqlite_sidecar(index_path)
+        ):
+            raise FileNotFoundError(index_path)
+    elif not index_path.is_file():
         raise internal_error()
     legacy_privacy = str(read_path.legacy_default_from_config(config))
     catalog_enabled = _catalog_admission_enabled()
     tombstones: dict[str, Any] = {}
     if catalog_enabled:
         try:
-            tombstones = _load_catalog_tombstones()
+            tombstones = _load_catalog_tombstones(strict_readonly=immutable)
         except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError):
             return {
                 "contract": CONTRACT,
@@ -1832,7 +1877,9 @@ def search_vault(
             return None
         return payload
 
-    connection = _connect_index(base)
+    # Keep the 1-argument call shape when not immutable (0.8.1 callers and
+    # tests wrap ``_connect_index(base)``).
+    connection = _connect_index(base, immutable=True) if immutable else _connect_index(base)
     try:
         if not _index_is_current(connection):
             # Never an empty page that looks like "no match": the caller must

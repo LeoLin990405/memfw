@@ -929,7 +929,11 @@ def from_context_pack(payload: Mapping[str, Any]) -> dict[str, Any]:
     }
     reasons = _provider_reasons(
         {
-            name: ("unavailable" if code in ("unavailable", "not_found") else code)
+            name: (
+                "unavailable"
+                if code in ("unavailable", "not_found", "index_unavailable")
+                else code
+            )
             for name, code in status.items()
         },
         (),

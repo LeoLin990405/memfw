@@ -20,22 +20,26 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Final
 
 from memfw.core.errors import IntegrityError, MemfwError, NotFoundError
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
 from memfw.ports.context import (
+    ITEM_ATTR_STR_CHARS,
     ITEM_LABEL_CHARS,
     ITEM_MAX_REFS,
     ITEM_TEXT_CHARS,
+    RECALL_SLOT_TIMEOUT_S,
+    TASK_SLOT_TIMEOUT_S,
     ContextItem,
     ContextPack,
     ContextSlot,
     ContextSlotProvider,
     SlotRequest,
 )
-from memfw.ports.types import PATH_REF_RE
+from memfw.ports.types import PATH_REF_RE, check_name
 
 from .core import (
     CORE_SLOT,
@@ -50,12 +54,74 @@ from .current import CURRENT_SLOT
 HANDOFF_SLOT = "handoff"
 TOPICS_SLOT = "topics"
 META_SLOT = "meta"
+TASK_SLOT = "task"
+RECALL_SLOT = "recall"
+#: Valid values for the ``phase`` argument when ``runtime.context.extended`` is on.
+CONTEXT_PHASES: Final[tuple[str, ...]] = ("start", "query", "closing")
+#: Phases that assemble slots (``closing`` assembles no slots).
+VALID_SLOT_PHASES: Final[frozenset[str]] = frozenset({"start", "query"})
 #: Every slot ``memory_context`` knows, in the order ``resources/list`` shows them.
 SLOT_NAMES: tuple[str, ...] = (CORE_SLOT, HANDOFF_SLOT, TOPICS_SLOT)
 DEFAULT_SLOTS: tuple[str, ...] = (CORE_SLOT,)
+
+
+@dataclass(frozen=True, slots=True)
+class OptionalSlotSpec:
+    """Registration entry for an opt-in context slot (ADR-engine-02).
+
+    ``phases`` is a non-empty subset of ``("start", "query")``; ``timeout_s``
+    is the default slot deadline in seconds; ``enabled`` takes ``RuntimeOptions``
+    and returns whether this slot exists for the vault.
+    """
+
+    name: str
+    phases: tuple[str, ...]
+    timeout_s: float
+    enabled: Callable[[Any], bool]
+
+    def __post_init__(self) -> None:
+        check_name(self.name, what="slot name")
+        phases = tuple(self.phases)
+        object.__setattr__(self, "phases", phases)
+        if not phases or any(phase not in VALID_SLOT_PHASES for phase in phases):
+            raise ValueError("phases must be a non-empty subset of ('start', 'query')")
+        if (
+            isinstance(self.timeout_s, bool)
+            or not isinstance(self.timeout_s, (int, float))
+            or self.timeout_s <= 0
+        ):
+            raise ValueError("timeout_s must be a positive number")
+        if not callable(self.enabled):
+            raise TypeError("enabled must be callable")
+
+
+#: Read-only registry of optional slots whose enum entry, phase check and timeout
+#: are derived automatically. Follow-up changes (e.g. ``add-session-working-graph``)
+#: register new optional slots here.
+OPTIONAL_SLOT_SPECS: Final[Mapping[str, OptionalSlotSpec]] = MappingProxyType(
+    {
+        TASK_SLOT: OptionalSlotSpec(
+            name=TASK_SLOT,
+            phases=("start",),
+            timeout_s=TASK_SLOT_TIMEOUT_S,
+            enabled=lambda opts: getattr(opts, "context_task", None) is not None,
+        ),
+        RECALL_SLOT: OptionalSlotSpec(
+            name=RECALL_SLOT,
+            phases=("query",),
+            timeout_s=RECALL_SLOT_TIMEOUT_S,
+            enabled=lambda opts: bool(
+                getattr(opts, "context_extended", False)
+                and getattr(opts, "context_recall", False)
+            ),
+        ),
+    }
+)
+
 #: Slots that exist only when explicitly opted in (U6: ``runtime.context.current``,
-#: W1: ``meta``). Off, they are unknown exactly as before: not accepted, not listed.
-OPTIONAL_SLOTS: tuple[str, ...] = (CURRENT_SLOT, META_SLOT)
+#: W1: ``meta``, ADR-engine-02: ``OPTIONAL_SLOT_SPECS``). Off, they are unknown
+#: exactly as before: not accepted, not listed.
+OPTIONAL_SLOTS: tuple[str, ...] = (CURRENT_SLOT, META_SLOT, *OPTIONAL_SLOT_SPECS.keys())
 
 #: Reason codes of a degraded slot.
 DEGRADED_TIMEOUT = "timeout"
@@ -63,6 +129,7 @@ DEGRADED_ERROR = "error"
 DEGRADED_BUSY = "busy"
 DEGRADED_INVALID = "invalid"
 DEGRADED_UNAVAILABLE = "unavailable"
+DEGRADED_INDEX_UNAVAILABLE = "index_unavailable"
 #: The vault has a pending transaction (``memfw recover`` first).
 DEGRADED_PENDING_RECOVERY = "pending_recovery"
 #: Other vault errors (``memfw.core.errors``), by class.
@@ -174,13 +241,31 @@ class CoreSlotProvider:
         )
 
 
-def cut_items(name: str, items: Sequence[ContextItem], limit_tokens: int) -> ContextSlot:
+def truncate_attr_str(value: str, limit: int = ITEM_ATTR_STR_CHARS) -> str:
+    """Cap one string metadata value to ``limit`` chars (ellipsis when truncated)."""
+
+    if limit <= 0:
+        return ""
+    if len(value) <= limit:
+        return value
+    return value[: limit - 1] + "…"
+
+
+def cut_items(
+    name: str,
+    items: Sequence[ContextItem],
+    limit_tokens: int,
+    *,
+    max_items: int | None = None,
+) -> ContextSlot:
     """An item slot: whole items in order until the character budget runs out.
 
     An item is never cut part-way (its text is already short); each one that
     no longer fits, and every one after it, is overflow. An item's size is its
-    label plus its text. The budget is ``memory_context``'s own
-    (``limit_tokens * 4`` characters, at least 100).
+    label plus its text plus the lengths of string values in ``attrs``. The
+    budget is ``memory_context``'s own (``limit_tokens * 4`` characters, at
+    least 100). When ``max_items`` is given, items beyond that count are also
+    reported in ``truncated_ids`` / ``overflow``.
     """
 
     budget = limit_chars(limit_tokens)
@@ -188,8 +273,13 @@ def cut_items(name: str, items: Sequence[ContextItem], limit_tokens: int) -> Con
     truncated: list[str] = []
     used = 0
     for item in items:
-        size = len(item.label) + len(item.text)
-        if truncated or used + size > budget:
+        attrs_size = sum(len(value) for value in item.attrs.values() if isinstance(value, str))
+        size = len(item.label) + len(item.text) + attrs_size
+        if (
+            truncated
+            or (max_items is not None and len(carried) >= max_items)
+            or used + size > budget
+        ):
             truncated.append(item.id)
             continue
         carried.append(item)
@@ -379,6 +469,15 @@ class SlotInflight:
             return self._running.get(name, 0)
 
 
+@dataclass(frozen=True, slots=True)
+class _SlotOutcome:
+    """Typed worker outcome separating a valid ``ContextSlot`` from a degraded reason."""
+
+    slot: ContextSlot | None = None
+    degraded: str | None = None
+    completed_at: float = 0.0
+
+
 def assemble_pack(
     providers: Sequence[ContextSlotProvider],
     request: SlotRequest,
@@ -386,6 +485,7 @@ def assemble_pack(
     timeouts: Mapping[str, float],
     default_timeout: float,
     inflight: SlotInflight | None = None,
+    slot_budgets: Mapping[str, int] | None = None,
 ) -> ContextPack:
     """One pack from ``providers``, in their order; a failing slot is degraded, not fatal."""
 
@@ -393,20 +493,41 @@ def assemble_pack(
     if len(set(names)) != len(names):
         raise ValueError("slot providers must have unique names")
     inflight = inflight if inflight is not None else SlotInflight()
-    results: dict[str, Any] = {}
+    outcomes: dict[str, _SlotOutcome] = {}
     done: dict[str, threading.Event] = {}
     started = time.monotonic()
 
     def run(provider: ContextSlotProvider, finished: threading.Event) -> None:
+        slot_request = request
+        if slot_budgets is not None and provider.name in slot_budgets:
+            slot_request = SlotRequest(
+                limit_tokens=slot_budgets[provider.name],
+                policy=request.policy,
+                now=request.now,
+                query=request.query,
+            )
         try:
-            results[provider.name] = provider.build(request)
+            value = provider.build(slot_request)
+            completed_at = time.monotonic()
+            if type(value) is ContextSlot and value.name == provider.name:
+                outcomes[provider.name] = _SlotOutcome(slot=value, completed_at=completed_at)
+            else:
+                _log.warning("context slot %s degraded: %s", provider.name, DEGRADED_INVALID)
+                outcomes[provider.name] = _SlotOutcome(
+                    degraded=DEGRADED_INVALID, completed_at=completed_at
+                )
         except Exception as exc:  # noqa: BLE001 - any failure degrades this slot only
+            completed_at = time.monotonic()
             reason = degraded_reason(exc)
+            try:
+                check_name(reason, what="degraded reason")
+            except ValueError:
+                reason = DEGRADED_INVALID
             # The class name only: a message can carry vault paths or content.
             _log.warning(
                 "context slot %s degraded: %s (%s)", provider.name, reason, type(exc).__name__
             )
-            results[provider.name] = reason
+            outcomes[provider.name] = _SlotOutcome(degraded=reason, completed_at=completed_at)
         finally:
             inflight.release(provider.name)
             finished.set()
@@ -414,7 +535,7 @@ def assemble_pack(
     for provider in providers:
         if not inflight.acquire(provider.name):
             _log.warning("context slot %s degraded: %s", provider.name, DEGRADED_BUSY)
-            results[provider.name] = DEGRADED_BUSY
+            outcomes[provider.name] = _SlotOutcome(degraded=DEGRADED_BUSY, completed_at=started)
             continue
         finished = threading.Event()
         worker = threading.Thread(
@@ -430,7 +551,7 @@ def assemble_pack(
                 DEGRADED_ERROR,
                 type(exc).__name__,
             )
-            results[provider.name] = DEGRADED_ERROR
+            outcomes[provider.name] = _SlotOutcome(degraded=DEGRADED_ERROR, completed_at=started)
             continue
         done[provider.name] = finished
 
@@ -443,21 +564,29 @@ def assemble_pack(
                 _log.warning("context slot %s degraded: %s", name, DEGRADED_TIMEOUT)
                 slots.append(ContextSlot.degraded_slot(name, DEGRADED_TIMEOUT))
                 continue
-        outcome = results.get(name, DEGRADED_ERROR)
-        if isinstance(outcome, str):
-            slots.append(ContextSlot.degraded_slot(name, outcome))
-        elif type(outcome) is not ContextSlot or outcome.name != name:
-            _log.warning("context slot %s degraded: %s", name, DEGRADED_INVALID)
-            slots.append(ContextSlot.degraded_slot(name, DEGRADED_INVALID))
+            outcome = outcomes.get(name)
+            if outcome is None or outcome.completed_at > deadline:
+                _log.warning("context slot %s degraded: %s", name, DEGRADED_TIMEOUT)
+                slots.append(ContextSlot.degraded_slot(name, DEGRADED_TIMEOUT))
+                continue
         else:
-            slots.append(outcome)
+            outcome = outcomes.get(
+                name, _SlotOutcome(degraded=DEGRADED_ERROR, completed_at=started)
+            )
+        if outcome.slot is not None:
+            slots.append(outcome.slot)
+        else:
+            reason = outcome.degraded or DEGRADED_ERROR
+            slots.append(ContextSlot.degraded_slot(name, reason))
     return ContextPack.build(slots, policy=request.policy, generated_at=request.now)
 
 
 __all__ = [
+    "CONTEXT_PHASES",
     "DEFAULT_SLOTS",
     "DEGRADED_BUSY",
     "DEGRADED_ERROR",
+    "DEGRADED_INDEX_UNAVAILABLE",
     "DEGRADED_INTEGRITY",
     "DEGRADED_INVALID",
     "DEGRADED_NOT_FOUND",
@@ -468,12 +597,17 @@ __all__ = [
     "HANDOFF_SLOT",
     "META_SLOT",
     "OPTIONAL_SLOTS",
+    "OPTIONAL_SLOT_SPECS",
+    "RECALL_SLOT",
     "SLOT_NAMES",
+    "TASK_SLOT",
     "TOPICS_SLOT",
+    "VALID_SLOT_PHASES",
     "CoreSlotProvider",
     "HandoffSlotProvider",
     "MetaFeed",
     "MetaSlotProvider",
+    "OptionalSlotSpec",
     "SessionFeed",
     "SessionSummary",
     "SlotDegraded",
@@ -485,4 +619,5 @@ __all__ = [
     "cut_items",
     "degraded_reason",
     "slots_request",
+    "truncate_attr_str",
 ]

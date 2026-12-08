@@ -3415,6 +3415,72 @@ def eval_context(
     typer.echo(payload if json_output else markdown, nl=False)
 
 
+@eval_app.command("context-usage")
+def eval_context_usage(
+    vault: Annotated[
+        Path, typer.Option("--vault", help="Vault root whose usage store to summarize (read-only)")
+    ],
+    days: Annotated[
+        int, typer.Option("--days", min=1, max=90, help="Lookback window in days (1-90)")
+    ] = 7,
+    json_output: Annotated[bool, typer.Option("--json", help="Print the JSON summary")] = False,
+) -> None:
+    """Summarize v=2 context assembly metering and item use rate (read-only)."""
+
+    from .usage import (
+        SqliteUsageSink,
+        UsageStoreError,
+        UsageStoreSnapshotUnavailableError,
+        projection_path,
+    )
+
+    store_path = projection_path(vault)
+    if store_path.is_symlink():
+        typer.echo(
+            json.dumps(
+                {"status": "unavailable", "reason": "snapshot_unavailable"}, ensure_ascii=False
+            )
+        )
+        raise typer.Exit(code=3)
+    if not store_path.exists():
+        typer.echo(json.dumps({"exists": False}, ensure_ascii=False))
+        raise typer.Exit(code=3)
+    if not store_path.is_file():
+        typer.echo(
+            json.dumps(
+                {"status": "unavailable", "reason": "snapshot_unavailable"}, ensure_ascii=False
+            )
+        )
+        raise typer.Exit(code=3)
+    _, runtime, _ = _cli_runtime(vault)
+    item_visible = runtime.context_usage_item_visible()
+    try:
+        summary = SqliteUsageSink(store_path).summarize_context_usage(
+            days=days, item_visible=item_visible, strict_readonly=True
+        )
+    except UsageStoreSnapshotUnavailableError:
+        typer.echo(
+            json.dumps(
+                {"status": "unavailable", "reason": "snapshot_unavailable"}, ensure_ascii=False
+            )
+        )
+        raise typer.Exit(code=3) from None
+    except (UsageStoreError, OSError) as exc:
+        raise typer.BadParameter("unreadable usage projection") from exc
+    if summary.get("exists") is False:
+        typer.echo(json.dumps({"exists": False}, ensure_ascii=False))
+        raise typer.Exit(code=3)
+    if json_output:
+        typer.echo(json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        rate = "n/a" if summary["use_rate"] is None else f"{summary['use_rate']:.4f}"
+        typer.echo(
+            f"days={summary['days']} returned={summary['returned_items']} "
+            f"reported={summary['reported_items']} use_rate={rate} "
+            f"closing_calls={summary['closing']['calls']}"
+        )
+
+
 @okf_app.command("export")
 def okf_export(
     out: Annotated[Path, typer.Argument(help="Output directory for the OKF bundle")],

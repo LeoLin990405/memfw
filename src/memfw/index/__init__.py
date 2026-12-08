@@ -287,6 +287,17 @@ def _record_fts_projection(registration: tuple[Path, dict[str, Any]] | None) -> 
     record_projection(database, **arguments)
 
 
+def _has_active_sqlite_sidecar(path: Path) -> bool:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                return True
+        except OSError:
+            return True
+    return False
+
+
 class MemoryIndex:
     """Search projection. All writes happen in ``rebuild``; ``search`` is read-only."""
 
@@ -294,7 +305,7 @@ class MemoryIndex:
         self.path = Path(path)
         self.last_build_report: dict[str, Any] = {}
 
-    def schema_is_current(self) -> bool:
+    def schema_is_current(self, *, strict_readonly: bool = False) -> bool:
         """True when the file carries the table set and schema generation we write.
 
         The index is disposable, so an index built by an earlier memfw is not
@@ -307,10 +318,17 @@ class MemoryIndex:
         which is the signal callers rebuild on. Any SQLite error reads as stale:
         a corrupt projection is rebuilt rather than trusted.
         """
-        if not self.path.exists():
+        if strict_readonly:
+            if (
+                self.path.is_symlink()
+                or not self.path.is_file()
+                or _has_active_sqlite_sidecar(self.path)
+            ):
+                return False
+        elif not self.path.is_file():
             return False
         try:
-            with closing(sqlite3.connect(self.path)) as connection:
+            with closing(self._connect_ro(strict_readonly=strict_readonly)) as connection:
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
                 names = {
                     str(row[0])
@@ -318,9 +336,26 @@ class MemoryIndex:
                         "SELECT name FROM sqlite_master WHERE type IN ('table','view')"
                     )
                 }
-        except (sqlite3.Error, TypeError, ValueError):
+        except (sqlite3.Error, OSError, TypeError, ValueError):
             return False
         return version == _INDEX_SCHEMA_VERSION and _INDEX_TABLES <= names
+
+    def _connect_ro(self, *, strict_readonly: bool = False) -> sqlite3.Connection:
+        if strict_readonly:
+            if (
+                self.path.is_symlink()
+                or not self.path.is_file()
+                or _has_active_sqlite_sidecar(self.path)
+            ):
+                raise FileNotFoundError(self.path)
+            uri = f"{self.path.resolve().as_uri()}?mode=ro&immutable=1"
+        else:
+            if not self.path.is_file():
+                raise FileNotFoundError(self.path)
+            uri = f"{self.path.resolve().as_uri()}?mode=ro"
+        connection = sqlite3.connect(uri, uri=True)
+        connection.execute("PRAGMA query_only = ON")
+        return connection
 
     def rebuild(self, repository: Repository) -> int:
         """Build a complete replacement under the Repository's shared file lock."""
@@ -421,9 +456,9 @@ class MemoryIndex:
     def rows(self) -> list[tuple[object, ...]]:
         """Return complete raw metadata/content rows ordered by stable memory id."""
 
-        if not self.path.exists():
+        if not self.path.is_file():
             return []
-        with closing(sqlite3.connect(self.path)) as connection:
+        with closing(self._connect_ro()) as connection:
             return list(
                 connection.execute(
                     "SELECT " + ",".join(_ROW_COLUMNS) + " FROM memory_rows ORDER BY id"
@@ -434,9 +469,9 @@ class MemoryIndex:
         """Return (id, title) matches without writing or warming any memory."""
 
         needle = query.strip()
-        if not self.path.exists() or limit <= 0 or len(needle) < 2:
+        if not self.path.is_file() or limit <= 0 or len(needle) < 2:
             return []
-        with closing(sqlite3.connect(self.path)) as connection:
+        with closing(self._connect_ro()) as connection:
             tokenizer = self._tokenizer(connection)
             return _search_connection(connection, needle, tokenizer, limit)
 
@@ -448,11 +483,11 @@ class MemoryIndex:
         Queries longer than two characters use the same quoted-term OR as
         ``search``. A query with no usable term returns an empty list.
         """
-        if not self.path.exists() or limit <= 0:
+        if not self.path.is_file() or limit <= 0:
             return {query: [] for query in dict.fromkeys(queries)}
         unique_queries = tuple(dict.fromkeys(queries))
         output: dict[str, list[tuple[str, str]]] = {}
-        with closing(sqlite3.connect(self.path)) as connection:
+        with closing(self._connect_ro()) as connection:
             tokenizer = self._tokenizer(connection)
             for query in unique_queries:
                 needle = query.strip()
@@ -471,11 +506,11 @@ class MemoryIndex:
         candidate_ids: Iterable[str] | None = None,
     ) -> list[tuple[str, str]]:
         """Rank indexed memories with shared BM25 or legacy per-term hit counts."""
-        if limit <= 0 or not self.path.exists():
+        if limit <= 0 or not self.path.is_file():
             return []
         if ranking not in {"bm25", "count"}:
             raise ValueError("ranking must be 'bm25' or 'count'")
-        with closing(sqlite3.connect(self.path)) as connection:
+        with closing(self._connect_ro()) as connection:
             rows = connection.execute(
                 "SELECT r.id,r.title,r.search_body,r.summary,r.tags,t.valid_to,t.superseded_by "
                 "FROM memory_rows r LEFT JOIN memory_temporal t ON t.id=r.id ORDER BY r.id"

@@ -19,6 +19,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any
 
+from .core.errors import SearchIndexUnavailableError
 from .core.models import EventKind, MemoryDocument, Tier
 from .core.repository import Repository
 from .core.vault_yaml import VaultYamlSnapshot
@@ -53,6 +54,17 @@ _EMBEDDABLE_LEVELS = frozenset({"public", "shared"})
 #: Manifest label recording that the index was built under the gate.
 EMBEDDING_GATE_LABEL = "embedding_gate"
 EMBEDDING_GATE_VALUE = "public,shared"
+
+
+def _has_active_sqlite_sidecar(path: Path) -> bool:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                return True
+        except OSError:
+            return True
+    return False
 
 
 def _supports_kwarg(target: Any, name: str) -> bool:
@@ -139,12 +151,14 @@ class MemoryHybridRetriever:
         embedding_allow_remote: bool = False,
         legacy_privacy_default: str | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
+        read_only: bool = False,
     ) -> None:
         self.repository = repository
         self._vault_yaml = vault_yaml
         self.embedder = embedder
-        self.record_access = record_access
-        self.autowarm = autowarm
+        self.read_only = read_only
+        self.record_access = False if read_only else record_access
+        self.autowarm = False if read_only else autowarm
         self.admit = admit
         #: The locality gate is on (see the class docstring).
         self.embedding_gated = (
@@ -158,6 +172,7 @@ class MemoryHybridRetriever:
             embed_filter=self._embeddable if self.embedding_gated else None,
             allow_remote=embedding_allow_remote,
             catalog_embedder_switch=CATALOG_EMBEDDER_HYBRID_ENV,
+            read_only=self.read_only,
         )
         self.manifest_path = Path(
             manifest_path or (repository.root / ".memory-hybrid.manifest.json")
@@ -324,7 +339,13 @@ class MemoryHybridRetriever:
         return {**counts, "manifest": manifest.as_dict()}
 
     def _ensure_index(self) -> None:
+        if self.read_only:
+            path = self.notes_index.db_path
+            if path.is_symlink() or not path.is_file() or _has_active_sqlite_sidecar(path):
+                raise SearchIndexUnavailableError("hybrid index unavailable in read-only mode")
         if not self.notes_index.db_path.exists():
+            if self.read_only:
+                raise SearchIndexUnavailableError("hybrid index missing in read-only mode")
             self.rebuild()
             return
         if self.notes_index.catalog_embedder_enabled:
@@ -334,6 +355,8 @@ class MemoryHybridRetriever:
             return
         if not self.manifest_path.exists():
             if self.embedding_gated:
+                if self.read_only:
+                    raise SearchIndexUnavailableError("hybrid manifest missing in read-only mode")
                 # An index from before the gate (or without a manifest) may
                 # hold vectors of private memories: rebuild, which drops them.
                 self.rebuild()
@@ -343,14 +366,22 @@ class MemoryHybridRetriever:
             verify_manifest(self.notes_index, manifest)
             current_fingerprint = self.notes_index.current_embedder_fingerprint()
             if manifest.embedding_fingerprint != current_fingerprint:
+                if self.read_only:
+                    raise SearchIndexUnavailableError("hybrid index stale in read-only mode")
                 self.rebuild()
             elif manifest.labels.get(EMBEDDING_GATE_LABEL) != self._manifest_labels().get(
                 EMBEDDING_GATE_LABEL
             ):
+                if self.read_only:
+                    raise SearchIndexUnavailableError("hybrid gate changed in read-only mode")
                 # The gate turned on (drop vectors of private memories) or off
                 # (the opt-in: embed what was withheld).
                 self.rebuild()
-        except IndexCompatibilityError:
+        except IndexCompatibilityError as exc:
+            if self.read_only:
+                raise SearchIndexUnavailableError(
+                    "hybrid index incompatible in read-only mode"
+                ) from exc
             self.rebuild()
 
     def notes_index_manifest(self) -> IndexManifest:
@@ -372,6 +403,7 @@ class MemoryHybridRetriever:
         *,
         include_history: bool,
         as_of: datetime | None,
+        strict_readonly: bool = False,
     ) -> bool:
         if os.environ.get("MEMFW_CATALOG_ADMIT_HYBRID") == "1":
             from memfw_catalog_contract import admit
@@ -384,7 +416,11 @@ class MemoryHybridRetriever:
                 try:
                     from .core.catalog_admit import active_tombstones
 
-                    tombstones = active_tombstones(database)
+                    tombstones = (
+                        active_tombstones(database, strict_readonly=True)
+                        if strict_readonly
+                        else active_tombstones(database)
+                    )
                 except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError):
                     return False
                 tombstone = tombstones.get(f"mem:{document.id}")
@@ -409,6 +445,33 @@ class MemoryHybridRetriever:
         return document.valid_to is None and not document.superseded_by
 
     _visible = _legacy__visible
+
+    def _is_document_visible(
+        self,
+        document: MemoryDocument,
+        *,
+        include_history: bool,
+        as_of: datetime | None,
+    ) -> bool:
+        if self.read_only:
+            try:
+                sig = inspect.signature(self._visible)
+            except (TypeError, ValueError):
+                sig = None
+            if sig is not None and (
+                "strict_readonly" in sig.parameters
+                or any(
+                    param.kind is inspect.Parameter.VAR_KEYWORD
+                    for param in sig.parameters.values()
+                )
+            ):
+                return self._visible(
+                    document,
+                    include_history=include_history,
+                    as_of=as_of,
+                    strict_readonly=True,
+                )
+        return self._visible(document, include_history=include_history, as_of=as_of)
 
     def _source_allowed(self, source: str, requested: str) -> bool:
         if requested and source != requested:
@@ -435,15 +498,26 @@ class MemoryHybridRetriever:
         """
 
         path = self.notes_index.db_path
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
+            return "", ""
+        if self.read_only and _has_active_sqlite_sidecar(path):
             return "", ""
         try:
-            with closing(sqlite3.connect(path)) as connection:
+            conn_ctx = (
+                closing(
+                    sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+                )
+                if self.read_only
+                else closing(sqlite3.connect(path))
+            )
+            with conn_ctx as connection:
+                if self.read_only:
+                    connection.execute("PRAGMA query_only = ON")
                 row = connection.execute(
                     "SELECT content_hash, frontmatter FROM notes WHERE path = ?",
                     (f"{memory_id}.md",),
                 ).fetchone()
-        except sqlite3.Error:
+        except (OSError, sqlite3.Error):
             return "", ""
         if row is None:
             return "", ""
@@ -481,17 +555,28 @@ class MemoryHybridRetriever:
         change_event_mode: str = "include",
     ) -> int:
         path = self.notes_index.db_path
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
+            return 0
+        if self.read_only and _has_active_sqlite_sidecar(path):
             return 0
         try:
             if path_admit is not None:
                 return self.notes_index.count_admitted_notes(
                     path_admit, change_event_mode=change_event_mode,
                 )
-            with closing(sqlite3.connect(path)) as connection:
+            conn_ctx = (
+                closing(
+                    sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+                )
+                if self.read_only
+                else closing(sqlite3.connect(path))
+            )
+            with conn_ctx as connection:
+                if self.read_only:
+                    connection.execute("PRAGMA query_only = ON")
                 row = connection.execute("SELECT COUNT(*) FROM notes").fetchone()
             return int(row[0] or 0) if row is not None else 0
-        except sqlite3.Error:
+        except (OSError, sqlite3.Error):
             return 0
 
     def _memories_count(self) -> int:
@@ -583,7 +668,9 @@ class MemoryHybridRetriever:
                     continue
                 if document.tenant != tenant:
                     continue
-                if not self._visible(document, include_history=include_history, as_of=as_of):
+                if not self._is_document_visible(
+                    document, include_history=include_history, as_of=as_of
+                ):
                     continue
                 if not self._source_allowed(document.source, source):
                     continue
@@ -617,6 +704,9 @@ class MemoryHybridRetriever:
         if path_admit is not None:
             # The legacy retriever cannot apply this scope before scoring.
             return [], errors
+        if self.read_only:
+            return [], errors
+
         legacy_limit = max(0, limit)
         kept_count = 0
 
@@ -627,7 +717,9 @@ class MemoryHybridRetriever:
                 return False
             if not (
                 document.tenant == tenant
-                and self._visible(document, include_history=include_history, as_of=as_of)
+                and self._is_document_visible(
+                    document, include_history=include_history, as_of=as_of
+                )
                 and self._source_allowed(document.source, source)
             ):
                 return False
@@ -662,7 +754,9 @@ class MemoryHybridRetriever:
             document = self.repository.get(memory_id)
             if document.tenant != tenant:
                 continue
-            if not self._visible(document, include_history=include_history, as_of=as_of):
+            if not self._is_document_visible(
+                document, include_history=include_history, as_of=as_of
+            ):
                 continue
             if not self._source_allowed(document.source, source):
                 continue
@@ -708,7 +802,9 @@ class MemoryHybridRetriever:
 
         if not query.strip():
             raise ValueError("query required")
-        if self._vault_yaml is None:
+        if self.read_only:
+            pass
+        elif self._vault_yaml is None:
             self.repository.init()
         elif self.record_access:
             self.repository.ensure_legacy_search_layout()
@@ -806,7 +902,9 @@ class MemoryHybridRetriever:
                         continue
                     if not self._source_allowed(document.source, source):
                         continue
-                    if not self._visible(document, include_history=include_history, as_of=as_of_dt):
+                    if not self._is_document_visible(
+                        document, include_history=include_history, as_of=as_of_dt
+                    ):
                         continue
                     admitted = self._admitted(document)
                     if not self._matches_event_scope(
@@ -862,13 +960,15 @@ class MemoryHybridRetriever:
                     # Private memories were not sent to the off-host embedder.
                     errors.append(SEMANTIC_PARTIAL)
         if self.entity_enabled:
-            if not self.entity_index.path.exists():
+            if not self.read_only and not self.entity_index.path.exists():
                 self.entity_index.rebuild(self.repository)
             if cjk_admit is None:
-                entity_ids = self.entity_index.search(query, limit=self.candidates)
+                entity_ids = self.entity_index.search(
+                    query, limit=self.candidates, read_only=self.read_only
+                )
             else:
                 # The SQL LIMIT must count admitted results, so take it after filtering.
-                matches = self.entity_index.search(query, limit=-1)
+                matches = self.entity_index.search(query, limit=-1, read_only=self.read_only)
                 entity_ids = list(islice((item for item in matches if scoped_admit(item)),
                                          self.candidates))
             if entity_ids:
@@ -888,7 +988,9 @@ class MemoryHybridRetriever:
                         continue
                     if document.tenant != tenant_value:
                         continue
-                    if not self._visible(document, include_history=include_history, as_of=as_of_dt):
+                    if not self._is_document_visible(
+                        document, include_history=include_history, as_of=as_of_dt
+                    ):
                         continue
                     if not self._source_allowed(document.source, source):
                         continue
