@@ -360,9 +360,10 @@ def record_degraded(
     """Append one metadata line and keep the latest 1000 lines, on a best-effort basis.
 
     ``deadline`` is a monotonic clock time. The runtime hook passes the
-    wall-clock allowance (timeout + 0.93s). Direct callers keep the short
-    lock wait. A lock that is still busy, or a transient I/O error, is
-    retried until that deadline; the attempt then stops without raising.
+    record deadline (assembly deadline plus at least 0.30s). Direct callers
+    keep the short lock wait. A lock that is still busy, or a transient I/O
+    error, is retried until that deadline; the attempt then stops without
+    raising.
     Temporary files created for the append are removed before return.
     """
 

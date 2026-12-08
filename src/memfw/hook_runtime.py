@@ -56,12 +56,15 @@ _NOTICE = {
 }
 _STDIN_LIMIT = 64 * 1024
 _URL = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
-# Seconds of work allowed after ``started + timeout``. The spec's extra 1.0s
-# also covers interpreter startup before ``entrypoint.main`` and process exit
-# after ``run`` returns. On b785d500 a 1.5s import plus a full assembly budget
-# exited at about 3.9s for ``--timeout 2`` (bound 3.0s). Stopping at this slack
-# leaves the rest of that second for startup and exit.
-_WALL_SLACK = 0.50
+# Round-5 split, counted from ``started`` (``entrypoint.main``, before this
+# module is imported). The external cap stays timeout + 1.0s.
+# Assembly, including a slow ``hook_context`` import, stops at +0.4s. That
+# 0.4s is the slack a slow import may borrow. The degraded record then has
+# its own deadline at least 0.3s later and is not clamped back onto the
+# assembly deadline. The leftover part of the 1.0s covers interpreter
+# startup before ``started`` and process exit after ``run`` returns.
+_ASSEMBLY_SLACK = 0.40
+_RECORD_BUDGET = 0.30
 
 
 class _DeadlineExpired(BaseException):
@@ -278,14 +281,16 @@ def run(command: str, args: list[str], started: float) -> None:
     on_fail = options.get("on-fail", "notice")
     blank_state = "state-dir" in options and not options["state-dir"].strip()
     budget_started = time.monotonic()
-    wall = started + timeout + _WALL_SLACK
+    assembly_deadline = started + timeout + _ASSEMBLY_SLACK
+    record_deadline = assembly_deadline + _RECORD_BUDGET
     try:
         try:
             timeout = _timeout(options)
         except HookFailure:
             invalid = True
-        wall = started + timeout + _WALL_SLACK
-        until = min(budget_started + timeout, wall)
+        assembly_deadline = started + timeout + _ASSEMBLY_SLACK
+        record_deadline = assembly_deadline + _RECORD_BUDGET
+        until = min(budget_started + timeout, assembly_deadline)
         with _deadline(until):
             agent = _agent(options.get("agent", ""))
             if invalid or agent is None or on_fail not in {"notice", "silent"}:
@@ -302,15 +307,17 @@ def run(command: str, args: list[str], started: float) -> None:
             else:
                 vault = _check_vault(root)
         if command != "ingest-conversation":
-            # Import stays out of the assembly budget, so --timeout 0.2 can still
-            # assemble, but the cap is also the process wall. A fixed 0.86s cap
-            # ignored --timeout 2 and --timeout 5; adding the import time onto
-            # assembly without a wall made --timeout 2 exit after about 3.9s.
+            # Import stays out of the assembly budget, so a fast import still
+            # leaves the full ``--timeout`` for assembly. It may borrow the
+            # 0.4s slack, and it stops at the assembly deadline so the record
+            # keeps its 0.3s. A fixed 0.86s cap ignored --timeout 2 and 5;
+            # adding the import onto assembly with no deadline made
+            # --timeout 2 exit after about 3.9s.
             importing = time.monotonic()
-            with _deadline(min(budget_started + max(timeout, 1.0), wall)):
+            with _deadline(assembly_deadline):
                 from .hook_context import build_context
 
-            until = min(until + (time.monotonic() - importing), wall)
+            until = min(until + (time.monotonic() - importing), assembly_deadline)
             with _deadline(until):
                 session_ref = _session(options, until)
                 fail_phase = _testing_delay()
@@ -331,25 +338,23 @@ def run(command: str, args: list[str], started: float) -> None:
     except (Exception, KeyboardInterrupt):
         reason = "internal"
 
-    final_deadline = min(started + timeout + 0.93, wall)
     if reason is None:
         # If the receiver stops reading, output may already have reached the
         # pipe. Report the failure without appending a notice to that stream.
-        reason = _bounded_emit(sys.stdout, result, final_deadline)
+        reason = _bounded_emit(sys.stdout, result, record_deadline)
         if reason is None:
             return
     elif on_fail != "silent":
-        _bounded_emit(sys.stdout, _NOTICE[command], final_deadline)
+        _bounded_emit(sys.stdout, _NOTICE[command], record_deadline)
 
-    _bounded_emit(sys.stderr, f"memfw-hook: degraded {reason}\n", final_deadline)
+    _bounded_emit(sys.stderr, f"memfw-hook: degraded {reason}\n", record_deadline)
     # No ITIMER around the append. A 100ms real-time alarm fired during
     # scheduling stalls, the record was swallowed, and a temp name created
-    # just outside its try could survive. The wall clock stays at
-    # timeout + 0.93s; record_degraded enforces that deadline itself.
+    # just outside its try could survive. record_degraded enforces the
+    # deadline itself. That deadline stays at assembly + 0.30s: clamping it
+    # to the assembly deadline dropped the record whenever a slow import
+    # pushed assembly out to the old wall.
     signal.setitimer(signal.ITIMER_REAL, 0)
-    # Q31: keep 300ms for the record when a slow import ate the old slack, but
-    # cut that floor off at the wall so it cannot push process exit past it.
-    record_deadline = min(wall, max(final_deadline, time.monotonic() + 0.30))
     if blank_state:
         # Q19: an explicit empty state directory writes no record anywhere.
         return
