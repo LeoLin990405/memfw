@@ -178,6 +178,31 @@ stay byte-for-byte those of 0.8.1, except:
 - Working graph (`add-session-working-graph`, off by default): the snapshot
   read path loads the whole store into memory (about four times its size);
   the closing read budget is shared with the history stage.
+- SQLite snapshot readers (integration audit int082a M-8):
+  - the unanchored mode of `core/sqlite_snapshot.py` still has the graph
+    reader's two defects (it can read an active writer's uncommitted data, and
+    an aside WAL gives stale data). Nothing calls that mode today; when the two
+    snapshot copies are unified, the graph side must not switch to it until
+    the lock probe and the aside-WAL check move into core;
+  - the working graph store reads with `mode=ro&nolock=1`, so an outside
+    `sqlite3` writer that bypasses the directory lock can be seen mid-write.
+    memfw's own writers hold the directory lock; no other principal or session
+    is involved;
+  - the snapshot subprocess timeout in `core/sqlite_snapshot.py` is a fixed
+    5 seconds and does not follow the caller's deadline.
+- The `core` context slot (MCP `memory_context` and the hooks' session start)
+  does not apply catalog delete markers: an entry tombstoned in the catalog or
+  marked `deleted: true` can appear there while the `working` slot, closing and
+  search of the same answer exclude it. Present in 0.8.1; fixing it would
+  change the closed-state output (integration audit int082a M-7).
+- Fleet `recall`: the memory worker outside the label lookup
+  (`_collect_visible_concept_latest`) has no deadline and scans `memories/` on
+  every recall. The caller still returns on time, but the worker keeps its slot
+  until it ends (about 3 s for 1,500 memories), so requests in that window get
+  `source_busy:memory` and no memory rows; an index held by `BEGIN EXCLUSIVE`
+  prolongs the FTS worker the same way. Present in 0.8.1; see the
+  `docs/local-ops-config.md` note on `max_inflight` and workers that cannot be
+  interrupted (integration audit int082a M-9).
 - Native hooks (`add-native-hooks`, off by default):
   - the 0.3 s record budget includes the notice line and the stderr line; with
     stdout blocked the net write time can be about 0.1 s;
