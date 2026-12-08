@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-__version__ = "0.8.1"
+__version__ = "0.8.2"
 
 if TYPE_CHECKING:
     from .related import RelatedEdge, RelatedIndex, RelatedItem
