@@ -115,9 +115,24 @@ memfw-ocr-ingest approve <id> \
 - 将 `<id>`（16 位小写十六进制候选 ID）对应的候选写入 `<notes-root>/<subdir>/<slug>.md`，同步写入 `<vault>/note-meta/<sha256(rel)>.md` sidecar（`0700` / `0600`），并在 `<candidates-dir>/ledger.jsonl` 追加 `approved` 记录（唯一提交点），随后移走待审候选。
 - 当目标位置已有笔记且来源哈希不同但 `candidate.json` 的 `supersedes` 指向该路径时，需人工显式传入 `--allow-supersede` 才允许替换（否则以 `error: target_exists replaces=<rel>` 拒绝）。凡是替换了已有笔记（同源重审批或授权的 supersede），成功输出都包含 `replaces: <rel>`。
 - 候选 id 必须等于候选 frontmatter `source_sha256` 的前 16 位，否则以 `invalid_candidate` 拒绝。
-- 信任边界：候选根（候选、`ledger.jsonl`、发布标记与备份）由 agent 可写，approve 对其中数据只做一致性核对，不能防住能任意改写候选根的 agent；这样的 agent 本来也能直接写 notes 根。
-- 发布顺序：先在 `<candidates-dir>` 写发布标记 `.publish-<id>.json`（表示「发布未完成」，记下新旧哈希），再把旧笔记、旧 sidecar 备份为 `.publish-<id>.old-note` / `.old-meta`，然后先装 `privacy: local-private` 的过渡 sidecar，再换笔记，再装最终 sidecar，最后追加账本。发布未完成期间 catalog 只会看到 `local-private`，不会比新旧任一版本更松。
-- 若前次发布在提交点前中断（异常或进程被杀），再次运行 `approve`（同一 `--dest`）会先按标记里的哈希核对磁盘：账本已提交的只做收尾；未提交的先对发布前状态做 Q-A10 检查，再恢复成发布前的字节，然后重新完整发布。磁盘字节与标记都对不上（例如被人改过）则以 `publish_conflict` 停下且不做任何修改。
+- 信任边界：候选根（候选、`ledger.jsonl`、发布标记与备份）由 agent 可写，approve 对其中数据只做一致性核对，不能防住能任意改写候选根的 agent；这样的 agent 本来也能直接写 notes 根。备份和标记都可能被伪造，所以人执行 approve 是唯一的信任依据：执行前请自己看过候选内容和目标路径。
+- 发布顺序：先在 `<candidates-dir>` 写发布标记 `.publish-<id>.json`（表示「发布未完成」，记下新旧哈希和当时账本的记录条数），再把旧笔记、旧 sidecar 备份为 `.publish-<id>.old-note` / `.old-meta`。目标已存在时，先装 `privacy: local-private` 的过渡 sidecar，再换笔记，再装最终 sidecar；目标是新建的（原先没有笔记也没有 sidecar），先链笔记，再装最终 sidecar（没有 sidecar 的笔记由 catalog 按 `local-private` 处理）。最后追加账本。发布未完成期间 catalog 列出的 privacy 不会比磁盘上那份笔记的 frontmatter 更松，也不会出现「有 sidecar、没有笔记」让整个 catalog 构建失败的状态。
+- 若前次发布在提交点前中断（异常或进程被杀），再次运行 `approve`（同一 `--dest`）会先按标记里的哈希核对磁盘：标记写入之后的账本记录里已有这次提交的，只做收尾；未提交的先对发布前状态做 Q-A10 检查，再恢复成发布前的字节，然后重新完整发布。磁盘字节与标记都对不上（例如被人改过）则以 `publish_conflict` 停下且不做任何修改，这时按下面「发布中断后卡住时的人工处理」解开。
+
+#### 发布中断后卡住时的人工处理
+
+适用情形：`list` 一直报 `warning: publish_incomplete <id>`，`approve <id>` 一直报 `publish_conflict`（或 `target_modified` / `target_exists`），`reject <id>` 一直报 `publish_in_progress`。常见原因：中断后人改了那份笔记；或中断后另一个候选已经发布到同一路径。工具不会替你决定，下面的步骤由人执行。
+
+1. 停下所有会动这个候选根的进程（agent 的 `add`、别的 `approve`/`reject`）。不要手改 `ledger.jsonl`。
+2. 看标记 `<candidates-dir>/.publish-<id>.json`：`path` 是目标的相对路径 `<rel>`，`privacy` 是这次要发布的 privacy，`target_existed_before` 表示目标原先是否存在。对应的文件是笔记 `<notes-root>/<rel>` 和 sidecar `<vault>/note-meta/<sha256(rel)>.md`（文件名是 `<rel>` 的 UTF-8 字节的 sha256）。
+3. 处理过程中先把这条 sidecar 的 `privacy` 改成 `local-private`（最严），或者在笔记还在时直接删掉 sidecar（没有 sidecar 的笔记按 `local-private` 处理）。不要留下「有 sidecar、没有笔记」的状态，否则整个 `memfw catalog build` 会失败；删笔记时先删 sidecar，再删笔记。
+4. 决定 `<rel>` 上最终要留哪份内容：
+   - 留磁盘上现在的内容（例如你改过的版本，或另一个候选已发布的版本）：不用动笔记，把 sidecar 的 `privacy` 设成你要的值。注意账本不为你手改的内容担保，之后再往这条路径 approve 会按「人改过」报 `target_modified`。
+   - 恢复成发布前的版本：`.publish-<id>.old-note`、`.old-meta` 是发布前的笔记和 sidecar。先核对 `shasum -a 256 .publish-<id>.old-note` 等于 `ledger.jsonl` 里这条路径最后一条 `approved` 记录的 `note_sha256`，对不上就不要用（备份可能被伪造）。对得上再把它们复制回原位，sidecar 最后放。
+   - 目标原先不存在（`target_existed_before: false`）且不想保留这份半发布的笔记：先删 sidecar，再删笔记。
+5. 把这个候选在 `<candidates-dir>` 里的 `.publish-<id>.old-note`、`.publish-<id>.old-meta`，以及 `<candidates-dir>`、`<notes-root>/<dest>/`、`<vault>/note-meta/` 里名字以 `.tmp-publish-<id>-`、`.tmp-note-<id>-`、`.tmp-meta-<id>-` 开头的文件移到别处保存（不要直接删），最后再移走 `.publish-<id>.json`。标记一定最后动。
+6. 运行 `memfw-ocr-ingest list --candidates-dir <candidates-dir>`，确认不再告警；运行 `memfw catalog build` 确认构建成功、这条笔记的 privacy 符合预期。
+7. 候选本身还在待审队列里：要发布就重新 `approve`（所有检查重做一遍），不要就 `reject`。
 
 ### 4. 人工拒绝候选（仅限人执行）
 
