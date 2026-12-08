@@ -79,7 +79,7 @@ suite would report green while measuring nothing.
 | residue 检查范围（审计 I-2） | 标记不了的 staged JSON 候选 | `test_json_candidates.py::test_a_staged_json_candidate_that_cannot_be_marked_is_reported_as_residue` | new |
 | residue 检查范围（审计 I-2） | 未知状态仍算待审 | `test_json_candidates.py::test_an_unknown_json_candidate_status_is_still_pending` | new |
 | residue 检查范围（审计 I-2） | 已审结状态对照 | `test_json_candidates.py::test_a_settled_json_candidate_is_not_reported_as_residue` | guard |
-| residue 检查范围（审计 I-2） | metadata.status 也读 | `test_json_candidates.py::test_the_metadata_status_of_a_json_candidate_is_honoured` | guard |
+| 删除级联清理派生存储（裁定 I-2） | JSON 顶层状态与 metadata 状态冲突 | `test_json_candidates.py::test_the_top_level_status_of_a_json_candidate_wins_over_metadata_status` | new |
 | 删除级联清理派生存储（审计 I-3） | 词法重建后向量错位 | `test_vector_ownership.py::test_a_vector_built_for_the_target_does_not_survive_a_lexical_rebuild` | new |
 | residue 检查范围（审计 I-3） | 向量表被 residue 计入 | `test_vector_ownership.py::test_a_vector_of_a_memory_whose_file_is_gone_is_reported_as_residue` | new |
 | 删除级联清理派生存储（审计 I-4） | catalog meta 行随删除消失 | `test_catalog_meta.py::test_the_catalog_meta_row_of_the_deleted_memory_is_gone` | new |
@@ -87,6 +87,22 @@ suite would report green while measuring nothing.
 | 删除级联清理派生存储（审计 I-5） | 循环别名 YAML 候选 | `test_malformed_candidates.py::test_a_cyclic_alias_candidate_cannot_hang_the_delete` | new |
 | residue 检查范围（审计 I-5） | 超深 JSON 候选 | `test_malformed_candidates.py::test_an_ultra_deep_json_candidate_does_not_crash_residue` | new |
 | residue 检查范围（审计 I-5） | 两个畸形候选都计数 | `test_malformed_candidates.py::test_two_malformed_candidates_are_both_counted_as_unreadable` | new |
+
+| 登记的派生库读不到时失败关闭（裁定 I-1） | 登记库所在目录不可访问 | `test_unverified_registered.py::test_an_unreachable_registered_store_directory_is_reported_as_unverified` | new |
+| 登记的派生库读不到时失败关闭（裁定 I-1） | 登记库文件本身不可读 | `test_unverified_registered.py::test_an_unreadable_registered_store_file_is_reported_as_unverified` | new |
+| 登记的派生库读不到时失败关闭（裁定补充 4） | 登记文件是符号链接 | `test_unverified_registered.py::test_a_symlinked_registry_file_is_reported_as_unverified` | new |
+| 登记的派生库读不到时失败关闭（裁定补充 4） | 登记文件解析失败 | `test_unverified_registered.py::test_an_unparseable_registry_file_is_reported_as_unverified` | new |
+| 删除级联清理派生存储（裁定 I-2） | JSON 冲突候选可被标记 | `test_candidate_status_precedence.py::test_a_conflicting_json_candidate_that_can_be_marked_is_marked` | new |
+| 删除级联清理派生存储（裁定 I-2） | Markdown 冲突候选可被标记 | `test_candidate_status_precedence.py::test_a_conflicting_markdown_candidate_is_marked` | new |
+| 删除级联清理派生存储（裁定 I-2） | Markdown 冲突候选标记不了 | `test_candidate_status_precedence.py::test_a_conflicting_markdown_candidate_that_cannot_be_marked_is_reported_as_residue` | new |
+| 删除级联清理派生存储 | 只有 metadata.status 时仍按白名单 | `test_candidate_status_precedence.py::test_a_json_candidate_with_only_a_metadata_status_follows_the_whitelist` | guard |
+| 删除级联清理派生存储 | 只有 metadata.status 时仍按白名单 | `test_candidate_status_precedence.py::test_a_markdown_candidate_with_only_a_metadata_status_follows_the_whitelist` | guard |
+| 删除级联清理派生存储（裁定补充 5） | target_deleted 不含该 id | `test_target_deleted_marking.py::test_a_candidate_marked_for_another_memory_is_not_counted_as_marked` | new |
+| 删除级联清理派生存储（裁定补充 5） | target_deleted 含该 id（对照） | `test_target_deleted_marking.py::test_a_candidate_marked_for_this_memory_is_counted_as_marked` | guard |
+| vault key 使用规范化后的真实路径（裁定 M-3） | 不同大小写写法的 vault | `test_vault_key_case.py::test_a_bm25s_build_written_under_a_differently_cased_vault_path_is_removed` | new |
+| residue 检查范围（裁定 M-2） | .tmp-* 目录列出目标 | `test_bm25s_tmp_dirs.py::test_a_leftover_tmp_directory_that_lists_the_target_is_reported` | new |
+| residue 检查范围（裁定 M-2） | .tmp-* 目录没有 docs.json | `test_bm25s_tmp_dirs.py::test_a_leftover_tmp_directory_without_a_manifest_is_reported_unreadable` | new |
+| residue 检查范围（裁定 M-2） | .tmp-* 目录只列出对照 | `test_bm25s_tmp_dirs.py::test_a_leftover_tmp_directory_that_lists_only_the_control_is_not_residue` | new |
 
 Class meanings: **new** = the behaviour this change adds, so the case is
 expected to be red on the baseline and green on the delivery commit (no xfail
@@ -125,6 +141,37 @@ exercise only public behaviour, and each one names the audit finding it pins.
   aliases itself, and a JSON candidate nested 200,000 levels deep.  Both the
   delete and the residue call run under a 60 second bound, and a command that
   does not come back is reported as a failed assertion, never as a hang.
+
+## The r3 round (ruling 2026-12-08)
+
+These cases come from the rulings of 2026-12-08 for this change: I-1 with
+supplements 2 and 4 (unverified with a fixed reason code), I-2 with supplement
+3 (the top-level status decides, a conflict is pending), supplement 5 (only a
+`target_deleted` list that names the id counts as marked), M-3 with supplement
+1 (the vault key uses the spelling on disk) and M-2 (`.tmp-*` directories are
+reported, never cleaned).
+
+- **Registered stores that cannot be read** build related and catalog outside
+  the vault, each in its own directory, and then make either the directory or
+  the file itself mode 0000.  Residue has to answer `unverified` with
+  `permission_denied`, and delete has to print exactly one stderr line without
+  a traceback and without a host path.  After the permission is restored the
+  rows the delete could not clean are still there.
+- **The registry file itself** is replaced by a symlink (`os_error`), by text
+  that is not JSON, or by a JSON array (`parse_error`); the default positions
+  must still be cleaned.
+- **Status precedence** covers both formats.  A conflicting candidate that the
+  cascade may rewrite has to be marked; one it must not rewrite (stale hash)
+  has to be reported as pending, never as clean.  The rule for a candidate
+  that only has `metadata.status` is unchanged and stays a guard.
+- **Marking** counts a candidate as marked only when its `target_deleted` list
+  names the memory; the case deletes with the switch off and turns it back on,
+  so residue alone decides.
+- **The vault key** case builds bm25s with the vault path spelled in lower
+  case, deletes with the real spelling and checks residue with the upper case
+  spelling.  It skips, with a reason, on a case-sensitive filesystem.
+- **Leftover `.tmp-*` directories** are created next to a real build and must
+  survive delete and residue byte for byte; residue has to report them.
 
 ## How the closed-state golden is built
 

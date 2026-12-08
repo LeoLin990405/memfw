@@ -32,6 +32,8 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+
+import yaml
 from pathlib import Path
 from typing import Any
 
@@ -380,6 +382,34 @@ class Sandbox:
             return []
         return sorted(path for path in directory.iterdir() if path.is_file())
 
+    def registry_file(self) -> Path:
+        """The one derived-store registry file this vault wrote."""
+
+        files = [path for path in self.derived_registry_files() if path.suffix == ".json"]
+        assert len(files) == 1, f"应当恰好一个登记文件：{files}"
+        return files[0]
+
+    def build_registered_outside(self) -> tuple[Path, Path, Path, Path]:
+        """Build related and catalog outside the vault, each in its own directory.
+
+        The two directories are separate on purpose: a case can make one of them
+        unreachable without touching the other, and the registry then names two
+        paths whose parents differ.
+        """
+
+        related_dir = self.root / "outside-related"
+        catalog_dir = self.root / "outside-catalog"
+        related_dir.mkdir(parents=True, exist_ok=True)
+        catalog_dir.mkdir(parents=True, exist_ok=True)
+        related = related_dir / "rel.sqlite"
+        catalog = catalog_dir / "cat.sqlite3"
+        related_run = self.build_related(db=related)
+        assert related_run.rc == 0, f"memory-related-build 失败：{related_run}"
+        catalog_run = self.build_catalog(db=catalog)
+        assert catalog_run.rc == 0, f"catalog build 失败：{catalog_run}"
+        assert related.is_file() and catalog.is_file(), "两个登记库都应当写出文件"
+        return related_dir, catalog_dir, related, catalog
+
     # -- delete / residue -------------------------------------------------
 
     def delete(self, memory_id: str, **kw: Any) -> Run:
@@ -545,6 +575,19 @@ class Sandbox:
         planted.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
         return planted
 
+    def stage_referencing_markdown_candidate(self) -> Path:
+        """Stage one Markdown candidate whose related list names the target."""
+
+        self.mcp_remember(
+            content=REFERENCING_CANDIDATE_BODY,
+            title=REFERENCING_CANDIDATE_TITLE,
+            related=[TARGET_ID],
+            privacy="public",
+        )
+        files = [path for path in self.candidate_files() if path.suffix == ".md"]
+        assert len(files) == 1, f"应当恰好一份 Markdown 候选：{files}"
+        return files[0]
+
     # -- file helpers -----------------------------------------------------
 
     def memory_file(self, memory_id: str) -> Path:
@@ -672,6 +715,62 @@ def candidate_frontmatter(path: Path) -> bytes:
     """The frontmatter block of a candidate file, delimiters included."""
 
     return split_frontmatter(path.read_bytes())[0]
+
+
+def candidate_frontmatter_mapping(path: Path) -> dict[str, Any]:
+    """The frontmatter of a Markdown candidate, parsed as YAML."""
+
+    block = candidate_frontmatter(path).decode("utf-8")
+    body = block[len("---\n") : -len("---\n")] if block.endswith("---\n") else block
+    mapping = yaml.safe_load(body)
+    assert isinstance(mapping, dict), f"候选 frontmatter 应为映射：{path}"
+    return mapping
+
+
+def rewrite_candidate_frontmatter(
+    path: Path,
+    *,
+    top_status: str | None = None,
+    metadata_status: str | None = None,
+    target_deleted: list[str] | None = None,
+) -> None:
+    """Set status fields of a staged Markdown candidate, leaving the body alone.
+
+    A candidate hash covers the body only (measured: a candidate whose
+    frontmatter was edited this way is still rewritten by the cascade), so the
+    edited file stays a candidate the cascade is allowed to mark.
+    """
+
+    lines = path.read_text(encoding="utf-8").split("\n")
+    out: list[str] = []
+    in_metadata = False
+    inserted_top = False
+    inserted_metadata = False
+    for line in lines:
+        if line == "metadata:":
+            out.append(line)
+            if metadata_status is not None:
+                out.append('  status: "' + metadata_status + '"')
+                inserted_metadata = True
+            in_metadata = True
+            continue
+        if in_metadata and line and not line.startswith(" "):
+            in_metadata = False
+        if not inserted_top and not in_metadata and line.startswith('type: "candidate"'):
+            out.append(line)
+            if top_status is not None:
+                out.append('status: "' + top_status + '"')
+            if target_deleted is not None:
+                out.append("target_deleted:")
+                for item in target_deleted:
+                    out.append('- "' + item + '"')
+            inserted_top = True
+            continue
+        out.append(line)
+    assert inserted_top, f"没有找到 frontmatter 顶层的 type 行：{path}"
+    if metadata_status is not None:
+        assert inserted_metadata, f"没有找到 frontmatter 的 metadata 块：{path}"
+    path.write_text("\n".join(out), encoding="utf-8")
 
 
 def count_rows(db: Path, sql: str, params: tuple[Any, ...] = ()) -> int:

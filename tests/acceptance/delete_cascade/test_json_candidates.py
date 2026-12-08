@@ -6,9 +6,12 @@ product status "staged", which r1 did not count as pending, and r1 never looked
 at the body or title of a JSON candidate for the memory token.  A candidate
 that still referenced a deleted memory therefore produced clean: true.
 
-The ruling requires one whitelist for both formats (top-level status and
-metadata.status are both read), and whole-token matching of mem:<id> in the
-string fields of a JSON candidate.
+The ruling of 2026-12-08 (I-2 with supplement 3) requires one whitelist for
+both formats, with the writer status at the top level deciding: a
+metadata.status that disagrees makes the candidate pending, and
+metadata.status is only consulted when there is no top-level status.  It also
+requires whole-token matching of mem:<id> in the string fields of a JSON
+candidate.
 """
 
 from __future__ import annotations
@@ -180,12 +183,26 @@ def test_a_settled_json_candidate_is_not_reported_as_residue(vault: Sandbox) -> 
     assert rows.get("marked", 0) == 0, f"已审结的候选不得被改写：{check}"
 
 
-def test_the_metadata_status_of_a_json_candidate_is_honoured(vault: Sandbox) -> None:
-    """Audit I-2 control (guard).
+def test_the_top_level_status_of_a_json_candidate_wins_over_metadata_status(
+    vault: Sandbox,
+) -> None:
+    """Ruling 2026-12-08 I-2 (new behaviour).
 
-    The ruling requires the same whitelist function for both formats and both
-    status fields.  A candidate whose top-level status says staged while its
-    metadata says approved is settled, so it must not be reported.
+    Requirement: 删除级联清理派生存储
+    Scenario: JSON 候选的顶层状态与 metadata 状态冲突时按待审处理
+
+    GIVEN a JSON candidate whose top-level status is the writer status
+    "staged" while metadata.status claims "approved", and which the cascade
+    cannot rewrite because its content_sha256 no longer matches.
+    WHEN the target is deleted and residue runs.
+    THEN the conflicting candidate counts as pending: delete commits and
+    prints exactly one stderr line naming candidates, and residue exits 1 with
+    one pending row and a remedy.  It must never be reported clean.
+
+    New behaviour: this case used to assert the opposite (metadata.status
+    settled the candidate).  r2 counted any settled status among the two
+    fields, so the candidate was treated as settled and residue answered
+    clean: true.
     """
 
     require_binaries(MEMFW_TAILNET.name)
@@ -200,10 +217,18 @@ def test_the_metadata_status_of_a_json_candidate_is_honoured(vault: Sandbox) -> 
     assert document["status"] == "staged" and document["metadata"]["status"] == "approved"
 
     deleted = vault.delete(TARGET_ID)
-    assert deleted.rc == 0, f"delete 失败：{deleted}"
+    assert not deleted.timed_out, f"delete 没有在限时内返回：{deleted}"
+    assert deleted.rc == 0, f"标记不了的候选不得阻止已提交的删除：{deleted}"
+    lines = [line for line in deleted.err.splitlines() if line.strip()]
+    assert len(lines) == 1, (
+        f"候选标记失败应当恰好打一行 stderr 提示，实际 {len(lines)} 行：{deleted.err!r}"
+    )
+    assert "candidates" in lines[0], f"这一行应当点名 candidates：{lines[0]!r}"
 
     rc, report = vault.residue_json(TARGET_ID)
-    assert rc == 0, f"metadata.status 已审结，退出码应为 0，实际 {rc}：{report}"
-    assert report["clean"] is True, f"clean 应为真：{report}"
+    assert rc == 1, f"冲突按待审处理，退出码应为 1，实际 {rc}：{report}"
+    assert report["clean"] is False, f"clean 应为假：{report}"
+    assert "candidates" in report["residue"], f"residue 列表应含 candidates：{report['residue']}"
     check = checks_by_store(report)["candidates"][0]
-    assert check["rows"].get("pending", 0) == 0, f"不得算待审：{check}"
+    assert check["rows"].get("pending") == 1, f"冲突的候选应当算待审：{check}"
+    assert check.get("remedy"), f"残留的 store 应给 remedy：{check}"
