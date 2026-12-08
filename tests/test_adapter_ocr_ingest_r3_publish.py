@@ -468,3 +468,21 @@ def test_md_unreadable_candidate_before_commit_still_stops(tmp_path: Path) -> No
     assert (r.returncode, r.stderr) == (1, "error: invalid_candidate\n")
     assert _snap(tmp_path) == before
 
+
+# ---------------------------------------------------------------------------
+# M-f: no stranded ``.tmp-meta-<id>-*`` when the interim sidecar is the final one.
+# ---------------------------------------------------------------------------
+
+
+def test_mf_no_temp_sidecar_left_after_a_kill_at_the_very_end(tmp_path: Path) -> None:
+    w = W3(tmp_path)
+    cid = w.stage(source_sha=SRC_X3, body=BODY_A, privacy="public")
+    r = w.approve3(cid)
+    assert r.returncode == 0, r.stderr
+    rel = str(json.loads(r.stdout)["path"])
+    w.stage(source_sha=SRC_X3, body=BODY_B, privacy="local-private", supersedes=rel)
+    r = w.approve3(cid, R3_KILL_AFTER_MARKER_UNLINK="1")
+    assert r.returncode == 137, r.stderr
+    assert not (w.cands / f".publish-{cid}.json").exists()
+    assert w.residue() == [], "a temp sidecar outlived the marker"
+    assert w.catalog_privacy(rel) == "local-private"

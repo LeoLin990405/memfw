@@ -1742,6 +1742,14 @@ def approve_candidate(
                             meta_stage = (
                                 "final" if interim_sidecar_bytes == sidecar_bytes else "interim"
                             )
+                            if meta_stage == "final" and tmp_meta_name is not None:
+                                # The staged final sidecar is not needed; drop it
+                                # while the marker still names this publish, so
+                                # a kill can never strand it (r3, M-f).
+                                _unlink_strict(
+                                    meta_dir_fd, tmp_meta_name, error_code=UNSAFE_VAULT
+                                )
+                                tmp_meta_name = None
 
                         _maybe_fail_approve("before_note_rename")
 
@@ -1784,6 +1792,7 @@ def approve_candidate(
                         _maybe_fail_approve("after_note_rename")
 
                         if meta_stage != "final":
+                            assert tmp_meta_name is not None
                             os.replace(
                                 tmp_meta_name,
                                 sidecar_filename,
