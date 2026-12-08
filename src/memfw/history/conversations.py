@@ -306,22 +306,47 @@ class IngestCounts:
         return out | self.extra
 
 
+_SYNC_SAVEPOINT = "memfw_sessions_sync"
+
+
 def _sync_sessions(connection: sqlite3.Connection) -> None:
     """Re-aggregate the sessions this transaction touched (``conversation_sessions``).
 
-    A no-op when the summary table was never built. A failure that leaves the
-    transaction open keeps the dirty keys, so readers see the table as stale
-    and group the turns instead, and the turns are still committed. A failure
-    that rolled the transaction back (a full disk, an I/O error) is raised: the
-    caller then counts the session as failed instead of reporting turns that
-    were never committed.
+    A no-op when the summary table was never built. The sync runs inside a
+    savepoint. A sync that fails (a row ``memfw_ts_key`` cannot read, a
+    foreign writer's bad text) is rolled back to that savepoint: the dirty keys
+    stay, readers see the table as stale and group the turns instead, and the
+    caller's own writes (the turns) are kept and committed as usual.
+
+    Only a failure that rolled back a transaction the caller had *already
+    open* (a full disk, an I/O error) is raised: the caller then counts the
+    session as failed instead of reporting turns that were never committed.
+    When the caller had nothing open (an unchanged session, the end-of-pass
+    sync) there is nothing of its own to lose, and the failure is not raised.
     """
 
+    caller_open = connection.in_transaction
+    try:
+        connection.execute(f"SAVEPOINT {_SYNC_SAVEPOINT}")
+    except sqlite3.Error:
+        if caller_open and not connection.in_transaction:
+            raise
+        return
     try:
         conversation_sessions.sync(connection)
     except sqlite3.Error:
         if not connection.in_transaction:
-            raise
+            if caller_open:
+                raise
+            return
+        try:
+            connection.execute(f"ROLLBACK TO {_SYNC_SAVEPOINT}")
+            connection.execute(f"RELEASE {_SYNC_SAVEPOINT}")
+        except sqlite3.Error:
+            if caller_open and not connection.in_transaction:
+                raise
+        return
+    connection.execute(f"RELEASE {_SYNC_SAVEPOINT}")
 
 
 class ConversationStore:
