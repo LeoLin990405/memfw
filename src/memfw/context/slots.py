@@ -40,6 +40,7 @@ from memfw.ports.context import (
     SlotRequest,
 )
 from memfw.ports.types import PATH_REF_RE, check_name
+from memfw.ports.working import WORKING_SLOT_NAME, WORKING_SLOT_TIMEOUT_S
 
 from .core import (
     CORE_SLOT,
@@ -56,6 +57,7 @@ TOPICS_SLOT = "topics"
 META_SLOT = "meta"
 TASK_SLOT = "task"
 RECALL_SLOT = "recall"
+WORKING_SLOT = WORKING_SLOT_NAME
 #: Valid values for the ``phase`` argument when ``runtime.context.extended`` is on.
 CONTEXT_PHASES: Final[tuple[str, ...]] = ("start", "query", "closing")
 #: Phases that assemble slots (``closing`` assembles no slots).
@@ -113,6 +115,14 @@ OPTIONAL_SLOT_SPECS: Final[Mapping[str, OptionalSlotSpec]] = MappingProxyType(
             enabled=lambda opts: bool(
                 getattr(opts, "context_extended", False)
                 and getattr(opts, "context_recall", False)
+            ),
+        ),
+        WORKING_SLOT: OptionalSlotSpec(
+            name=WORKING_SLOT,
+            phases=("start",),
+            timeout_s=WORKING_SLOT_TIMEOUT_S,
+            enabled=lambda opts: bool(
+                getattr(opts, "context_extended", False) and getattr(opts, "working_enabled", False)
             ),
         ),
     }
@@ -479,7 +489,7 @@ class _SlotOutcome:
 
 
 def assemble_pack(
-    providers: Sequence[ContextSlotProvider],
+    providers: Sequence[ContextSlotProvider | ContextSlot],
     request: SlotRequest,
     *,
     timeouts: Mapping[str, float],
@@ -487,7 +497,7 @@ def assemble_pack(
     inflight: SlotInflight | None = None,
     slot_budgets: Mapping[str, int] | None = None,
 ) -> ContextPack:
-    """One pack from ``providers``, in their order; a failing slot is degraded, not fatal."""
+    """Assemble providers and resolved slots in order; isolate provider failures to that slot."""
 
     names = [provider.name for provider in providers]
     if len(set(names)) != len(names):
@@ -524,15 +534,23 @@ def assemble_pack(
             except ValueError:
                 reason = DEGRADED_INVALID
             # The class name only: a message can carry vault paths or content.
-            _log.warning(
-                "context slot %s degraded: %s (%s)", provider.name, reason, type(exc).__name__
+            # Once the working slot has already missed its deadline, this thread
+            # is abandoned. The later exception is diagnostic, so it stays at debug.
+            slot_deadline = started + float(timeouts.get(provider.name, default_timeout))
+            log = (
+                _log.debug
+                if provider.name == WORKING_SLOT and completed_at > slot_deadline
+                else _log.warning
             )
+            log("context slot %s degraded: %s (%s)", provider.name, reason, type(exc).__name__)
             outcomes[provider.name] = _SlotOutcome(degraded=reason, completed_at=completed_at)
         finally:
             inflight.release(provider.name)
             finished.set()
 
     for provider in providers:
+        if isinstance(provider, ContextSlot):
+            continue
         if not inflight.acquire(provider.name):
             _log.warning("context slot %s degraded: %s", provider.name, DEGRADED_BUSY)
             outcomes[provider.name] = _SlotOutcome(degraded=DEGRADED_BUSY, completed_at=started)
@@ -557,6 +575,9 @@ def assemble_pack(
 
     slots: list[ContextSlot] = []
     for provider in providers:
+        if isinstance(provider, ContextSlot):
+            slots.append(provider)
+            continue
         name = provider.name
         if name in done:
             deadline = started + float(timeouts.get(name, default_timeout))
@@ -603,6 +624,7 @@ __all__ = [
     "TASK_SLOT",
     "TOPICS_SLOT",
     "VALID_SLOT_PHASES",
+    "WORKING_SLOT",
     "CoreSlotProvider",
     "HandoffSlotProvider",
     "MetaFeed",

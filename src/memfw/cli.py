@@ -110,6 +110,7 @@ from .stats import measure_runtime
 from .storage.evidence import gate_evidence_classes
 from .storage.operations import lookup_current
 from .tiers import BudgetAwareTierPolicy
+from .working.cli import app as working_app
 
 app = typer.Typer(help="Local-first Markdown memory vault", no_args_is_help=True)
 index_app = typer.Typer(help="Manage the disposable trigram FTS5 index")
@@ -159,6 +160,7 @@ app.add_typer(conversations_app, name="conversations")
 app.add_typer(project_app, name="project")
 app.add_typer(attach_app, name="attach")
 app.add_typer(graph_app, name="graph")
+app.add_typer(working_app, name="working")
 app.command("handoff")(handoff_command)
 capture_app.command(name="confirm")(confirm_command)
 
@@ -1739,7 +1741,10 @@ def _parse_now(raw: str | None) -> datetime | None:
         raise typer.BadParameter("--now must be an ISO-8601 timestamp with timezone") from exc
     if value.tzinfo is None or value.utcoffset() is None:
         raise typer.BadParameter("--now must include a timezone")
-    return value.astimezone(UTC)
+    try:
+        return value.astimezone(UTC)
+    except OverflowError as exc:
+        raise typer.BadParameter("--now is out of supported UTC range") from exc
 
 
 def _show_version(value: bool) -> None:
@@ -3349,8 +3354,12 @@ def eval_context(
             moment = _datetime.fromisoformat(now.replace("Z", "+00:00"))
         except ValueError as exc:
             raise typer.BadParameter("--now must be an ISO 8601 instant") from exc
-        if moment.tzinfo is None:
+        if moment.tzinfo is None or moment.utcoffset() is None:
             raise typer.BadParameter("--now must include a timezone")
+        try:
+            moment = moment.astimezone(UTC)
+        except OverflowError as exc:
+            raise typer.BadParameter("--now is out of supported UTC range") from exc
     options = EvalOptions(
         policy=policy,
         tenant=tenant,
@@ -4318,6 +4327,7 @@ HELP_PANELS: dict[str, str] = {
     "memory-related-build": PANEL_OPS,
     "history": PANEL_OPS,
     "conversations": PANEL_OPS,
+    "working": PANEL_OPS,
     "privacy": PANEL_OPS,
     "eval": PANEL_OPS,
     # Read-only exits to other tools.

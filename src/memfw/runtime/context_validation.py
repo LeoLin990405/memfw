@@ -20,6 +20,7 @@ from memfw.context import (
     RECALL_SLOT,
     SLOT_NAMES,
     TOPICS_SLOT,
+    WORKING_SLOT,
     OptionalSlotSpec,
     context_request,
     if_version_request,
@@ -211,6 +212,9 @@ def validate_context_call(
                 raise ValueError("invalid_argument:slots:phase_mismatch")
             known_set = set(known_slots)
             for item in slots:
+                # L3 r6: a query slot outside the allowed set, including a
+                # disabled optional slot, is phase_mismatch. Do not skip it
+                # into the older "unknown slot" text.
                 allowed = _slot_allowed_in_phase(item, "query", optional_slot_specs)
                 if allowed is not True or item not in known_set:
                     raise ValueError("invalid_argument:slots:phase_mismatch")
@@ -224,6 +228,10 @@ def validate_context_call(
         else:
             if isinstance(slots, list):
                 for item in slots:
+                    # L3 r6 checks every named start slot. A disabled
+                    # query-only slot (recall) is phase_mismatch. A disabled
+                    # start slot (working) is allowed here, then slots_request
+                    # keeps the old unknown-slot text.
                     if isinstance(item, str):
                         allowed = _slot_allowed_in_phase(item, "start", optional_slot_specs)
                         if allowed is False:
@@ -245,6 +253,9 @@ def validate_context_call(
         else:
             _validate_forbidden_query(query)
             query_val = None
+
+    if WORKING_SLOT in names and session_ref_val is None:
+        raise ValueError("invalid_argument:session_ref:required")
 
     expected = if_version_request(version, if_version)
     return ValidatedContextRequest(

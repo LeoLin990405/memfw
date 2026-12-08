@@ -49,6 +49,9 @@ from memfw.mcp.schema import (
     SEARCH_POLICIES,
     SERVER_INFO,
     TOOLS,
+    WORKING_READ_TOOL,
+    WORKING_UPDATE_TOOL,
+    conversations_handoff_tool_with_working,
 )
 from memfw.mcp.tools_attachments import ATTACHMENT_TOOLS, AttachmentTools
 from memfw.mcp.tools_context import ContextTools
@@ -74,6 +77,7 @@ from memfw.mcp.tools_search import (
     _RawHashCache,
 )
 from memfw.mcp.tools_usage import UsageTools
+from memfw.mcp.tools_working import WorkingTools
 from memfw.ports.privacy import clearance_is_valid
 from memfw.runtime.fleet_compat import (
     compat_clearance_is_valid,
@@ -124,6 +128,7 @@ class Gateway(
     ConversationTools,
     DreamTools,
     UsageTools,
+    WorkingTools,
     AttachmentTools,
     FleetCompatTools,
     ProtocolMixin,
@@ -167,7 +172,17 @@ class Gateway(
         if os.environ.get("MEMFW_KNOWLEDGE_CARDS") == "1":
             listed = [*listed, CARD_READ_TOOL]
         if self.fleet_compat_enabled():
-            return compat_tools(listed)
+            listed = compat_tools(listed)
+        if self.working_enabled():
+            listed = [
+                (
+                    conversations_handoff_tool_with_working(tool)
+                    if tool["name"] in ("conversations_handoff", "conversation_handoff")
+                    else tool
+                )
+                for tool in listed
+            ]
+            listed = [*listed, WORKING_UPDATE_TOOL, WORKING_READ_TOOL]
         return listed
 
     @staticmethod
@@ -192,12 +207,19 @@ class Gateway(
             table["memory_used"] = lambda args: self.memory_used(
                 args.get("ids"), args.get("session_ref")
             )
+        if self.working_enabled():
+            table["working_update"] = self.working_update_call
+            table["working_read"] = self.working_read_call
         if self.attachment_tools_enabled():
             table.update(self.attachment_handlers())
         if self.fleet_compat_enabled():
             table.update(self.compat_handlers())
             return {
-                name: (fn if name == "recall" else self._wrap_compat_arg_guard(fn))
+                name: (
+                    fn
+                    if name in ("recall", "working_update", "working_read")
+                    else self._wrap_compat_arg_guard(fn)
+                )
                 for name, fn in table.items()
             }
         return table
@@ -232,6 +254,13 @@ class Gateway(
                 app=str(args["app"]) if args.get("app") else None,
                 for_agent=str(args["for_agent"]) if args.get("for_agent") else None,
                 max_bytes=int(args.get("max_bytes") or 16384),
+                working_app_unpinned=self._is_fleet_app_unpinned(),
+                **({"session_ref": args["session_ref"]} if "session_ref" in args else {}),
+                **(
+                    {"include_working": args["include_working"]}
+                    if "include_working" in args
+                    else {}
+                ),
             ),
             "memory_search": lambda args: self.search(
                 str(args.get("query") or ""),

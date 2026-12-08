@@ -140,6 +140,8 @@ UNITS: Final[dict[str, str]] = {
     "memfw.edges": "L1-projection",
     # Disposable usage signals (C5 ``memory_used``); never written to the vault.
     "memfw.usage": "L1-projection",
+    # Disposable session working graph (L3b); never written to the vault.
+    "memfw.working": "L1-projection",
     # Human-facing board projections (O1a Obsidian); read-only on the vault.
     "memfw.projections": "L1-projection",
     # --- L1 read paths over the projections.
@@ -177,6 +179,7 @@ UNITS: Final[dict[str, str]] = {
     "memfw.attachments.cli": "L5-interface",
     "memfw.attachments.proxy_cli": "L5-interface",
     "memfw.ontology.cli": "L5-interface",
+    "memfw.working.cli": "L5-interface",
     "memfw.notes.mcp": "L5-interface",
 }
 
@@ -212,6 +215,7 @@ SAME_LAYER_ALLOWED: Final[dict[tuple[str, str], str]] = {
     ("memfw.cli", "memfw.handoff.cli"): "mounts sub-app",
     ("memfw.cli", "memfw.history.cli"): "mounts sub-app",
     ("memfw.cli", "memfw.ontology.cli"): "mounts sub-app",
+    ("memfw.cli", "memfw.working.cli"): "mounts sub-app",
     ("memfw.cli", "memfw.notes.mcp"): "`memfw notes mcp` serves it",
 }
 

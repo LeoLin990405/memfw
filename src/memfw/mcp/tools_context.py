@@ -51,7 +51,22 @@ class ContextTools(GatewayBase):
         ignored without error and output is byte-identical to 0.8.0.
         """
 
-        caller_app = self._effective_caller_app()
+        working_app_unpinned = self._is_fleet_app_unpinned()
+        anonymous_working = (
+            working_app_unpinned
+            and getattr(self, "_operator_init_rejected", False)
+            and self.runtime.allows_anonymous_working_context(
+                v=v,
+                policy=policy,
+                slots=slots,
+                if_version=if_version,
+                slot_budgets=slot_budgets,
+                phase=phase,
+                query=query,
+                session_ref=session_ref,
+            )
+        )
+        caller_app = "" if anonymous_working else self._effective_caller_app()
         return self.runtime.memory_context(
             limit_tokens,
             v=v,
@@ -63,6 +78,7 @@ class ContextTools(GatewayBase):
             query=query,
             session_ref=session_ref,
             app=caller_app,
+            working_app_unpinned=working_app_unpinned,
             repository_factory=self._repo,
         )
 

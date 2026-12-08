@@ -240,6 +240,24 @@ def test_r5_regression_start_and_no_phase_and_closed_mode_preserve_unknown_slot_
             )
         assert str(none_exc.value) == expected_ext
 
+    # Disabled recall is query-only. L3 start rejects it as phase_mismatch
+    # before the unknown-slot text. A disabled working slot is different:
+    # working is legal in start, so that name stays an unknown slot.
+    with pytest.raises(ValueError) as disabled_recall:
+        validate_context_call(
+            v=2,
+            policy=None,
+            slots=["recall"],
+            if_version=None,
+            slot_budgets=None,
+            phase="start",
+            query=None,
+            session_ref=None,
+            extended=True,
+            known_slots=SLOT_NAMES,
+        )
+    assert str(disabled_recall.value) == "invalid_argument:slots:phase_mismatch"
+
     # Closed mode (extended=False) preserves legacy unknown-slot error text even if phase="query"
     with pytest.raises(ValueError) as baseline_closed:
         slots_request(2, ["unknown-synthetic-slot"], SLOT_NAMES)
