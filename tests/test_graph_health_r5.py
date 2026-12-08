@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 from contextlib import closing
@@ -13,7 +14,11 @@ from pathlib import Path
 import pytest
 
 from memfw.core.repository import Repository
-from memfw.graph_health.projections import open_projection_sqlite_readonly
+from memfw.graph_health import _sqlite_snapshot
+from memfw.graph_health.projections import (
+    load_related_projection,
+    open_projection_sqlite_readonly,
+)
 
 _WRITER = """\
 import sqlite3
@@ -228,20 +233,7 @@ def test_stray_wal_checks_page_size_then_refuses_non_wal_header(
     assert opened is None
 
 
-@pytest.mark.parametrize(
-    "addition",
-    [
-        "budget_mode: [body]\n",
-        "budget_scope: {a: 1}\n",
-        "knowledge_protection_boost: " + ("9" * 400) + "\n",
-    ],
-)
-def test_malformed_vault_yaml_is_fixed_cli_error(tmp_path: Path, addition: str) -> None:
-    vault = tmp_path / "vault"
-    home = tmp_path / "home"
-    Repository(vault).init()
-    config = vault / "vault.yaml"
-    config.write_text(config.read_text() + addition)
+def _graph_health_cli(cwd: Path, vault: Path, home: Path) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env.update(
         {
@@ -268,14 +260,113 @@ def test_malformed_vault_yaml_is_fixed_cli_error(tmp_path: Path, addition: str) 
             "--root",
             str(vault),
         ],
-        cwd=tmp_path,
+        cwd=cwd,
         env=env,
         capture_output=True,
         text=True,
         check=False,
         timeout=30,
     )
+    return proc
+
+
+@pytest.mark.parametrize(
+    "addition",
+    [
+        "budget_mode: [body]\n",
+        "budget_scope: {a: 1}\n",
+        "knowledge_protection_boost: " + ("9" * 400) + "\n",
+    ],
+)
+def test_malformed_vault_yaml_is_fixed_cli_error(tmp_path: Path, addition: str) -> None:
+    vault = tmp_path / "vault"
+    home = tmp_path / "home"
+    Repository(vault).init()
+    config = vault / "vault.yaml"
+    config.write_text(config.read_text() + addition)
+    proc = _graph_health_cli(tmp_path, vault, home)
     assert proc.returncode == 2
     assert proc.stderr == "error: graph_health_failed\n"
     assert proc.stdout == ""
     assert "Traceback" not in proc.stderr
+
+
+def _wal_checksum(data: bytes, s0: int, s1: int) -> tuple[int, int]:
+    words = struct.unpack(f">{len(data) // 4}I", data)
+    for index in range(0, len(words), 2):
+        s0 = (s0 + words[index] + s1) & 0xFFFFFFFF
+        s1 = (s1 + words[index + 1] + s0) & 0xFFFFFFFF
+    return s0, s1
+
+
+def _uncommitted_wal(page_size: int, frames: int) -> bytes:
+    """A big-endian WAL with a valid header and only checksum-valid non-commit frames."""
+    salt1, salt2 = 0x01020304, 0x05060708
+    head = struct.pack(">6I", 0x377F0683, 3007000, page_size, 0, salt1, salt2)
+    s0, s1 = _wal_checksum(head, 0, 0)
+    out = bytearray(head + struct.pack(">2I", s0, s1))
+    for page_number in range(1, frames + 1):
+        prefix = struct.pack(">2I", page_number, 0)
+        page = bytes([page_number]) * page_size
+        s0, s1 = _wal_checksum(prefix, s0, s1)
+        s0, s1 = _wal_checksum(page, s0, s1)
+        out += prefix + struct.pack(">4I", salt1, salt2, s0, s1) + page
+    return bytes(out)
+
+
+def test_rollback_header_with_uncommitted_wal_of_other_page_size_is_unavailable(
+    tmp_path: Path,
+) -> None:
+    """Only the WAL page-size pre-check rejects this input.
+
+    The main header is in rollback mode and the WAL has a valid header but no
+    commit frame, so the committed-frame check does not apply and the WAL would
+    not be applied either. A page size that differs from the main database
+    still makes the snapshot unavailable.
+    """
+    database = tmp_path / "projection.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("PRAGMA page_size=4096")
+        connection.execute("PRAGMA journal_mode=DELETE")
+        connection.execute("CREATE TABLE related_items(id TEXT, hash TEXT, source TEXT)")
+        connection.commit()
+    image = database.read_bytes()
+    assert image[18:20] == b"\x01\x01"
+    assert int.from_bytes(image[16:18], "big") == 4096
+    wal = _uncommitted_wal(512, frames=2)
+    header = _sqlite_snapshot._valid_wal_header(wal)
+    assert header is not None
+    assert header[0] == 512
+    assert not _sqlite_snapshot._wal_has_committed_frame(wal, header)
+    database.with_name(database.name + "-wal").write_bytes(wal)
+
+    before = _fingerprint(tmp_path)
+    assert open_projection_sqlite_readonly(database) is None
+    status, edges = load_related_projection(database, [])
+    assert _fingerprint(tmp_path) == before
+    assert (status.status, status.projected_at, status.reason) == (
+        "unavailable",
+        None,
+        "related_projection_unreadable",
+    )
+    assert edges is None
+
+
+def test_deeply_nested_memory_frontmatter_is_fixed_cli_error(tmp_path: Path) -> None:
+    """A RecursionError while loading memories maps to the fixed graph error."""
+    vault = tmp_path / "vault"
+    home = tmp_path / "home"
+    repository = Repository(vault)
+    repository.init()
+    repository.add("Alpha", "body", memory_id="m-a", privacy="shared")
+    (memory,) = vault.rglob("m-a*.md")
+    text = memory.read_text()
+    assert text.startswith("---\n")
+    memory.write_text("---\nnested: " + "[" * 5000 + "]" * 5000 + "\n" + text[4:])
+    with pytest.raises(RecursionError):
+        repository.list()
+
+    proc = _graph_health_cli(tmp_path, vault, home)
+    assert proc.returncode == 2
+    assert proc.stderr == "error: graph_health_failed\n"
+    assert proc.stdout == ""
