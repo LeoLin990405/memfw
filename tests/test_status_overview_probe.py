@@ -329,7 +329,9 @@ def test_unloadable_factory_is_a_config_error_not_a_source(
     assert not counter.exists()
 
 
-@pytest.mark.parametrize("raised", ["SystemExit(3)", "SystemExit('memfw 0.8.1')", "GeneratorExit()"])
+@pytest.mark.parametrize(
+    "raised", ["SystemExit(3)", "SystemExit('memfw 0.8.1')", "GeneratorExit()"],
+)
 def test_factory_raising_system_exit_is_a_config_error_end_to_end(
     vault, isolated_home, tmp_path, raised,
 ):
