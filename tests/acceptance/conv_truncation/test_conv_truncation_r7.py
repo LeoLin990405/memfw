@@ -34,13 +34,16 @@ How the files are driven
 - Cost reservation of one attempt: ``(E*in + M*out) / 1e6`` with
   ``M = 1024``; ``price_in_per_mtok: 0`` where ``E`` must not matter.
 
-Strict xfail
-------------
-Nodes that fail on the r6 delivery ``3104152c`` carry
+Markers
+-------
+The 26 nodes that failed on the r6 delivery ``3104152c`` carried
 ``xfail(strict=True, raises=AssertionError, reason="closed by
-fix-conv-summary-truncation r7 ...")``.  Every other node passes on
-``3104152c`` and runs plain.  A broken premise raises ``PreconditionError``
-(not an ``AssertionError``), which a strict xfail never swallows.
+fix-conv-summary-truncation r7 ...")`` until test round 8, which removed
+them (planner rulings 「依据复审 #7」 验收口径 (4)); every node runs plain.
+Round 8 also turned the three "merged text or int is sent" controls into
+refusals (I13) and made the M16 recursive-anchor read a mandatory
+``IntegrityError`` (验收口径 (2)).  A broken premise raises
+``PreconditionError`` (not an ``AssertionError``).
 
 Everything is synthetic; the only sockets go to a loopback stand-in.
 """
@@ -73,24 +76,6 @@ from test_conv_truncation_r6 import (
     run_from_disk,
 )
 
-
-def _closed_by_r7(item: str) -> pytest.MarkDecorator:
-    return pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason=f"closed by fix-conv-summary-truncation r7 ({item})",
-    )
-
-
-XFAIL_I11 = _closed_by_r7(
-    "I11: a money key merged in by '<<:' is a float and is accepted on 3104152c"
-)
-XFAIL_I12 = _closed_by_r7(
-    "I12: _MONEY rounds half-even with Emin=-999999 on 3104152c (underflow / round-down)"
-)
-XFAIL_M15 = _closed_by_r7("M15: empty vault.yaml raises AttributeError on 3104152c")
-XFAIL_M16 = _closed_by_r7("M16: a recursive anchor raises RecursionError on 3104152c")
-XFAIL_M17 = _closed_by_r7("M17: a key sharing an anchor with a money key turns str on 3104152c")
 
 MONEY_KEYS = ("price_in_per_mtok", "price_out_per_mtok", "max_run_cost_usd")
 
@@ -165,7 +150,6 @@ I11_MERGED = [
         "price_in_per_mtok",
         {"price_out_per_mtok": "0.42", "max_run_cost_usd": "10"},
         id="A-in-over-1000-merged",
-        marks=XFAIL_I11,
     ),
     # Audit #6 trigger D: limit 1e-22 below the first reservation, reads equal.
     pytest.param(
@@ -174,7 +158,6 @@ I11_MERGED = [
         "max_run_cost_usd",
         {"price_in_per_mtok": "0", "price_out_per_mtok": "0.42"},
         id="D-limit-1e-22-below-merged",
-        marks=XFAIL_I11,
     ),
     # 决定 3 for each key: an in-range float merged in is refused all the same.
     pytest.param(
@@ -183,7 +166,6 @@ I11_MERGED = [
         "price_in_per_mtok",
         {"price_out_per_mtok": "0.42", "max_run_cost_usd": "10"},
         id="in-0.28-merged",
-        marks=XFAIL_I11,
     ),
     pytest.param(
         "x-defaults: &d\n  price_out_per_mtok: 0.42\n",
@@ -191,7 +173,6 @@ I11_MERGED = [
         "price_out_per_mtok",
         {"price_in_per_mtok": "0.28", "max_run_cost_usd": "10"},
         id="out-0.42-merged",
-        marks=XFAIL_I11,
     ),
     pytest.param(
         "x-defaults: &d\n  max_run_cost_usd: 10.5\n",
@@ -199,7 +180,6 @@ I11_MERGED = [
         "max_run_cost_usd",
         {"price_in_per_mtok": "0.28", "price_out_per_mtok": "0.42"},
         id="limit-10.5-merged",
-        marks=XFAIL_I11,
     ),
     # Nested merge: the anchored mapping itself merges another one.
     pytest.param(
@@ -208,7 +188,6 @@ I11_MERGED = [
         "price_out_per_mtok",
         {"price_in_per_mtok": "0", "max_run_cost_usd": "10"},
         id="out-over-1000-nested-merge",
-        marks=XFAIL_I11,
     ),
     # A merge list; the money value reaches the merged mapping via an anchor.
     pytest.param(
@@ -218,7 +197,6 @@ I11_MERGED = [
         "max_run_cost_usd",
         {"price_in_per_mtok": "0", "price_out_per_mtok": "0.42"},
         id="limit-merge-list-via-anchor",
-        marks=XFAIL_I11,
     ),
 ]
 
@@ -280,7 +258,7 @@ def test_money_merged_in_as_a_float_is_bad_option(
         ),
     ],
 )
-def test_money_merged_in_as_text_or_int_is_accepted_control(
+def test_money_merged_in_as_text_or_int_is_bad_option(
     header: str,
     field: str,
     direct: dict[str, str],
@@ -288,10 +266,13 @@ def test_money_merged_in_as_text_or_int_is_accepted_control(
     monkeypatch: pytest.MonkeyPatch,
     endpoints: Callable[..., RawEndpoint],
 ) -> None:
-    """Control for I11: 决定 3 refuses a merged *float*; a merged quoted
-    string or integer is not a float (exact text either way) and the run is
-    sent as usual (``errors == {}``, at least one request).  It also shows
-    that the merge key itself is not what the I11 cases above refuse.
+    """I13 (planner rulings 「依据复审 #7」): a money value merged in by
+    ``<<:`` is refused whatever YAML reads it as -- here a quoted string or
+    an integer.  Until round 7 this was a control asserting the run is sent
+    (it passed on ``fe4e3b1f``); round 8 turns it into a refusal: two passes
+    from disk, each ``unavailable:bad_option``, no request, nothing spent.
+    The same values written directly in options are sent (see the round-8
+    file's direct-spelling controls).
     """
     monkeypatch.setenv("DEEPSEEK_API_KEY", support.SYNTHETIC_KEY)
     setup = make_setup(tmp_path / "run", monkeypatch)
@@ -306,9 +287,9 @@ def test_money_merged_in_as_text_or_int_is_accepted_control(
         max_run_tokens=10_000_000,
     )
     _require(not isinstance(loaded.get(field), float), loaded)
-    report = run_from_disk(setup)
-    assert report.errors == {}, report
-    assert len(endpoint.requests) >= 1, report
+    for _pass in range(2):
+        report = run_from_disk(setup)
+        _assert_refused_bad_option(report, endpoint, setup)
 
 
 @pytest.mark.parametrize(
@@ -338,8 +319,9 @@ def test_money_merged_in_as_text_or_int_is_accepted_control(
             ("bad_option",),
             id="explicit-float-tag-over-1000",
         ),
-        # An alias to a limit 1e-22 below the reservation: refused as a float
-        # (bad_option) or, read as its text, stopped by the gate.
+        # An alias to a limit 1e-22 below the reservation.  Round 7 also
+        # accepted the gate stopping it (text reading); since round 8 (I13:
+        # anything brought in by an alias is refused) only bad_option.
         pytest.param(
             f"x-anchor:\n  c: &c {_TIGHT_LIMIT}\n",
             {
@@ -347,7 +329,7 @@ def test_money_merged_in_as_text_or_int_is_accepted_control(
                 "price_out_per_mtok": "0.42",
                 "max_run_cost_usd": "*c",
             },
-            ("bad_option", "backend_budget"),
+            ("bad_option",),
             id="alias-limit-1e-22-below",
         ),
     ],
@@ -398,7 +380,7 @@ def test_money_brought_in_by_an_alias_never_sends(
 
 def _i12_param(price: str, *, field: str, quoted: bool, id: str) -> Any:
     literal = "'" + price + "'" if quoted else price
-    return pytest.param(field, literal, id=id, marks=XFAIL_I12)
+    return pytest.param(field, literal, id=id)
 
 
 @pytest.mark.parametrize(
@@ -496,7 +478,7 @@ _EXACT_ONE_LONG = "1." + "0" * 1001
 @pytest.mark.parametrize(
     ("price_out", "sent"),
     [
-        pytest.param(_OVER_PRECISION_PRICE, False, id="price-1e-1001-above-1", marks=XFAIL_I12),
+        pytest.param(_OVER_PRECISION_PRICE, False, id="price-1e-1001-above-1"),
         pytest.param(_EXACT_ONE_LONG, True, id="exact-1-with-1001-zeros-control"),
         pytest.param("1", True, id="int-1-control"),
     ],
@@ -577,9 +559,9 @@ def _read_both(vault: Path) -> list[tuple[str, Any]]:
 
 
 EMPTY_FILES = [
-    pytest.param("", id="empty", marks=XFAIL_M15),
-    pytest.param("# nothing here\n", id="comment-only", marks=XFAIL_M15),
-    pytest.param("\n\n# a\n   \n# b\n", id="blank-and-comments", marks=XFAIL_M15),
+    pytest.param("", id="empty"),
+    pytest.param("# nothing here\n", id="comment-only"),
+    pytest.param("\n\n# a\n   \n# b\n", id="blank-and-comments"),
 ]
 
 
@@ -606,7 +588,6 @@ def test_empty_document_marker_is_an_integrity_error_control(tmp_path: Path) -> 
         assert isinstance(result, IntegrityError), (name, type(result).__name__, result)
 
 
-@XFAIL_M15
 def test_empty_vault_yaml_cli_status_reports_cleanly(tmp_path: Path) -> None:
     """M15 at the CLI: ``memfw conversations status --root <vault>`` on an
     empty ``vault.yaml`` prints no traceback and no ``AttributeError``
@@ -641,38 +622,32 @@ def test_empty_vault_yaml_cli_status_reports_cleanly(tmp_path: Path) -> None:
 
 
 RECURSIVE = [
-    pytest.param("schema_version: 1\nx-loop: &a [*a]\n", id="sequence-elsewhere", marks=XFAIL_M16),
-    pytest.param(
-        "schema_version: 1\nx-loop: &m\n  self: *m\n", id="mapping-elsewhere", marks=XFAIL_M16
-    ),
+    pytest.param("schema_version: 1\nx-loop: &a [*a]\n", id="sequence-elsewhere"),
+    pytest.param("schema_version: 1\nx-loop: &m\n  self: *m\n", id="mapping-elsewhere"),
     pytest.param(
         "schema_version: 1\nconversations:\n  options:\n    extra: &a [*a]\n",
         id="in-options",
-        marks=XFAIL_M16,
     ),
     pytest.param(
         "schema_version: 1\nconversations:\n  options:\n    price_in_per_mtok: &a [*a]\n",
         id="on-a-money-key",
-        marks=XFAIL_M16,
     ),
 ]
 
 
 @pytest.mark.parametrize("text", RECURSIVE)
 def test_recursive_anchor_is_a_controlled_error(text: str, tmp_path: Path) -> None:
-    """M16: a recursive anchor anywhere in ``vault.yaml`` never lets a
-    ``RecursionError`` (or any other non-``MemfwError``) escape from the
-    public readers.  The ruling asks for a controlled error; an
-    ``IntegrityError`` is required whenever the read fails.  (A successful
-    read, as on ``c6205456`` for a loop outside the conversations block, is
-    tolerated; see the round-7 report.)
+    """M16: a recursive anchor anywhere in ``vault.yaml`` is a controlled
+    error.  Round 8 (planner rulings 「依据复审 #7」 验收口径 (2)) makes it
+    mandatory: both public readers raise ``IntegrityError`` -- never a
+    ``RecursionError`` or another non-``MemfwError``, and never a successful
+    read (round 7 still tolerated one).
     """
     from memfw.core.errors import IntegrityError
 
     vault = _write(tmp_path / "vault", text)
     for name, result in _read_both(vault):
-        if isinstance(result, BaseException):
-            assert isinstance(result, IntegrityError), (name, type(result).__name__)
+        assert isinstance(result, IntegrityError), (name, type(result).__name__, result)
 
 
 def _other_value(config: dict[str, Any], path: tuple[str, ...]) -> Any:
@@ -689,7 +664,6 @@ SHARED_ANCHOR = [
         ("retrieval_extra", "weight"),
         0.28,
         id="anchor-on-money-alias-elsewhere",
-        marks=XFAIL_M17,
     ),
     pytest.param(
         "schema_version: 1\nx-anchor:\n  weight: &p 0.28\nconversations:\n  options:\n"
@@ -697,7 +671,6 @@ SHARED_ANCHOR = [
         ("x-anchor", "weight"),
         0.28,
         id="anchor-elsewhere-alias-on-money",
-        marks=XFAIL_M17,
     ),
     pytest.param(
         "schema_version: 1\nconversations:\n  options:\n    max_run_cost_usd: &p 2.5\n"
@@ -705,7 +678,6 @@ SHARED_ANCHOR = [
         ("conversations", "options", "timeout_s"),
         2.5,
         id="sibling-in-options",
-        marks=XFAIL_M17,
     ),
     pytest.param(
         "schema_version: 1\nconversations:\n  options:\n    price_out_per_mtok: &p 3\n"
@@ -713,7 +685,6 @@ SHARED_ANCHOR = [
         ("retrieval_extra", "count"),
         3,
         id="int-anchor-on-money-alias-elsewhere",
-        marks=XFAIL_M17,
     ),
     pytest.param(
         "schema_version: 1\nx-defaults: &d\n  price_in_per_mtok: 0.28\n  weight: 0.5\n"

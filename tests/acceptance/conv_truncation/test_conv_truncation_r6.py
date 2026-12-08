@@ -36,13 +36,14 @@ How the files are driven
   ``M = 1024`` here.  Where a check needs no ``E`` it sets
   ``price_in_per_mtok: 0`` so the reservation is ``M * out / 1e6`` exactly.
 
-Strict xfail
-------------
-Nodes that fail on the r5 delivery ``c6205456`` carry
+Markers
+-------
+The 21 nodes that failed on the r5 delivery ``c6205456`` carried
 ``xfail(strict=True, raises=AssertionError, reason="closed by
-fix-conv-summary-truncation r6 ...")``; on a delivery that closes them they
-turn ``XPASS(strict)`` and the marker is to be removed.  Every other node
-passes on ``c6205456`` and runs plain.
+fix-conv-summary-truncation r6 ...")``.  They have passed on every delivery
+since ``3104152c``; test round 8 removed the markers (planner rulings
+「依据复审 #7」 验收口径 (4)), so every node runs plain.  ``plain_fails`` in
+``_i9_param`` still records which spellings failed on ``c6205456``.
 
 Everything is synthetic; the only sockets go to a loopback stand-in.
 """
@@ -66,22 +67,6 @@ from test_conv_truncation_r4 import (  # noqa: F401 -- fixtures are used by name
     make_setup,
     reply_body,
 )
-
-
-#: The marker of every node that fails on the r5 delivery ``c6205456``.
-def _closed_by_r6(item: str) -> pytest.MarkDecorator:
-    return pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason=f"closed by fix-conv-summary-truncation r6 ({item})",
-    )
-
-
-XFAIL_I9 = _closed_by_r6("I9: YAML price/limit literal goes through float on c6205456")
-XFAIL_I10 = _closed_by_r6(
-    "I10: adapter money arithmetic uses the caller's decimal context on c6205456"
-)
-XFAIL_NEG0 = _closed_by_r6("-0: the literal -0 is untrusted on c6205456")
 
 
 class PreconditionError(Exception):
@@ -190,11 +175,11 @@ QUOTING = pytest.mark.parametrize("quoted", [False, True], ids=["plain", "quoted
 def _i9_param(*values: Any, plain_fails: bool, id: str) -> list[Any]:
     """The plain and quoted variants of one I9 case.
 
-    ``plain_fails``: the plain spelling fails on ``c6205456`` (strict xfail);
-    the quoted spelling never carries a marker.
+    ``plain_fails``: the plain spelling failed on ``c6205456`` (it carried a
+    strict xfail until test round 8); kept as a record only.
     """
     return [
-        pytest.param(*values, False, id=f"{id}-plain", marks=[XFAIL_I9] if plain_fails else []),
+        pytest.param(*values, False, id=f"{id}-plain", marks=[]),
         pytest.param(*values, True, id=f"{id}-quoted"),
     ]
 
@@ -576,7 +561,6 @@ SETTLE_IN = 9_876_543
 SETTLE_OUT = 5
 
 
-@XFAIL_I10
 @pytest.mark.parametrize("built", ["factory", "vault"])
 def test_settlement_under_a_caller_inexact_trap_updates_tokens_and_cost_together(
     built: str,
@@ -657,7 +641,6 @@ LOWP_IN = 50_000
 LOWP_OUT = 0
 
 
-@XFAIL_I10
 @pytest.mark.parametrize(
     "traps",
     [
@@ -710,7 +693,6 @@ def test_cost_arithmetic_ignores_a_low_caller_precision(
     _assert_ledger(backend.usage(), 2, LOWP_IN, LOWP_OUT, cost)
 
 
-@XFAIL_I10
 def test_cost_gate_ignores_a_low_caller_precision(
     host_decimal: HostDecimal,
     tmp_path: Path,
@@ -805,7 +787,6 @@ def test_settlement_without_a_hostile_context_control(
     )
 
 
-@XFAIL_I10
 @pytest.mark.parametrize(
     "traps",
     [
@@ -866,9 +847,9 @@ def test_usage_display_under_a_low_caller_precision(
 @pytest.mark.parametrize(
     ("prompt", "completion"),
     [
-        pytest.param("-0", "19", id="prompt-minus-0", marks=XFAIL_NEG0),
-        pytest.param("7", "-0", id="completion-minus-0", marks=XFAIL_NEG0),
-        pytest.param("-0", "-0", id="both-minus-0", marks=XFAIL_NEG0),
+        pytest.param("-0", "19", id="prompt-minus-0"),
+        pytest.param("7", "-0", id="completion-minus-0"),
+        pytest.param("-0", "-0", id="both-minus-0"),
         pytest.param("0", "19", id="plain-0-control"),
     ],
 )
