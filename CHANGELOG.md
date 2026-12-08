@@ -113,7 +113,8 @@ stay byte-for-byte those of 0.8.1, except:
   a whole (returning `0` memory rows and listing `memory` in `degraded`). Now
   only the failed adapter is recorded in `degraded` (declared `SPEC.source_name`;
   when the module cannot be imported, the configured `source` is the degraded
-  key; every undeclared name is `adapter_<index>` such as `adapter_0`; never a
+  key, unless it has the form `adapter_<n>`, which falls back to that item's own
+  `adapter_<index>`; every undeclared name is `adapter_<index>` such as `adapter_0`; never a
   self-reported name or `options.label`, and never echoing config values), while `memory` and all other
   healthy adapters return normally with no unhandled exceptions. Vaults without
   `runtime.recall.adapters` are unaffected and remain byte-for-byte identical
@@ -130,7 +131,8 @@ stay byte-for-byte those of 0.8.1, except:
   from the adapter's `SPEC.source_name` (`notebooks`). `source` may be omitted;
   a value that does not match the declaration is that item's `config_error`
   and does not rename the row. A missing module degrades only that item
-  (keyed by the configured `source`; with no usable `source`, `adapter_<index>`)
+  (keyed by the configured `source`; with no usable `source`, or a `source`
+  of the form `adapter_<n>`, `adapter_<index>`)
   and still returns memory rows.
   Public pointer `score` stays the provider value. A bad `weight` or
   `timeout_s` degrades only that item (`bad_weight` / `bad_timeout`). A
