@@ -417,29 +417,18 @@ def _parse_pdf_info(res: ToolResult) -> tuple[int, bool]:
     if isinstance(raw_pages, bool) or not isinstance(raw_pages, int) or raw_pages < 1:
         raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="pdf_info")
 
-    has_wpp = "words_per_page" in payload and payload["words_per_page"] is not None
-    has_rec = "recommendation" in payload and payload["recommendation"] is not None
-    if not has_wpp and not has_rec:
+    # The spec defines "has a text layer" as words_per_page >= 50; without that
+    # number the reply is not the contract, whatever ``recommendation`` says (M-6).
+    raw_wpp = payload.get("words_per_page")
+    if raw_wpp is None or isinstance(raw_wpp, bool) or not isinstance(raw_wpp, int | float):
         raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="pdf_info")
-
-    if has_rec and not isinstance(payload["recommendation"], str):
+    raw_rec = payload.get("recommendation")
+    if raw_rec is not None and not isinstance(raw_rec, str):
         raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="pdf_info")
-
-    if has_wpp:
-        raw_wpp = payload["words_per_page"]
-        if isinstance(raw_wpp, bool) or not isinstance(raw_wpp, int | float):
-            raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="pdf_info")
-        wpp_val = float(raw_wpp)
-        if not math.isfinite(wpp_val) or wpp_val < 0.0:
-            raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="pdf_info")
-        return raw_pages, wpp_val >= 50.0
-
-    rec_val = str(payload["recommendation"])
-    if rec_val == "pdf_text":
-        return raw_pages, True
-    if rec_val in ("ocr_pdf", "ocr_submit"):
-        return raw_pages, False
-    raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="pdf_info")
+    wpp_val = float(raw_wpp)
+    if not math.isfinite(wpp_val) or wpp_val < 0.0:
+        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="pdf_info")
+    return raw_pages, wpp_val >= 50.0
 
 
 def _poll_async_job(
