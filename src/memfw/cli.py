@@ -4302,7 +4302,8 @@ def _validate_cli_scope(scope: str) -> str:
 def _echo_search_results(payload: dict[str, Any]) -> None:
     for row in payload.get("results") or ():
         kind = f" [{row['kind']}]" if row.get("kind") else ""
-        typer.echo(f"{row['id']}{kind}\t{row.get('title', '')}")
+        ident = row.get("id") or row.get("source", "")
+        typer.echo(f"{ident}{kind}\t{row.get('title', '')}")
     events = payload.get("events")
     if events:
         typer.echo("events:")

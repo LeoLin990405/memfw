@@ -1,0 +1,37 @@
+# memfw-adapter-notebook-catalog: read-only notebook catalog snapshot syncer
+# and local recall provider for the memfw recall coordinator. Standard library
+# only; depends only on memfw-ports for the RecallProvider contract, privacy
+# helpers, and reference tokenizer. memfw itself never imports it unless
+# configured and enabled by the operator.
+#
+# Build a wheel from the repo root (this package is not a workspace member):
+#   uv build --wheel --out-dir dist packages/adapters/memfw-adapter-notebook-catalog
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "memfw-adapter-notebook-catalog"
+version = "0.1.0"
+description = "Read-only notebook catalog snapshot sync and recall provider for memfw"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+# Symlinks to memfw's own LICENSE and NOTICE (one copy of the text).
+license-files = ["LICENSE", "NOTICE"]
+dependencies = [
+    "memfw-ports==0.4.0",
+]
+
+[project.scripts]
+memfw-notebook-sync = "memfw_adapter_notebook_catalog.sync:main"
+
+# Discovery only (AdapterRegistry.discover imports nothing); still off until enabled.
+[project.entry-points."memfw.adapters"]
+notebooks = "memfw_adapter_notebook_catalog:SPEC"
+
+[tool.uv.sources]
+memfw-ports = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/memfw_adapter_notebook_catalog"]

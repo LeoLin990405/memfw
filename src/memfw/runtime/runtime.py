@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import math
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -70,13 +72,15 @@ from memfw.ports.fts import (
     validate_fts_term_fallback,
 )
 from memfw.ports.privacy import (
+    LEGACY_PRIVACY_FALLBACK,
+    PRIVACY_LEVELS,
     REMOTE_CLEARANCE,
     admits,
     effective_level,
     legacy_default_from_config,
     privacy_value,
 )
-from memfw.ports.types import PATH_REF_RE
+from memfw.ports.types import PATH_REF_RE, Availability, ProviderUnavailable, RecallBudget
 from memfw.ports.usage import MEMORY_ID_RULE, UsageSignal, UsageSink
 from memfw.ports.vault_yaml_io import adapter_vault_config, verify_readable_generation
 from memfw.ports.working import (
@@ -111,7 +115,16 @@ from .context_cache import ContextCache, cached_core_candidates
 from .context_sources import concept_catalogue, recall_feed, share_feed
 from .context_validation import ValidatedContextRequest, validate_context_call
 from .index import ensure_search_index
-from .recall_adapters import LoadedAdapter, RecallAdapterError, load_adapters, parse_entries
+from .notes_gateway_loader import BoundedGatewayRunner, PendingGatewayCall
+from .recall_adapters import (
+    FailedAdapter,
+    LoadedAdapter,
+    RecallAdapterError,
+    load_adapters,
+    load_adapters_isolated,
+    parse_entries,
+    parse_entries_isolated,
+)
 from .recall_wiring import RecallConfigError, RecallWiring, parse_wiring
 from .usage import (
     CLOSED,
@@ -308,6 +321,282 @@ def _touch_returned(
         except (MemfwError, OSError, ValueError):
             failed = True
     return (ACCESS_ERROR,) if failed else ()
+
+
+_POINTER_BODY_KEYS: frozenset[str] = frozenset(
+    {"snippet", "body", "text", "content", "full_text", "excerpt"}
+)
+_DEFAULT_POINTER_RUNNER = BoundedGatewayRunner()
+_POINTER_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_POINTER_RESERVED_NAMES: frozenset[str] = frozenset(
+    {"fts", "hybrid", "memory", "notes", "conversations", "events"}
+)
+
+
+def _is_pointer_provider(provider: Any) -> bool:
+    """True when ``provider`` implements duck-typed ``search_pointers``."""
+
+    return callable(getattr(provider, "search_pointers", None))
+
+
+def _sanitize_pointer_row(
+    raw: Any,
+    *,
+    source_name: str,
+    clearance: frozenset[str] | None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Project one pointer row onto the closed public field set.
+
+    The returned ``score`` is the provider's raw value. Privacy accepts only
+    exact ``public`` / ``shared`` / ``local-private``; anything else fails
+    closed to ``local-private``. Body fields are never copied.
+    """
+
+    if not isinstance(raw, Mapping):
+        return None, False
+    raw_okf = raw.get("okf")
+    if isinstance(raw_okf, Mapping) and "privacy" in raw_okf:
+        raw_priv = raw_okf.get("privacy")
+    else:
+        raw_priv = raw.get("privacy")
+    if type(raw_priv) is str and raw_priv in PRIVACY_LEVELS:
+        eff_priv = raw_priv
+    else:
+        eff_priv = LEGACY_PRIVACY_FALLBACK
+    if not admits(clearance, eff_priv):
+        return None, True
+    raw_title = raw.get("title")
+    title = raw_title if isinstance(raw_title, str) else ""
+    raw_matched = raw.get("matched_sources")
+    if isinstance(raw_matched, Sequence) and not isinstance(raw_matched, str | bytes):
+        matched_sources = [item for item in raw_matched if isinstance(item, str)]
+    else:
+        matched_sources = []
+    raw_synced = raw.get("synced_at")
+    synced_at = raw_synced if isinstance(raw_synced, str) else ""
+    raw_stale = raw.get("stale")
+    stale = raw_stale if type(raw_stale) is bool else False
+    raw_score = raw.get("score")
+    if (
+        isinstance(raw_score, int | float)
+        and not isinstance(raw_score, bool)
+        and math.isfinite(float(raw_score))
+    ):
+        score = float(raw_score)
+    else:
+        score = 0.0
+    row: dict[str, Any] = {
+        "source": source_name,
+        "title": title,
+        "matched_sources": matched_sources,
+        "synced_at": synced_at,
+        "stale": stale,
+        "score": score,
+        "okf": {"privacy": eff_priv},
+    }
+    raw_url = raw.get("url")
+    if isinstance(raw_url, str) and raw_url:
+        row["url"] = raw_url
+    return row, False
+
+
+@dataclass(frozen=True, slots=True)
+class _PointerAdapterResult:
+    status: str
+    code: str = ""
+    rows: tuple[Any, ...] = ()
+    elapsed_ms: int = 0
+
+
+@dataclass(slots=True)
+class _PointerAdapterHandle:
+    started_mono: float
+    deadline: float
+    pending: PendingGatewayCall[_PointerAdapterResult] | None
+    immediate: _PointerAdapterResult | None = None
+
+    def wait(self) -> _PointerAdapterResult:
+        if self.immediate is not None:
+            return self.immediate
+        if self.pending is None:
+            return _PointerAdapterResult(
+                status="error",
+                code="error",
+                rows=(),
+                elapsed_ms=int((time.monotonic() - self.started_mono) * 1000),
+            )
+        # Absolute monotonic deadline. A relative remaining would already be past.
+        status, value = self.pending.wait(self.deadline)
+        elapsed_ms = int((time.monotonic() - self.started_mono) * 1000)
+        if status == "ok" and isinstance(value, _PointerAdapterResult):
+            return value
+        if status == "timeout":
+            return _PointerAdapterResult(
+                status="timeout",
+                code="timeout",
+                rows=(),
+                elapsed_ms=elapsed_ms,
+            )
+        if status == "busy":
+            return _PointerAdapterResult(
+                status="busy",
+                code="busy",
+                rows=(),
+                elapsed_ms=elapsed_ms,
+            )
+        return _PointerAdapterResult(
+            status="error",
+            code="error",
+            rows=(),
+            elapsed_ms=elapsed_ms,
+        )
+
+
+def _invoke_pointer_adapter(
+    adapter: LoadedAdapter,
+    *,
+    query: str,
+    limit: int,
+    timeout: float,
+    tenant: str,
+    as_of: Any,
+    started_mono: float,
+) -> _PointerAdapterResult:
+    try:
+        avail = adapter.provider.available()
+        if not isinstance(avail, Availability) or not avail.available:
+            reason = (
+                str(avail.reason).strip()
+                if isinstance(avail, Availability) and avail.reason
+                else "unavailable"
+            )
+            return _PointerAdapterResult(
+                status="unavailable",
+                code=reason,
+                rows=(),
+                elapsed_ms=int((time.monotonic() - started_mono) * 1000),
+            )
+        budget = RecallBudget(timeout_seconds=timeout, max_candidates=max(1, limit))
+        provider_any: Any = adapter.provider
+        raw_rows = provider_any.search_pointers(
+            query,
+            limit=limit,
+            budget=budget,
+            tenant=tenant,
+            as_of=as_of,
+        )
+        if not isinstance(raw_rows, Sequence) or isinstance(raw_rows, str | bytes):
+            return _PointerAdapterResult(
+                status="error",
+                code="invalid",
+                rows=(),
+                elapsed_ms=int((time.monotonic() - started_mono) * 1000),
+            )
+        return _PointerAdapterResult(
+            status="ok",
+            code="",
+            rows=tuple(raw_rows),
+            elapsed_ms=int((time.monotonic() - started_mono) * 1000),
+        )
+    except ProviderUnavailable as exc:
+        code = str(exc.code).strip() if exc.code else "unavailable"
+        return _PointerAdapterResult(
+            status="unavailable",
+            code=code,
+            rows=(),
+            elapsed_ms=int((time.monotonic() - started_mono) * 1000),
+        )
+    except TimeoutError:
+        return _PointerAdapterResult(
+            status="timeout",
+            code="timeout",
+            rows=(),
+            elapsed_ms=int((time.monotonic() - started_mono) * 1000),
+        )
+    except Exception:
+        return _PointerAdapterResult(
+            status="error",
+            code="error",
+            rows=(),
+            elapsed_ms=int((time.monotonic() - started_mono) * 1000),
+        )
+
+
+def _start_pointer_adapter(
+    adapter: LoadedAdapter,
+    *,
+    query: str,
+    limit: int,
+    timeout: float,
+    tenant: str,
+    as_of: datetime | None = None,
+    runner: BoundedGatewayRunner | None = None,
+) -> _PointerAdapterHandle:
+    """Launch one pointer adapter on a bounded runner. ``wait`` uses an absolute deadline."""
+
+    active_runner = runner or _DEFAULT_POINTER_RUNNER
+    started_mono = time.monotonic()
+    deadline = started_mono + max(0.0, timeout)
+    try:
+        pending = active_runner.submit(
+            partial(
+                _invoke_pointer_adapter,
+                adapter,
+                query=query,
+                limit=limit,
+                timeout=timeout,
+                tenant=tenant,
+                as_of=as_of,
+                started_mono=started_mono,
+            )
+        )
+    except Exception:
+        return _PointerAdapterHandle(
+            started_mono=started_mono,
+            deadline=deadline,
+            pending=None,
+            immediate=_PointerAdapterResult(
+                status="error",
+                code="error",
+                rows=(),
+                elapsed_ms=int((time.monotonic() - started_mono) * 1000),
+            ),
+        )
+    return _PointerAdapterHandle(started_mono=started_mono, deadline=deadline, pending=pending)
+
+
+def _run_pointer_adapter(
+    adapter: LoadedAdapter,
+    *,
+    query: str,
+    limit: int,
+    timeout: float,
+    tenant: str,
+    as_of: datetime | None = None,
+    runner: BoundedGatewayRunner | None = None,
+) -> _PointerAdapterResult:
+    """Start one pointer adapter and wait out its absolute deadline."""
+
+    return _start_pointer_adapter(
+        adapter,
+        query=query,
+        limit=limit,
+        timeout=timeout,
+        tenant=tenant,
+        as_of=as_of,
+        runner=runner,
+    ).wait()
+
+
+def _pointer_degraded_code(result: _PointerAdapterResult) -> str:
+    if result.status == "unavailable":
+        code = result.code.strip()
+        if code and code != "unavailable" and _POINTER_CODE_RE.fullmatch(code):
+            return f"unavailable:{code}"
+        return "unavailable"
+    if result.status in ("timeout", "busy"):
+        return result.status
+    return "error"
 
 
 class Runtime:
@@ -1514,6 +1803,35 @@ class Runtime:
                 self._recall_adapters_generation = generation
             return self._recall_adapters
 
+    def recall_adapters_isolated(
+        self,
+        repository: Repository,
+        *,
+        taken: Sequence[str] = (),
+        vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> tuple[tuple[LoadedAdapter, ...], tuple[FailedAdapter, ...]]:
+        """Load each adapter entry on its own. One bad entry does not drop the others."""
+
+        root = repository.root
+        snapshot = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
+        if snapshot.error_code:
+            return (), (FailedAdapter("adapter_0", snapshot.error_code),)
+        if snapshot.config is None:
+            return (), ()
+        try:
+            config = Repository._validate_config_mapping(snapshot.config)
+        except (MemfwError, OSError, ValueError, TypeError, OverflowError):
+            return (), (FailedAdapter("adapter_0", "bad_config"),)
+        indexed, parse_failed = parse_entries_isolated(config)
+        loaded, load_failed = load_adapters_isolated(
+            [entry for _, entry in indexed],
+            root=root,
+            embedder=self.embedder,
+            taken=taken,
+            indices=[idx for idx, _ in indexed],
+        )
+        return loaded, (*parse_failed, *load_failed)
+
     def recall_wiring(
         self, repository: Repository | None = None, *, vault_yaml: VaultYamlSnapshot | None = None,
     ) -> RecallWiring:
@@ -2371,9 +2689,42 @@ class Runtime:
             else {}
         )
         for adapter in self.recall_adapters(repository, taken=taken, **extras):
+            if _is_pointer_provider(adapter.provider):
+                continue
             name = adapter.provider.name
             if name in taken or name in configs:
                 raise RecallAdapterError("duplicate_name")
+            providers.append(adapter.provider)
+            timeout = source_timeouts.get(name, adapter.timeout_seconds or provider_timeout)
+            configs[name] = ProviderConfig(
+                weight=adapter.weight,
+                budget=RecallBudget(timeout_seconds=timeout),
+                max_inflight=inflight_cap,
+            )
+        return providers, configs
+
+    def _providers_from_loaded(
+        self,
+        loaded: Sequence[LoadedAdapter],
+        taken: Sequence[str],
+        provider_timeout: float,
+        source_timeouts: Mapping[str, float],
+        inflight_cap: int,
+    ) -> tuple[list[Any], dict[str, Any]]:
+        """Kernel providers from an already isolated load. Pointer adapters stay out."""
+
+        from memfw.ports import RecallBudget
+        from memfw.recall import ProviderConfig
+
+        providers: list[Any] = []
+        configs: dict[str, Any] = {}
+        taken_names = set(taken)
+        for adapter in loaded:
+            if _is_pointer_provider(adapter.provider):
+                continue
+            name = adapter.provider.name
+            if name in taken_names or name in configs:
+                continue
             providers.append(adapter.provider)
             timeout = source_timeouts.get(name, adapter.timeout_seconds or provider_timeout)
             configs[name] = ProviderConfig(
@@ -2397,6 +2748,7 @@ class Runtime:
         adapter_candidate_admit: CandidateAdmission | None = None,
         wiring: RecallWiring | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
+        preloaded_adapters: Sequence[LoadedAdapter] | None = None,
     ) -> RecallKernel:
         """Assemble an opt-in ``RecallKernel`` with built-in and configured adapters."""
 
@@ -2445,10 +2797,23 @@ class Runtime:
             taken = tuple(str(provider.name) for provider in providers)
             if shadow:
                 taken = (*taken, "fts", "hybrid")
-            active_adapters, adapter_configs = self._adapter_providers(
-                repository, taken, provider_timeout, source_timeouts, inflight_cap,
-                vault_yaml=vault_yaml,
-            )
+            if preloaded_adapters is not None:
+                active_adapters, adapter_configs = self._providers_from_loaded(
+                    preloaded_adapters,
+                    taken,
+                    provider_timeout,
+                    source_timeouts,
+                    inflight_cap,
+                )
+            else:
+                active_adapters, adapter_configs = self._adapter_providers(
+                    repository,
+                    taken,
+                    provider_timeout,
+                    source_timeouts,
+                    inflight_cap,
+                    vault_yaml=vault_yaml,
+                )
             if adapter_candidate_admit is not None or (
                 not shadow and cjk_short_admission is not None
             ):

@@ -88,8 +88,21 @@ from memfw.runtime.notes_gateway_loader import (
     NotesGatewayState,
     PendingGatewayCall,
 )
-from memfw.runtime.recall_adapters import RecallAdapterError, public_config_token
+from memfw.runtime.recall_adapters import (
+    FailedAdapter,
+    LoadedAdapter,
+    RecallAdapterError,
+    _configured_source,
+    load_adapters_isolated,
+    parse_entries_isolated,
+    public_config_token,
+)
 from memfw.runtime.recall_wiring import RecallConfigError, RecallWiring
+from memfw.runtime.runtime import (
+    _POINTER_RESERVED_NAMES,
+    _sanitize_pointer_row,
+    _start_pointer_adapter,
+)
 from memfw.runtime.usage import env_switch
 from memfw.runtime.vault_yaml import (
     UniqueSafeLoader,
@@ -2156,6 +2169,56 @@ def _safe_health_label(source_name: str, *, default: str = "unknown") -> str:
     return label if re.fullmatch(health.NAME_PATTERN, label) else default
 
 
+# Codes that fail-close a memory-only adapter list. A missing module
+# (``not_importable``) and a factory error stay per-item: memory rows still
+# return, and the public key is ``adapter_<index>`` when the module never
+# loaded. ``not_a_provider`` stays fail-closed so a hostile provider cannot
+# publish its text.
+_MEMORY_FAIL_CLOSED_CODES = frozenset(
+    {
+        "bad_config",
+        "bad_entry",
+        "bad_factory",
+        "bad_options",
+        "bad_weight",
+        "bad_timeout",
+        "reserved_option",
+        "not_a_provider",
+    }
+)
+
+
+def _item_declares_pointer_source(item: Any) -> bool:
+    """Explicit ``source`` marks a pointer entry before its provider is imported."""
+
+    if not isinstance(item, Mapping) or "source" not in item:
+        return False
+    source = _configured_source(item.get("source"))
+    return source is not None and source not in _POINTER_RESERVED_NAMES
+
+
+def _recall_list_has_pointer(config: Mapping[str, Any], loaded: Sequence[LoadedAdapter]) -> bool:
+    """True when this adapter list is the pointer path, not a memory-only config."""
+
+    section = config.get("runtime")
+    recall = section.get("recall") if isinstance(section, Mapping) else None
+    raw = recall.get("adapters") if isinstance(recall, Mapping) else None
+    if isinstance(raw, list) and any(_item_declares_pointer_source(item) for item in raw):
+        return True
+    for adapter in loaded:
+        if adapter.source and adapter.source not in _POINTER_RESERVED_NAMES:
+            return True
+        try:
+            pointer = callable(getattr(adapter.provider, "search_pointers", None))
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:  # noqa: BLE001 - a hostile provider is not a pointer
+            pointer = False
+        if pointer:
+            return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # FleetCompatEngine
 # ---------------------------------------------------------------------------
@@ -2201,6 +2264,7 @@ class FleetCompatEngine:
             getattr(gateway, "_operator_init_rejected", False)
         )
         self._notes_gateway_runner = BoundedGatewayRunner()
+        self._pointer_adapter_runner = BoundedGatewayRunner()
         self._recall_log_runner = BoundedGatewayRunner()
 
     def _sync_gateway_state(self) -> None:
@@ -4664,6 +4728,256 @@ class FleetCompatEngine:
 
     # --- (9) recall ---------------------------------------------------------
 
+    def _source_excluded(self, name: str) -> bool:
+        """Non-empty caller allowlist that does not name ``name`` exactly."""
+
+        allowed = self._allowed_sources
+        return bool(allowed) and name not in allowed
+
+    def _pointer_public_name(self, adapter: LoadedAdapter) -> str | None:
+        """Declared ``SPEC.source_name`` is the public id. Config cannot rename it.
+
+        With no declaration the identity is always ``adapter_<index>``.
+        The provider ``name`` and ``options.label`` are not an identity, and a
+        written ``source`` is only a label. Self-reporting a built-in name
+        (``manual`` included) returns ``None`` so the caller degrades that item
+        as ``adapter_<index>`` and does not run it.
+        """
+
+        blocked = _POINTER_RESERVED_NAMES | {"manual"}
+        declared = adapter.declared_source
+        if isinstance(declared, str) and declared and declared not in blocked:
+            return declared
+        raw = getattr(adapter.provider, "name", None)
+        if isinstance(raw, str) and raw in blocked:
+            return None
+        return f"adapter_{adapter.index}"
+
+    def _begin_pointer_adapters(
+        self,
+        repository: Repository,
+        vault_yaml: VaultYamlSnapshot,
+        recall_wiring: RecallWiring,
+        *,
+        query: str,
+        limit: int,
+    ) -> tuple[
+        list[tuple[str, LoadedAdapter, Any]],
+        list[FailedAdapter],
+        tuple[LoadedAdapter, ...],
+    ]:
+        """Load adapters per entry and start pointer calls before the memory kernel."""
+
+        config = vault_yaml.config if isinstance(vault_yaml.config, Mapping) else {}
+        indexed, parse_failed = parse_entries_isolated(config)
+        # An allowlisted-out source is not loaded and is not a fault.
+        # A written ``source`` is not the identity of an undeclared adapter, so
+        # keep the entry when ``adapter_<index>`` itself is on the allowlist.
+        visible = [
+            (idx, entry)
+            for idx, entry in indexed
+            if not (
+                entry.source
+                and self._source_excluded(entry.source)
+                and self._source_excluded(f"adapter_{idx}")
+            )
+        ]
+        parse_failed = tuple(
+            item for item in parse_failed if not self._source_excluded(item.name)
+        )
+        loaded, load_failed = load_adapters_isolated(
+            [entry for _, entry in visible],
+            root=repository.root,
+            embedder=self._embedder,
+            taken=("fts", "hybrid") if self._embedder is not None else ("fts",),
+            indices=[idx for idx, _ in visible],
+        )
+        # No pointer in the list: this is the 0.8.1 memory-adapter contract.
+        # One bad entry fail-closes the recall as config_error and does not
+        # publish the raw code. A pointer list keeps per-item isolation.
+        if not _recall_list_has_pointer(config, loaded):
+            fatal = next(
+                (
+                    item
+                    for item in (*parse_failed, *load_failed)
+                    if item.code in _MEMORY_FAIL_CLOSED_CODES
+                ),
+                None,
+            )
+            if fatal is not None:
+                raise RecallConfigError(fatal.code) from None
+        failures: list[FailedAdapter] = [*parse_failed, *load_failed]
+        jobs: list[tuple[str, LoadedAdapter, Any]] = []
+        memory: list[LoadedAdapter] = []
+        seen: set[str] = {item.name for item in failures}
+        for adapter in loaded:
+            if not callable(getattr(adapter.provider, "search_pointers", None)):
+                memory.append(adapter)
+                continue
+            if adapter.weight <= 0:
+                continue
+            public = self._pointer_public_name(adapter)
+            if public is None or public in seen:
+                fail_name = f"adapter_{adapter.index}"
+                failures.append(FailedAdapter(fail_name, "duplicate_name"))
+                seen.add(fail_name)
+                continue
+            seen.add(public)
+            if self._source_excluded(public):
+                continue
+            fallback_timeout = (
+                adapter.timeout_seconds
+                if adapter.timeout_seconds is not None
+                else DEFAULT_NOTES_GATEWAY_TIMEOUT_SECONDS
+            )
+            handle = _start_pointer_adapter(
+                adapter,
+                query=query,
+                limit=limit,
+                timeout=recall_wiring.timeout_for(public, fallback_timeout),
+                tenant=self._tenant,
+                runner=self._pointer_adapter_runner,
+            )
+            jobs.append((public, adapter, handle))
+        return jobs, failures, tuple(memory)
+
+    def _finish_pointer_adapters(
+        self,
+        jobs: list[tuple[str, LoadedAdapter, Any]],
+        failures: list[FailedAdapter],
+        *,
+        clearance: frozenset[str] | None,
+    ) -> tuple[
+        list[tuple[str, float, list[dict[str, Any]], bool]],
+        list[str],
+        list[SourceScope],
+    ]:
+        """Wait out pointer calls. Published ``score`` stays the provider value."""
+
+        scopes: list[SourceScope] = []
+        extras: list[str] = []
+        channels: list[tuple[str, float, list[dict[str, Any]], bool]] = []
+
+        def _blocked(name: str) -> bool:
+            return self._source_excluded(name)
+
+        for failed in failures:
+            if _blocked(failed.name):
+                continue
+            label = _safe_health_label(failed.name)
+            if failed.code in {"bad_weight", "bad_timeout", "config_error"}:
+                scopes.append(SourceScope(failed.name, "error", failed.code, 0, 0, 0))
+                if failed.code == "config_error":
+                    continue
+            else:
+                scopes.append(
+                    SourceScope(
+                        failed.name,
+                        "unavailable",
+                        f"source_error:{label}",
+                        0,
+                        0,
+                        0,
+                    )
+                )
+            extras.append(f"source_unavailable:{label}")
+            extras.append(f"source_error:{label}")
+        for public, adapter, handle in jobs:
+            if _blocked(public):
+                continue
+            label = _safe_health_label(public)
+            result = handle.wait()
+            if result.status == "ok":
+                admitted: list[dict[str, Any]] = []
+                for raw in result.rows:
+                    clean, _withheld = _sanitize_pointer_row(
+                        raw,
+                        source_name=public,
+                        clearance=clearance,
+                    )
+                    if clean is None or _blocked(str(clean.get("source") or "")):
+                        continue
+                    admitted.append(clean)
+                scopes.append(
+                    SourceScope(
+                        public,
+                        "ok",
+                        "",
+                        len(result.rows),
+                        result.elapsed_ms,
+                        len(admitted),
+                    )
+                )
+                channels.append((public, 0.5 * float(adapter.weight), admitted, True))
+                continue
+            if result.status == "unavailable" and result.code == "index_stale":
+                scopes.append(
+                    SourceScope(
+                        public,
+                        "unavailable",
+                        "unavailable:index_stale",
+                        0,
+                        result.elapsed_ms,
+                        0,
+                    )
+                )
+                extras.append(f"source_unavailable:{label}")
+                continue
+            if result.status == "unavailable":
+                scopes.append(
+                    SourceScope(
+                        public,
+                        "unavailable",
+                        f"source_unavailable:{label}",
+                        0,
+                        result.elapsed_ms,
+                        0,
+                    )
+                )
+                extras.append(f"source_unavailable:{label}")
+                continue
+            if result.status == "timeout":
+                scopes.append(
+                    SourceScope(
+                        public,
+                        "timeout",
+                        f"source_timeout:{label}",
+                        0,
+                        result.elapsed_ms,
+                        0,
+                    )
+                )
+                extras.append(f"source_unavailable:{label}")
+                extras.append(f"source_timeout:{label}")
+                continue
+            if result.status == "busy":
+                scopes.append(
+                    SourceScope(
+                        public,
+                        "busy",
+                        f"source_busy:{label}",
+                        0,
+                        result.elapsed_ms,
+                        0,
+                    )
+                )
+                extras.append(f"source_unavailable:{label}")
+                extras.append(f"source_busy:{label}")
+                continue
+            scopes.append(
+                SourceScope(
+                    public,
+                    "error",
+                    f"source_error:{label}",
+                    0,
+                    result.elapsed_ms,
+                    0,
+                )
+            )
+            extras.append(f"source_unavailable:{label}")
+            extras.append(f"source_error:{label}")
+        return channels, extras, scopes
+
     def _compat_recall(
         self, args: dict[str, Any], *, started_mono: float | None = None,
     ) -> dict[str, Any]:
@@ -4924,6 +5238,9 @@ class FleetCompatEngine:
                 tenant=self._tenant, allowed_sources=self._allowed_sources, clearance=clearance,
                 legacy_privacy=legacy, lifecycle=loaded, now=now, since=since_dt,
             )
+            kernel_extra: dict[str, Any] = {}
+            if memory_adapters is not None:
+                kernel_extra["preloaded_adapters"] = memory_adapters
             kernel = self._runtime.build_recall_kernel(
                 repository, include_history=False, include_builtin=True,
                 cjk_short_admission=admission.short_cjk(resolved_root, retired_matches),
@@ -4932,8 +5249,30 @@ class FleetCompatEngine:
                 ),
                 wiring=recall_wiring,
                 vault_yaml=vault_yaml,
+                **kernel_extra,
             )
             return ontology, admission, wiring_failed, kernel
+
+        pointer_jobs: list[tuple[str, LoadedAdapter, Any]] = []
+        pointer_failures: list[FailedAdapter] = []
+        memory_adapters: tuple[LoadedAdapter, ...] | None = None
+        if (
+            config_status == "ok"
+            and repository is not None
+            and vault_yaml is not None
+            and recall_wiring is not None
+            and recall_wiring.adapters_in_primary
+        ):
+            try:
+                pointer_jobs, pointer_failures, memory_adapters = self._begin_pointer_adapters(
+                    repository,
+                    vault_yaml,
+                    recall_wiring,
+                    query=query,
+                    limit=limit,
+                )
+            except RecallAdapterError as exc:
+                wiring_error = exc
 
         shadow_boundary: RecallBoundary | None = None
         admission: _FleetSearchAdmission | None = None
@@ -5378,17 +5717,27 @@ class FleetCompatEngine:
         if conv_scope_row is not None:
             scope_rows.append(conv_scope_row)
 
-        # RRF fusion across sources using intent weights
-        fused_entries: list[tuple[float, int, str, dict[str, Any]]] = []
-        channels = (
-            ("memory", weights["memory"], memory_hits_list),
-            ("notes", weights["notes"], note_hits_list),
-            ("conversations", weights["conversations"], conv_hits_list),
+        pointer_channels, pointer_extra_reasons, pointer_scopes = self._finish_pointer_adapters(
+            pointer_jobs,
+            pointer_failures,
+            clearance=clearance,
         )
-        for src_idx, (_cat, w, items_list) in enumerate(channels):
+        scope_rows.extend(pointer_scopes)
+
+        # RRF is the sort key. Memory, notes and conversations still publish that
+        # key as score. Pointer rows keep the provider's raw score.
+        fused_entries: list[tuple[float, int, str, dict[str, Any]]] = []
+        channels: list[tuple[Any, float, list[dict[str, Any]], bool]] = [
+            ("memory", weights["memory"], memory_hits_list, False),
+            ("notes", weights["notes"], note_hits_list, False),
+            ("conversations", weights["conversations"], conv_hits_list, False),
+            *pointer_channels,
+        ]
+        for src_idx, (_cat, w, items_list, keep_raw_score) in enumerate(channels):
             for rank, item in enumerate(items_list, start=1):
                 score = round(w / (60.0 + rank), 6)
-                fused_entries.append((score, rank, f"{src_idx}:{rank}", {**item, "score": score}))
+                published = item if keep_raw_score else {**item, "score": score}
+                fused_entries.append((score, rank, f"{src_idx}:{rank}", published))
         fused_entries.sort(key=lambda tup: (-tup[0], tup[1], tup[2]))
         final_results = [entry[3] for entry in fused_entries[:limit]]
 
@@ -5442,7 +5791,7 @@ class FleetCompatEngine:
         withheld_other = len(withheld_other_ids)
 
         by_source = health.source_breakdown_from_scope(scope_rows, hits=final_results)
-        reasons: set[str] = set()
+        reasons: set[str] = set(pointer_extra_reasons)
         degraded_map: dict[str, str] = {}
         for srow in scope_rows:
             if srow.status != "ok":

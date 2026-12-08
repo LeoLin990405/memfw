@@ -15,6 +15,71 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
+## [Unreleased]
+
+### Added
+
+- `add-notebook-catalog-source`: optional, off-by-default external adapter
+  package `memfw-adapter-notebook-catalog` providing:
+  - `memfw-notebook-sync`: read-only MCP stdio catalog sync restricted to the
+    `list_notebooks` / `list_sources` allowlist (no `get_notebook`,
+    `get_source`, or write tools), pre-spawn single-writer lock (exit `75` on
+    contention), `0700`/`0600` atomic snapshots, 60-second sliding-window rate
+    limiting with jittered exponential backoff, `--status --json`, `--json`
+    error output (`{"ok": false, "reason": "<code>"}`), zero log files, and a
+    1-line server stderr summary (`server_stderr: bytes=<N> exit_code=<rc>`).
+  - `notebooks` external recall source via `vault.yaml`
+    `runtime.recall.adapters` (fixed source name, exact 3-value fail-closed
+    `privacy`, `timeout_s`, freshness thresholds `stale_after_hours` /
+    `max_age_hours`, optional `{id}` `link_template`, and shared
+    `MEMFW_TESTING=1`-gated testing clock).
+  - Core Change (a): generic pointer-row support in recall (`source`, `title`,
+    `matched_sources`, `synced_at`, `stale`, `score`, `okf.privacy`, optional
+    `url`; zero body fields; bypasses the ref path and is not counted in
+    `output_meta.withheld`).
+
+### Changed
+
+- Core Change (b): per-adapter failure isolation (`parse_entries_isolated` and
+  `load_adapters_isolated`) in `runtime.recall.adapters`, aligned with the
+  `release/0.8.1` parallel external-source gateway path (`BoundedGatewayRunner`
+  concurrency capping with `source_busy:`, `wiring.adapter_mode`,
+  `wiring.timeout_for`, and canonical `scope_rows` ordering). When any external
+  adapter fails at config/load time or runtime, only that source is recorded in
+  `degraded` and `retrieval_health.reasons`.
+
+### Upgrade Notes
+
+- **Core Change (b) — external adapter load-failure isolation**: For vaults
+  that configure another external adapter in `runtime.recall.adapters` whose
+  load fails, previously a single broken external adapter degraded `memory` as
+  a whole (returning `0` memory rows and listing `memory` in `degraded`). Now
+  only the failed adapter is recorded in `degraded` (declared `SPEC.source_name`,
+  otherwise `adapter_<index>` such as `adapter_0`; not a self-reported name,
+  configured `source`, or `options.label`, and never echoing config values), while `memory` and all other
+  healthy adapters return normally with no unhandled exceptions. Vaults without
+  `runtime.recall.adapters` are unaffected and remain byte-for-byte identical
+  to `release/0.8.1`. See
+  `packages/adapters/memfw-adapter-notebook-catalog/README.md` for the full
+  `notebooks` degraded-code table.
+
+### Fixed
+
+- Notebook catalog on 0.8.1 tip `c516318d`: catalog JSONL splits only on
+  LF, and the new generation is re-read before `meta.json` is replaced.
+  Notebook names must match `notebooks/<id>`. Reaching `--max-notebooks` sets
+  `truncated: true` with no next page token. Fleet `recall` takes the identity
+  from the adapter's `SPEC.source_name` (`notebooks`). `source` may be omitted;
+  a value that does not match the declaration is that item's `config_error`
+  and does not rename the row. A missing module degrades only that item
+  (`adapter_<index>` when it has no declaration) and still returns memory rows.
+  Public pointer `score` stays the provider value. A bad `weight` or
+  `timeout_s` degrades only that item (`bad_weight` / `bad_timeout`). A
+  non-empty source allowlist that excludes the declared name does not load it
+  and does not report it. CLI `two_stage` and `fts` search do not emit
+  notebooks rows. The package is not a root workspace member; build it with
+  `uv build --wheel --out-dir <dir> packages/adapters/memfw-adapter-notebook-catalog`.
+
 ## [0.8.1] — 2026-12-03
 
 ### Fixed
