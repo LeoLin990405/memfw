@@ -56,20 +56,45 @@ class ProbeGuard:
     the plain deadline section. ``skipped`` counts those frames for
     diagnostics only. Each watch loop owns one guard, so a stuck probe never
     affects another caller in the same process.
+
+    The probe also counts as running while an adapter search it started is
+    still running: the recall coordinator stops waiting for a hung source at
+    its deadline but cannot stop the source's thread, so without this every
+    frame would add one more hung search (audit r5 M-5).
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._done: threading.Event | None = None
+        self._sources: tuple[threading.Thread, ...] = ()
         self.skipped = 0
 
     def in_flight(self) -> bool:
         with self._lock:
-            return self._done is not None and not self._done.is_set()
+            if self._done is not None and not self._done.is_set():
+                return True
+            self._sources = tuple(thread for thread in self._sources if thread.is_alive())
+            return bool(self._sources)
 
     def track(self, done: threading.Event) -> None:
         with self._lock:
             self._done = done
+            self._sources = ()
+
+    def track_sources(self, threads: tuple[threading.Thread, ...]) -> None:
+        with self._lock:
+            self._sources = threads
+
+
+#: Thread name prefix of the recall coordinator's source workers.
+_RECALL_WORKER_PREFIX = "memfw-recall-"
+
+
+def _recall_workers() -> set[threading.Thread]:
+    return {
+        thread for thread in threading.enumerate()
+        if thread.name.startswith(_RECALL_WORKER_PREFIX)
+    }
 
 
 def _collect_before(
@@ -85,6 +110,7 @@ def _collect_before(
     def collect() -> None:
         # ``done`` is set before the result is published, so whoever receives
         # the result never sees this probe as still in flight.
+        earlier = _recall_workers() if guard is not None else set()
         try:
             if delay_ms:
                 time.sleep(delay_ms / 1000)
@@ -99,18 +125,24 @@ def _collect_before(
             except Exception:
                 section = {"state": "error", "reasons": ["unreadable"]}
         finally:
+            if guard is not None:
+                guard.track_sources(tuple(
+                    thread for thread in _recall_workers() - earlier if thread.is_alive()
+                ))
             done.set()
         completed.put((time.monotonic(), section))
 
     # A timed-out I/O call may finish later. It owns this queue and cannot
     # delay later sections, publish its late result, or keep the process alive.
     worker = threading.Thread(target=collect, daemon=True)
+    if guard is not None:
+        # Before the start, so the worker's own source report cannot be lost.
+        guard.track(done)
     try:
         worker.start()
     except RuntimeError:
+        done.set()
         return {"state": "error", "reasons": ["unreadable"]}
-    if guard is not None:
-        guard.track(done)
     try:
         finished, section = completed.get(timeout=max(0, until - time.monotonic()))
     except Empty:

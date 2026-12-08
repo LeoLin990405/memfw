@@ -806,3 +806,76 @@ def test_fts_hit_without_semantic_source_is_full():
         "empty", ["empty_degraded", "semantic_unavailable", "source_timeout:x"],
     ) == ("empty", ["empty_degraded", "source_timeout:x"])
 
+
+def test_watch_probe_does_not_pile_up_hung_adapter_searches(vault, tmp_path, monkeypatch):
+    """Audit r5 M-5: an adapter whose search never returns outlives the probe
+    (the coordinator gives up on it at the deadline), so the loop's guard
+    treats the probe as in flight until those searches end; later frames do
+    not start one more hung search each."""
+
+    import threading
+    import time
+
+    import yaml
+
+    from memfw.runtime import status_overview
+
+    module = "status_probe_hung_search_r6"
+    adapters = tmp_path / "adapters"
+    adapters.mkdir()
+    (adapters / f"{module}.py").write_text(
+        "import threading\n"
+        "from memfw.ports import Availability\n"
+        "RELEASE = threading.Event()\n"
+        "CALLS = []\n"
+        "class _Hung:\n"
+        "    name = 'hung-search'\n"
+        "    def available(self):\n"
+        "        return Availability.ok()\n"
+        "    def search(self, query, *, limit, budget, tenant, as_of):\n"
+        "        CALLS.append(query)\n"
+        "        RELEASE.wait(30)\n"
+        "        return []\n"
+        "def factory(options):\n"
+        "    return _Hung()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(adapters))
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    config = vault.read_config()
+    config["runtime"] = {"recall": {"adapter_mode": "on", "adapters": [
+        {"factory": f"{module}:factory", "timeout_seconds": 0.2},
+    ]}}
+    vault.config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    MemoryIndex(vault.index_path).rebuild(vault)
+
+    def hung() -> list[threading.Thread]:
+        return [t for t in threading.enumerate() if t.name.startswith("memfw-recall-provider:hung")]
+
+    guard = status_overview.ProbeGuard()
+    try:
+        first, _code = status_overview.collect_overview(
+            vault.root, probe=True, deadline_ms=3000, probe_guard=guard,
+        )
+        assert first["segments"]["retrieval"]["state"] == "degraded"
+        calls = sys.modules[module].CALLS
+        assert len(calls) == 1
+        for _frame in range(3):
+            frame, _code = status_overview.collect_overview(
+                vault.root, probe=True, deadline_ms=1000, probe_guard=guard,
+            )
+            assert frame["segments"]["retrieval"] == {"state": "degraded", "reasons": ["deadline"]}
+        assert len(calls) == 1
+        assert len(hung()) == 1
+        assert guard.skipped == 3
+    finally:
+        sys.modules[module].RELEASE.set()
+    waited = time.monotonic() + 10
+    while (guard.in_flight() or hung()) and time.monotonic() < waited:
+        time.sleep(0.02)
+    assert not guard.in_flight()
+    again, _code = status_overview.collect_overview(
+        vault.root, probe=True, deadline_ms=3000, probe_guard=guard,
+    )
+    assert len(sys.modules[module].CALLS) == 2
+    assert again["segments"]["retrieval"]["reasons"] != ["deadline"]
