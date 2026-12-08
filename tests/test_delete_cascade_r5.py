@@ -246,6 +246,54 @@ def test_other_key_without_failures_still_clean(tmp_path: Path, home: Path) -> N
     assert json.loads(residue.stdout)["clean"] is True
 
 
+# --- minimax r3 REJECT (§2.2): a registered store file itself is mode 0000 -----
+
+
+@pytest.mark.parametrize("mode", [0o000, 0o200])
+def test_registered_store_file_without_read_permission_is_unverified(
+    tmp_path: Path, home: Path, mode: int
+) -> None:
+    """Registered related and catalog files (not their directories) unreadable.
+
+    minimax (r3): ``unreadable`` without ``reason``. Ruling I-1: a registered
+    location that cannot be opened is ``unverified`` + ``permission_denied``.
+    """
+
+    repository = _vault(tmp_path)
+    root = str(repository.root)
+    related = tmp_path / "outside-r" / "rel.sqlite"
+    catalog = tmp_path / "outside-c" / "cat.sqlite3"
+    related.parent.mkdir()
+    catalog.parent.mkdir()
+    built = _memfw_cli(home, "memory-related-build", "-r", root, "--related-db", str(related))
+    assert built.returncode == 0, built.stderr[-2000:]
+    built = _memfw_cli(home, "catalog", "build", "--root", root, "--db", str(catalog))
+    assert built.returncode == 0, built.stderr[-2000:]
+    related.chmod(mode)
+    catalog.chmod(mode)
+    try:
+        deleted = _memfw_cli(home, "delete", TARGET, "-r", root, "--apply")
+        residue = _memfw_cli(home, "forget", "residue", TARGET, "-r", root)
+    finally:
+        related.chmod(0o600)
+        catalog.chmod(0o600)
+
+    assert deleted.returncode == 0, deleted.stderr[-2000:]
+    lines = deleted.stderr.strip().splitlines()
+    assert len(lines) == 1 and "related" in lines[0] and "catalog" in lines[0], deleted.stderr
+    assert residue.returncode == 1, residue.stdout[-2000:]
+    report = json.loads(residue.stdout)
+    assert report["clean"] is False
+    for store in ("related", "catalog"):
+        registered = [
+            c for c in report["checks"] if c["store"] == store and c.get("origin") == "registered"
+        ]
+        assert [(c["error"], c["reason"]) for c in registered] == [
+            ("unverified", "permission_denied")
+        ], report["checks"]
+    assert str(tmp_path) not in residue.stdout + residue.stderr + deleted.stderr
+
+
 # --- Minor items of audit g3-r4 ------------------------------------------------
 
 
