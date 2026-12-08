@@ -49,6 +49,9 @@ def _stage_json_candidate(
     assert len(staged) == 1, f"期望恰好暂存一条 JSON 候选：{staged}"
     path = staged[0]
     document = json.loads(path.read_text(encoding="utf-8"))
+    assert TOKEN in json.dumps(document, ensure_ascii=False), (
+        f"前置条件：暂存文档应带完整 token {TOKEN}：{document}"
+    )
     if top_status is None:
         document.pop("status", None)
     else:
@@ -66,12 +69,26 @@ def _candidates_rows(report) -> dict:
     return checks[0]["rows"]
 
 
-def test_a_conflicting_json_candidate_that_can_be_marked_is_marked(vault: Sandbox) -> None:
+@pytest.mark.parametrize(
+    ("top_status", "metadata_status"),
+    [("staged", "approved"), ("approved", "pending")],
+    ids=["top-staged-meta-approved", "top-approved-meta-pending"],
+)
+def test_a_conflicting_json_candidate_that_can_be_marked_is_marked(
+    vault: Sandbox,
+    top_status: str,
+    metadata_status: str,
+) -> None:
     """Requirement: 删除级联清理派生存储
     Scenario: JSON 候选的顶层状态与 metadata 状态冲突时按待审处理
 
-    GIVEN a JSON candidate whose top-level status is the writer status "staged"
-    while metadata.status claims "approved", and which the cascade may rewrite.
+    GIVEN a JSON candidate whose top-level status and metadata.status disagree,
+    and which the cascade may rewrite.  Both directions are pinned: the writer
+    status "staged" against a metadata "approved", and a top-level "approved"
+    against a metadata "pending".  The second direction is the one the scenario
+    names, and it is what tells this rule apart from "read the top-level status
+    and stop": an implementation that only read the top level would call that
+    candidate settled and leave it alone.
     WHEN the target is deleted and residue runs.
     THEN the conflicting candidate counts as pending, so the cascade marks it:
     top-level status becomes target-deleted, target_deleted contains the target,
@@ -81,9 +98,11 @@ def test_a_conflicting_json_candidate_that_can_be_marked_is_marked(vault: Sandbo
     candidate settled, so it was neither marked nor reported.
     """
 
-    path = _stage_json_candidate(vault, top_status="staged", metadata_status="approved")
+    path = _stage_json_candidate(vault, top_status=top_status, metadata_status=metadata_status)
     before = json.loads(path.read_text(encoding="utf-8"))
-    assert before["status"] == "staged" and before["metadata"]["status"] == "approved"
+    assert before["status"] == top_status and before["metadata"]["status"] == metadata_status, (
+        f"前置条件：两处状态应当冲突：{before}"
+    )
 
     deleted = vault.delete(TARGET_ID)
     assert not deleted.timed_out, f"delete 没有在限时内返回：{deleted}"
@@ -97,7 +116,7 @@ def test_a_conflicting_json_candidate_that_can_be_marked_is_marked(vault: Sandbo
     assert TARGET_ID in after.get("target_deleted", []), (
         f"target_deleted 应含目标：{after.get('target_deleted')}"
     )
-    assert after["metadata"]["status"] == "approved", f"其余键值不应改变：{after}"
+    assert after["metadata"]["status"] == metadata_status, f"其余键值不应改变：{after}"
     assert after["body"] == before["body"] and after["title"] == before["title"], (
         f"其余键值不应改变：{after}"
     )
@@ -107,6 +126,56 @@ def test_a_conflicting_json_candidate_that_can_be_marked_is_marked(vault: Sandbo
     rows = _candidates_rows(report)
     assert rows.get("marked") == 1, f"应当恰好一条被标记：{rows}"
     assert rows.get("pending") == 0, f"不应当还有待审：{rows}"
+
+
+def test_a_conflicting_json_candidate_that_cannot_be_marked_is_reported_as_residue(
+    vault: Sandbox,
+) -> None:
+    """Requirement: 删除级联清理派生存储
+    Scenario: JSON 候选的顶层状态与 metadata 状态冲突时按待审处理
+
+    GIVEN a JSON candidate whose top-level status is the settled "approved"
+    while metadata.status says "pending", and whose content_sha256 no longer
+    matches, so the cascade must not rewrite it.
+    WHEN the target is deleted and residue runs.
+    THEN the conflicting candidate counts as pending: delete commits and
+    prints exactly one stderr line naming candidates, and residue exits 1 with
+    one pending row and a remedy.  It must never be reported clean.
+
+    This is the direction the scenario names.  New behaviour: on r2 a settled
+    status among the two fields made the candidate settled, so delete printed
+    nothing and residue answered clean: true.
+    """
+
+    def mutate(document: dict) -> None:
+        document["metadata"]["related"] = [TOKEN]
+        document["status"] = "approved"
+        document["metadata"]["status"] = "pending"
+
+    path = vault.plant_json_candidate(mutate)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert document["status"] == "approved" and document["metadata"]["status"] == "pending", (
+        f"前置条件：两处状态应当冲突：{document}"
+    )
+    assert TOKEN in document["metadata"]["related"], f"前置条件：候选应引用目标：{document}"
+
+    deleted = vault.delete(TARGET_ID)
+    assert not deleted.timed_out, f"delete 没有在限时内返回：{deleted}"
+    assert deleted.rc == 0, f"标记不了的候选不得阻止已提交的删除：{deleted}"
+    lines = [line for line in deleted.err.splitlines() if line.strip()]
+    assert len(lines) == 1, (
+        f"候选标记失败应当恰好打一行 stderr 提示，实际 {len(lines)} 行：{deleted.err!r}"
+    )
+    assert "candidates" in lines[0], f"这一行应当点名 candidates：{lines[0]!r}"
+
+    rc, report = vault.residue_json(TARGET_ID)
+    assert rc == 1, f"冲突按待审处理，退出码应为 1，实际 {rc}：{report}"
+    assert report["clean"] is False, f"clean 应为假：{report}"
+    assert "candidates" in report["residue"], f"residue 列表应含 candidates：{report['residue']}"
+    checks = checks_by_store(report)["candidates"]
+    assert len(checks) == 1, f"应当恰好一项 candidates 检查：{checks}"
+    assert checks[0]["rows"].get("pending") == 1, f"冲突的候选应当算待审：{checks[0]}"
+    assert checks[0].get("remedy"), f"残留的 store 应给 remedy：{checks[0]}"
 
 
 @pytest.mark.parametrize(

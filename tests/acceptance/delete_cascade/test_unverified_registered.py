@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -106,6 +107,30 @@ def _assert_rows_still_there(report) -> None:
         )
 
 
+def _assert_rows_still_there_where_the_file_survives(
+    report,
+    related: Path,
+    catalog: Path,
+) -> None:
+    """Where a store file survived, the rows the delete could not clean remain.
+
+    The requirement pins "the rows are still there" for a directory that could
+    not be listed.  It does not say what a store file that could not be opened
+    has to look like afterwards, so this asserts only the implication: a file
+    that is still on disk still carries the target rows.
+    """
+
+    for store, path in (("related", related), ("catalog", catalog)):
+        if not path.exists():
+            continue
+        check = _registered_check(report, store)
+        assert check.get("error") is None, f"恢复权限后 {store} 应变回正常检查：{check}"
+        assert check["residue"] is True, f"删除时没能清理，{store} 仍应报残留：{check}"
+        assert any(value > 0 for value in check["rows"].values()), (
+            f"{store} 的目标行应当还在库里：{check}"
+        )
+
+
 def test_an_unreachable_registered_store_directory_is_reported_as_unverified(
     vault: Sandbox,
 ) -> None:
@@ -151,10 +176,14 @@ def test_an_unreadable_registered_store_file_is_reported_as_unverified(
     files are mode 0000 while their directories stay accessible.
     WHEN the target is deleted and residue runs with no path argument.
     THEN residue reports unverified / permission_denied for each registered
-    store, and delete prints one safe warning line.
+    store, and delete prints one safe warning line.  After the permission is
+    restored, a store file that is still on disk still carries the target rows.
 
-    New behaviour: on r2 the registered files were reported as
-    error: unreadable, which is the shape reserved for explicitly given paths.
+    Measured on 2026-12-08: r2 and r3 (tip fba419b8) both report the registered
+    files as `error: unreadable` with no `reason`, which is the shape reserved
+    for explicitly given paths.  The case is therefore red on the baseline and
+    on r3 alike; it turns green only when a registered store file whose
+    permission is denied is reported as unverified / permission_denied.
     """
 
     _related_dir, _catalog_dir, related, catalog = vault.build_registered_outside()
@@ -170,7 +199,7 @@ def test_an_unreadable_registered_store_file_is_reported_as_unverified(
         os.chmod(catalog, 0o600)
 
     restored = vault.residue(TARGET_ID)
-    _assert_rows_still_there(restored.json())
+    _assert_rows_still_there_where_the_file_survives(restored.json(), related, catalog)
 
 
 def _vault_with_default_and_registered_stores(vault: Sandbox) -> None:

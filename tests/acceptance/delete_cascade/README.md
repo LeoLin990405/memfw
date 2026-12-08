@@ -93,6 +93,7 @@ suite would report green while measuring nothing.
 | 登记的派生库读不到时失败关闭（裁定补充 4） | 登记文件是符号链接 | `test_unverified_registered.py::test_a_symlinked_registry_file_is_reported_as_unverified` | new |
 | 登记的派生库读不到时失败关闭（裁定补充 4） | 登记文件解析失败 | `test_unverified_registered.py::test_an_unparseable_registry_file_is_reported_as_unverified` | new |
 | 删除级联清理派生存储（裁定 I-2） | JSON 冲突候选可被标记 | `test_candidate_status_precedence.py::test_a_conflicting_json_candidate_that_can_be_marked_is_marked` | new |
+| 删除级联清理派生存储（裁定 I-2） | JSON 冲突候选标记不了 | `test_candidate_status_precedence.py::test_a_conflicting_json_candidate_that_cannot_be_marked_is_reported_as_residue` | new |
 | 删除级联清理派生存储（裁定 I-2） | Markdown 冲突候选可被标记 | `test_candidate_status_precedence.py::test_a_conflicting_markdown_candidate_is_marked` | new |
 | 删除级联清理派生存储（裁定 I-2） | Markdown 冲突候选标记不了 | `test_candidate_status_precedence.py::test_a_conflicting_markdown_candidate_that_cannot_be_marked_is_reported_as_residue` | new |
 | 删除级联清理派生存储 | 只有 metadata.status 时仍按白名单 | `test_candidate_status_precedence.py::test_a_json_candidate_with_only_a_metadata_status_follows_the_whitelist` | guard |
@@ -108,6 +109,14 @@ Class meanings: **new** = the behaviour this change adds, so the case is
 expected to be red on the baseline and green on the delivery commit (no xfail
 is used); **guard** = already true on the baseline, must stay true; **golden** =
 the closed-state rollback comparison, green on both.
+
+One row of the r3 round is the exception: `test_unverified_registered.py::
+test_an_unreadable_registered_store_file_is_reported_as_unverified` is red on
+the baseline **and** on r3 tip `fba419b8` (measured 2026-12-08).  Both report
+`error: unreadable` with no `reason` for a registered store file whose
+permission is denied, where the requirement asks for `unverified` /
+`permission_denied`.  It stays in the suite as the acceptance case for that
+requirement.
 
 ## The audit round (I-1 to I-5)
 
@@ -156,13 +165,20 @@ reported, never cleaned).
   the file itself mode 0000.  Residue has to answer `unverified` with
   `permission_denied`, and delete has to print exactly one stderr line without
   a traceback and without a host path.  After the permission is restored the
-  rows the delete could not clean are still there.
+  rows the delete could not clean are still there (for the file variant: where
+  the file is still on disk).  Measured on r3 tip
+  `fba419b8`: the directory variant passes; the file-itself variant still
+  answers `error: unreadable` with no `reason`, so that one case is red on r2
+  and r3 alike.
 - **The registry file itself** is replaced by a symlink (`os_error`), by text
   that is not JSON, or by a JSON array (`parse_error`); the default positions
   must still be cleaned.
 - **Status precedence** covers both formats.  A conflicting candidate that the
   cascade may rewrite has to be marked; one it must not rewrite (stale hash)
-  has to be reported as pending, never as clean.  The rule for a candidate
+  has to be reported as pending, never as clean.  Both directions of the
+  conflict are pinned for both formats, including a top-level `approved`
+  against a metadata `pending`, which is the direction that tells the rule
+  apart from "read the top-level status and stop".  The rule for a candidate
   that only has `metadata.status` is unchanged and stays a guard.
 - **Marking** counts a candidate as marked only when its `target_deleted` list
   names the memory; the case deletes with the switch off and turns it back on,
@@ -171,7 +187,9 @@ reported, never cleaned).
   case, deletes with the real spelling and checks residue with the upper case
   spelling.  It skips, with a reason, on a case-sensitive filesystem.
 - **Leftover `.tmp-*` directories** are created next to a real build and must
-  survive delete and residue byte for byte; residue has to report them.
+  survive delete and residue byte for byte; residue has to report them.  A
+  directory that lists only the control memory is not residue, but while it
+  exists the key directory must not be reported as a missing build.
 
 ## How the closed-state golden is built
 

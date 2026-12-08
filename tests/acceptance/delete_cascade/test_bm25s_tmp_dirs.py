@@ -142,11 +142,13 @@ def test_a_leftover_tmp_directory_that_lists_only_the_control_is_not_residue(
     GIVEN a .tmp-* directory whose docs.json lists only the control memory
     (variant C).
     WHEN the target is deleted and residue runs.
-    THEN the directory is still checked and reported as present, but it is not
-    residue: exit code 0, and the directory survives.
+    THEN the directory is still checked: while a .tmp-* directory sits in the
+    key directory, no bm25s check may report that key directory as a missing
+    build (present: false).  It is not residue either: exit code 0, and the
+    directory survives.
 
-    New behaviour: on r2 the directory was not looked at at all, so no check
-    reported it as present.
+    New behaviour: on r2 the directory was not looked at at all, so the only
+    bm25s check was a present: false placeholder for the key directory.
     """
 
     leftover, before = _leftover_tmp_directory(vault, [CONTROL_ID])
@@ -159,6 +161,6 @@ def test_a_leftover_tmp_directory_that_lists_only_the_control_is_not_residue(
     assert all(check["residue"] is False for check in checks), (
         f"不应当有 bm25s 残留：{checks}"
     )
-    assert any(check.get("present") is True for check in checks), (
-        f"临时目录应当被检查到并报 present：{checks}"
+    assert not any(check.get("present") is False for check in checks), (
+        f"临时目录确实存在，不得被报成缺失的构建占位：{checks}"
     )

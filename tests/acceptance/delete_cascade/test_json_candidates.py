@@ -1,6 +1,7 @@
 """JSON candidates are read the way Markdown candidates are.
 
-Requirement: residue 检查范围 / 删除级联清理派生存储
+Requirement: 删除级联清理派生存储
+Requirement: residue 检查范围
 Audit finding I-2: a JSON candidate staged by a public ingestor carries the
 product status "staged", which r1 did not count as pending, and r1 never looked
 at the body or title of a JSON candidate for the memory token.  A candidate
