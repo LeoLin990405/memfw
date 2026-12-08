@@ -21,6 +21,7 @@ from eval.banks.load import load_bank
 from eval.risk_matrix.derive import check as check_mod
 from eval.risk_matrix.derive import generate as generate_mod
 from eval.risk_matrix.derive import gold as gold_mod
+from eval.risk_matrix.derive import score as score_mod
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ARMS_PATH = REPO_ROOT / "eval" / "tool" / "baseline-arms.json"
@@ -374,6 +375,38 @@ def test_score_rejects_invalid_custom_chains(tmp_path: Path, built: Path) -> Non
     assert "chain_metadata" in result.stderr
 
 
+def test_score_rejects_tampered_default_chains(tmp_path: Path, built: Path) -> None:
+    root = tmp_path / "default-chains"
+    shutil.copytree(built, root)
+    path = root / "chains.jsonl"
+    rows = _rows(path)
+    rows[0]["chain_len"] = 99
+    path.write_text(
+        "".join(json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "eval.risk_matrix.derive.score",
+            "--backend",
+            "lexical",
+            "--arms",
+            str(ARMS_PATH),
+            "--bank",
+            str(root / "bank-v1"),
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert "chain_metadata" in result.stderr
+
+
 def test_gold_write_rebuilds_corrupted_output(
     tmp_path: Path, built: Path
 ) -> None:
@@ -480,6 +513,65 @@ def test_score_lexical_groups_by_chain_length(built: Path) -> None:
             assert 0.0 <= row[metric] <= 1.0
     for metric in ("hit@10", "evidence_hit@10", "chain_recall@10"):
         assert 0.0 <= payload["overall"][metric] <= 1.0
+
+
+def test_score_validates_default_chains_without_validate_root(
+    tmp_path: Path, built: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """score.py checks the default chains.jsonl itself, not through validate_root."""
+
+    root = tmp_path / "default-chains-direct"
+    shutil.copytree(built, root)
+    path = root / "chains.jsonl"
+    rows = _rows(path)
+    rows[0]["chain_len"] = 99
+    path.write_text(
+        "".join(json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(score_mod, "validate_root", lambda *_args, **_kwargs: [])
+    with pytest.raises(ValueError, match="chain_metadata"):
+        score_mod.main(
+            [
+                "--backend",
+                "lexical",
+                "--arms",
+                str(ARMS_PATH),
+                "--bank",
+                str(root / "bank-v1"),
+            ]
+        )
+
+
+def test_score_reports_missing_facts_with_clean_error(tmp_path: Path, built: Path) -> None:
+    """A root without facts.jsonl still fails with the validate_root problem.
+
+    The direct chain check must not turn it into a FileNotFoundError.
+    """
+
+    root = tmp_path / "no-facts"
+    shutil.copytree(built, root)
+    (root / "facts.jsonl").unlink()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "eval.risk_matrix.derive.score",
+            "--backend",
+            "lexical",
+            "--arms",
+            str(ARMS_PATH),
+            "--bank",
+            str(root / "bank-v1"),
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode != 0
+    assert "missing_input:facts.jsonl" in result.stderr
+    assert "FileNotFoundError" not in result.stderr
 
 
 def test_score_rejects_non_ten_k(built: Path) -> None:

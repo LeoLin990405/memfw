@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -184,6 +185,71 @@ def test_flat_cli_requires_bm25s_before_creating_output(
     assert not out.exists()
 
 
+@pytest.mark.parametrize("k", ["1", "11"])
+def test_flat_cli_rejects_non_ten_k_before_creating_output(
+    bank_root: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    k: str,
+) -> None:
+    out = tmp_path / "flat-results"
+    with pytest.raises(SystemExit) as error:
+        main(
+            [
+                "run",
+                "--bank",
+                str(bank_root),
+                "--out",
+                str(out),
+                "--backend",
+                "flat",
+                "--k",
+                k,
+            ]
+        )
+    captured = capsys.readouterr()
+    assert error.value.code == 2
+    assert captured.out == ""
+    assert "--k" in captured.err
+    assert not out.exists()
+    assert [path.name for path in tmp_path.iterdir()] == ["bank"]
+
+
+def test_flat_cli_writes_products_for_k_ten(
+    bank_root: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    out = tmp_path / "flat-results"
+    rc = main(
+        [
+            "run",
+            "--bank",
+            str(bank_root),
+            "--out",
+            str(out),
+            "--backend",
+            "flat",
+            "--split",
+            "all",
+            "--k",
+            "10",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    assert sorted(path.name for path in out.iterdir()) == [
+        "flat-metrics.json",
+        "items.jsonl",
+        "manifest.json",
+        "summary.json",
+    ]
+    payload = json.loads(captured.out)
+    assert payload["k"] == 10
+    assert payload["n"] == 4
+
+
 def test_flat_cli_refuses_stale_nonempty_output(
     bank_root: Path,
     tmp_path: Path,
@@ -300,6 +366,76 @@ def test_metric_json_is_byte_identical_across_runs(
     first = json.dumps(_metrics(bank_root, backend), sort_keys=True, indent=2)
     second = json.dumps(_metrics(bank_root, backend), sort_keys=True, indent=2)
     assert first == second
+
+
+@pytest.mark.parametrize("k", ["1", "0", "20"])
+def test_flat_cli_rejects_other_k_before_writing_output(
+    bank_root: Path,
+    tmp_path: Path,
+    k: str,
+) -> None:
+    """Only k=10 is accepted, and the refusal happens before any artefact."""
+
+    out = tmp_path / "flat-results"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "eval.tool.flat_bm25",
+            "run",
+            "--bank",
+            str(bank_root),
+            "--out",
+            str(out),
+            "--backend",
+            "flat",
+            "--k",
+            k,
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 2, result.stderr
+    assert "--k" in result.stderr
+    assert result.stdout == ""
+    assert not out.exists()
+
+
+def test_flat_cli_accepts_k_ten(bank_root: Path, tmp_path: Path) -> None:
+    """The one supported cutoff still runs and still writes its artefacts."""
+
+    out = tmp_path / "flat-results"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "eval.tool.flat_bm25",
+            "run",
+            "--bank",
+            str(bank_root),
+            "--out",
+            str(out),
+            "--backend",
+            "flat",
+            "--k",
+            "10",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["k"] == 10
+    assert sorted(path.name for path in out.iterdir()) == [
+        "flat-metrics.json",
+        "items.jsonl",
+        "manifest.json",
+        "summary.json",
+    ]
 
 
 def test_run_questions_writes_byte_identical_results(bank_root: Path, tmp_path: Path) -> None:
