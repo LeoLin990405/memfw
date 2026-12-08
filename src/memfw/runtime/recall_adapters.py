@@ -272,9 +272,13 @@ _FIXED_PROVIDER_NAMES: Final = {
 
 
 def _probe_package(spec: str) -> str | None:
-    """The bundled package category of ``spec`` by its top-level module, if any."""
+    """The bundled package category of ``spec`` by its top-level module, if any.
 
-    return _PROBE_PACKAGES.get(spec.partition(":")[0].split(".")[0])
+    Compared case-insensitively: with ``PYTHONCASEOK`` on a case-insensitive
+    file system, ``MEMFW_ADAPTER_BM25S:factory`` imports the bundled package.
+    """
+
+    return _PROBE_PACKAGES.get(spec.partition(":")[0].split(".")[0].lower())
 
 
 def _verified_probe_packages() -> frozenset[str]:

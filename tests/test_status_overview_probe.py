@@ -494,6 +494,10 @@ def isolated_home(tmp_path, monkeypatch):
         "memfw_adapter_bm25s:factory",
         "memfw_adapter_bm25s.provider:factory",
         "memfw_adapter_bm25s.provider:BM25SProvider",
+        # Audit r5 M-1: with PYTHONCASEOK on a case-insensitive file system
+        # these import the bundled package, so they are held the same way.
+        "MEMFW_ADAPTER_BM25S:factory",
+        "Memfw_Adapter_Bm25s.provider:factory",
     ],
 )
 def test_bm25s_is_held_by_package_whatever_the_spec_spelling(
@@ -600,6 +604,35 @@ def test_bm25s_probe_writes_nothing_under_home_end_to_end(vault, isolated_home, 
     payload = json.loads(result.stdout)
     retrieval = payload["segments"]["retrieval"]
     assert retrieval["reasons"] == ["source_degraded:bm25s", "source_degraded:bm25s-two"]
+    assert _home_and_vault_snapshot(isolated_home, vault.root) == before
+
+
+def test_upper_case_spec_under_pythoncaseok_writes_nothing_end_to_end(
+    vault, isolated_home, tmp_path,
+):
+    """M-1 through the CLI: PYTHONCASEOK=1 with an upper-case bundled spec."""
+
+    import os
+    import subprocess
+
+    _adapters_yaml(vault, [{"factory": "MEMFW_ADAPTER_BM25S:factory"}])
+    MemoryIndex(vault.index_path).rebuild(vault)
+    env = {
+        key: value for key, value in os.environ.items()
+        if "proxy" not in key.lower() and not key.startswith("MEMFW_")
+    }
+    env.update(
+        HOME=str(isolated_home), TMPDIR=str(tmp_path), PYTHONWARNINGS="ignore", PYTHONCASEOK="1",
+    )
+    before = _home_and_vault_snapshot(isolated_home, vault.root)
+    result = subprocess.run(
+        [sys.executable, "-c", "from memfw.cli import app; app(prog_name='memfw')",
+         "status", "--full", "--probe", "--json", "--root", str(vault.root)],
+        env=env, capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert result.returncode == 1, result.stderr
+    retrieval = json.loads(result.stdout)["segments"]["retrieval"]
+    assert retrieval["reasons"] == ["source_degraded:bm25s"]
     assert _home_and_vault_snapshot(isolated_home, vault.root) == before
 
 
