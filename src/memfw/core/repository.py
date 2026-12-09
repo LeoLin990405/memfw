@@ -29,6 +29,7 @@ from ..ports.privacy import (
     PRIVACY_LEVELS,
     legacy_default_from_config,
 )
+from ..ports.vault_yaml_io import MONEY_REJECT_TOKEN
 from ..storage.evidence import gate_evidence_classes
 from ..storage.markdown import MarkdownStorageMixin
 from ..storage.operations import MemoryOperationsMixin, lookup_current
@@ -98,6 +99,27 @@ _PROPOSAL_FIELDS = frozenset(
         "sensitivity",
     }
 )
+
+
+# Conversation prices and the run cost cap. ``Repository.read_config`` returns
+# the constructed value. The conversation service reads money spellings from the
+# same vault.yaml snapshot (``VaultYamlSnapshot.money_overrides``). The refusal
+# token is not written back: :meth:`Repository.configure` refuses it on the
+# three money keys only.
+_SENTINEL_MESSAGE = "bad_option: sentinel_value"
+_MONEY_KEYS = frozenset({"price_in_per_mtok", "price_out_per_mtok", "max_run_cost_usd"})
+
+
+def _money_sentinel(config: dict[str, Any]) -> bool:
+    """True when a conversation money key is still the refusal token."""
+
+    conversations = config.get("conversations")
+    if not isinstance(conversations, dict):
+        return False
+    options = conversations.get("options")
+    if not isinstance(options, dict):
+        return False
+    return any(options.get(key) == MONEY_REJECT_TOKEN for key in _MONEY_KEYS)
 
 
 class Repository(
@@ -234,7 +256,10 @@ class Repository(
 
     def read_config(self) -> dict[str, Any]:
         """Read and validate YAML configuration without silently changing defaults."""
-        return self._validate_config_mapping(read_vault_yaml(self.root).checked_config())
+        try:
+            return self._validate_config_mapping(read_vault_yaml(self.root).checked_config())
+        except RecursionError as exc:
+            raise IntegrityError("嵌套过深") from exc
 
     def legacy_privacy_default(self) -> str:
         """Level of memories with no ``privacy`` field (``legacy_privacy_default``).
@@ -348,6 +373,8 @@ class Repository(
         """Atomically replace validated config and record only old/new config hashes."""
         if not isinstance(config, dict):
             raise IntegrityError("Vault configuration must be a YAML mapping")
+        if _money_sentinel(config):
+            raise IntegrityError(_SENTINEL_MESSAGE)
         candidate = yaml.safe_dump(config, allow_unicode=True, sort_keys=False).encode("utf-8")
         if len(candidate) > MAX_VAULT_YAML_BYTES:
             raise VaultYamlReadError("config_too_large")
