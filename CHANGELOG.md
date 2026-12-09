@@ -136,16 +136,22 @@ projections out of the vault; see the 0.4.0
   `bad_option: yaml_nesting_too_deep`. Nesting deep enough to overflow the
   parser, with no anchor, is still `IntegrityError` with the message
   `嵌套过深`. These refusals are part of the one bounded snapshot read, not
-  exceptions out of it: the MCP server stays up and answers each tool call
-  with the refusal text, the same way it answers `config_error` for a
-  `vault.yaml` it cannot parse.
+  exceptions out of it. The MCP server stays up and answers each tool call
+  with the v0.8.1 envelope, the text `config_error`, the same as for a
+  `vault.yaml` it cannot parse. It never echoes the refusal text, which can
+  carry key names or value fragments.
 
 ### Known issues
 
 - A vault.yaml with no alias and several hundred nested collections can hit
-  `嵌套过深` sooner than v0.8.1 (about 300 levels, where v0.8.1 still read
-  about 400). The alias recorder adds a stack frame per level. Real
+  `嵌套过深` sooner than v0.8.1 (about 320 levels, where v0.8.1 still read
+  about 490). The alias recorder adds a stack frame per level. Real
   configuration is not that deep. Alias depth stays capped at 64.
+- `budget configure --dry-run` refuses a configuration whose JSON output
+  would pass 8 MiB (`bad_option: yaml_alias_expansion_limit`), even when that
+  configuration itself loads and saves. Aliases are expanded in the JSON, so
+  a file that reuses large nodes can reach the cap without being over any
+  read limit.
 
 ## [0.8.1] — 2026-12-03
 
