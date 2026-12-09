@@ -127,10 +127,10 @@ memfw-ocr-ingest approve <id> \
 2. 看标记 `<candidates-dir>/.publish-<id>.json`：`path` 是目标的相对路径 `<rel>`，`privacy` 是这次要发布的 privacy，`target_existed_before` 表示目标原先是否存在。对应的文件是笔记 `<notes-root>/<rel>` 和 sidecar `<vault>/note-meta/<sha256(rel)>.md`（文件名是 `<rel>` 的 UTF-8 字节的 sha256）。
 3. 处理过程中先把这条 sidecar 的 `privacy` 改成 `local-private`（最严），或者在笔记还在时直接删掉 sidecar（没有 sidecar 的笔记按 `local-private` 处理）。不要留下「有 sidecar、没有笔记」的状态，否则整个 `memfw catalog build` 会失败；删笔记时先删 sidecar，再删笔记。
 4. 决定 `<rel>` 上最终要留哪份内容：
-   - 留磁盘上现在的内容（例如你改过的版本，或另一个候选已发布的版本）：不用动笔记，把 sidecar 的 `privacy` 设成你要的值。注意账本不为你手改的内容担保，之后再往这条路径 approve 会按「人改过」报 `target_modified`。
-   - 恢复成发布前的版本：`.publish-<id>.old-note`、`.old-meta` 是发布前的笔记和 sidecar。先核对 `shasum -a 256 .publish-<id>.old-note` 等于 `ledger.jsonl` 里这条路径最后一条 `approved` 记录的 `note_sha256`，对不上就不要用（备份可能被伪造）。对得上再把它们复制回原位，sidecar 最后放。
+   - 留磁盘上现在的内容（例如你改过的版本，或另一个候选已发布的版本）：不用动笔记，核对笔记 frontmatter 的 `privacy` 后再设 sidecar 的 `privacy`：只能等于或严于笔记 frontmatter（`public` < `shared` < `local-private`），不能更松。注意账本不为你手改的内容担保，之后再往这条路径 approve 会按「人改过」报 `target_modified`。
+   - 恢复成发布前的版本：`.publish-<id>.old-note` 是发布前的笔记。先核对 `shasum -a 256 .publish-<id>.old-note` 等于 `ledger.jsonl` 里这条路径最后一条 `approved` 记录的 `note_sha256`，对不上就不要用（备份可能被伪造）。对得上再把它复制回原位。`.publish-<id>.old-meta` **不要原样复制回去**（它和标记一样可能被伪造，原样装回等于手工版的 M-a）：打开恢复后的笔记，核对它 frontmatter 的 `privacy`，再把 sidecar 的 `privacy` 设成等于或严于这个值，最后放 sidecar。
    - 目标原先不存在（`target_existed_before: false`）且不想保留这份半发布的笔记：先删 sidecar，再删笔记。
-5. 把这个候选在 `<candidates-dir>` 里的 `.publish-<id>.old-note`、`.publish-<id>.old-meta`，以及 `<candidates-dir>`、`<notes-root>/<dest>/`、`<vault>/note-meta/` 里名字以 `.tmp-publish-<id>-`、`.tmp-note-<id>-`、`.tmp-meta-<id>-` 开头的文件移到别处保存（不要直接删），最后再移走 `.publish-<id>.json`。标记一定最后动。
+5. 把这个候选在 `<candidates-dir>` 里的 `.publish-<id>.old-note`、`.publish-<id>.old-meta`，以及 `<candidates-dir>`、`<notes-root>/<dest>/`、`<vault>/note-meta/` 里名字以 `.tmp-publish-<id>-`、`.tmp-note-<id>-`、`.tmp-meta-<id>-` 开头的文件移到别处保存（不要直接删），最后再移走 `.publish-<id>.json`。标记一定最后动。这些文件（尤其 `.old-note`、`.tmp-*`）里有私有正文：存放的目录权限设为 0700（`mkdir -m 700`），不要放进会同步或共享的位置，用完按你的保留规则删除。
 6. 运行 `memfw-ocr-ingest list --candidates-dir <candidates-dir>`，确认不再告警；运行 `memfw catalog build` 确认构建成功、这条笔记的 privacy 符合预期。
 7. 候选本身还在待审队列里：要发布就重新 `approve`（所有检查重做一遍），不要就 `reject`。
 
