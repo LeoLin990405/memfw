@@ -165,6 +165,11 @@ projections out of the vault; see the 0.4.0
   `vault.yaml` it cannot parse; the traceback carries no configuration
   values. Output over the 8 MiB cap prints one `bad_option` line on stdout
   with exit code 1.
+- A write such as `privacy new-default` serializes shared YAML values in
+  full. When the written file would pass 1 MiB, the write is refused with
+  only `config_error` and `vault.yaml` is left unchanged; the message does
+  not say that the size after writing was the reason. The same happens in
+  v0.8.1.
 
 ## [0.8.1] — 2026-12-03
 
