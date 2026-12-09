@@ -269,7 +269,7 @@ def joint_search(
 ) -> list[tuple[int, float]]:
     """Joint BM25 over the same candidates the unscored path would return.
 
-    Candidates are the long-term FTS matches (``sections_fts MATCH``, the
+    Candidates, read in section-id order, are the long-term FTS matches (``sections_fts MATCH``, the
     same quoted ``OR`` expression and ``run_match`` sanitizing as the
     original path) united with the short-term substring matches, both under
     ``where_suffix``. Statistics use only the sections ``where_suffix``
@@ -283,13 +283,16 @@ def joint_search(
     )
     clause, parameters = short_clause(["s.heading", "s.content", "n.title"], list(short_terms))
     base = f"SELECT {fields} FROM sections s JOIN notes n ON n.id=s.note_id WHERE "
+    # Candidates in section-id order, not SQLite's scan order: ``bm25_rank``
+    # then sees the same rows in the same order on every SQLite build and plan.
+    order = " ORDER BY s.id"
     cursor: sqlite3.Cursor | None
     if long_terms:
         # One pass: long-term FTS matches OR short-term substring matches.
         expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in long_terms)
         sql = (
             base + "(s.id IN (SELECT rowid FROM sections_fts WHERE sections_fts MATCH ?) OR "
-            + clause + ")" + where_suffix
+            + clause + ")" + where_suffix + order
         )
         cursor = run_match(expression, lambda expr: connection.execute(
             sql, (expr, *parameters, *where_parameters),
@@ -298,10 +301,12 @@ def joint_search(
             # The FTS expression sanitized to nothing: the short terms alone,
             # as the original path then has no long-term hits either.
             cursor = connection.execute(
-                base + clause + where_suffix, (*parameters, *where_parameters),
+                base + clause + where_suffix + order, (*parameters, *where_parameters),
             )
     else:
-        cursor = connection.execute(base + clause + where_suffix, (*parameters, *where_parameters))
+        cursor = connection.execute(
+            base + clause + where_suffix + order, (*parameters, *where_parameters),
+        )
     found = {
         int(section_id): (int(section_id), str(text or ""), int(length or 0))
         for section_id, text, length in cursor.fetchall()
