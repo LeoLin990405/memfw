@@ -215,13 +215,34 @@ AGENT_NATIVE_MISSING_REASON = (
 )
 
 
+def _memfw_interpreter(memfw_bin: Path) -> Path:
+    """The interpreter that runs ``memfw_bin`` (int082b M-B).
+
+    The ``python`` next to the executable, next to its resolved target (a
+    symlinked ``memfw``), or the one its shebang names. A missing executable
+    or an interpreter that cannot be located is a configuration error: the
+    runner's own ``sys.executable`` may not see the wheel the ``memfw`` under
+    test has, so it is never used as a stand-in.
+    """
+    if not memfw_bin.is_file():
+        raise RuntimeError(f"MEMFW_BIN is not an executable file: {memfw_bin}")
+    for candidate in (memfw_bin.with_name("python"), memfw_bin.resolve().with_name("python")):
+        if candidate.exists():
+            return candidate
+    with memfw_bin.open("rb") as handle:
+        first = handle.readline(4096)
+    if first.startswith(b"#!"):
+        words = first[2:].decode("utf-8", "replace").split()
+        if words and Path(words[0]).name.startswith("python") and Path(words[0]).exists():
+            return Path(words[0])
+    raise RuntimeError(f"cannot locate the interpreter of MEMFW_BIN: {memfw_bin}")
+
+
 def agent_native_adapter_missing() -> bool:
     """Whether the ``memfw`` under test cannot import ``memfw_adapter_agent_native``."""
     global _AGENT_NATIVE_MISSING
     if _AGENT_NATIVE_MISSING is None:
-        python = MEMFW_BIN.with_name("python")
-        if not python.exists():
-            python = Path(sys.executable)
+        python = _memfw_interpreter(MEMFW_BIN)
         probe = subprocess.run(
             [str(python), "-I", "-c",
              "import importlib.util, sys; "
