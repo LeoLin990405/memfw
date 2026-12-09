@@ -139,7 +139,14 @@ projections out of the vault; see the 0.4.0
   exceptions out of it. The MCP server stays up and answers each tool call
   with the v0.8.1 envelope, the text `config_error`, the same as for a
   `vault.yaml` it cannot parse. It never echoes the refusal text, which can
-  carry key names or value fragments.
+  carry key names or value fragments. Each failed tool call on such a file
+  writes one more server stderr line, `memfw MCP config_error: bad_option`;
+  other read errors log what v0.8.1 logged.
+- A `vault.yaml` with no alias that is nested deep enough to overflow the
+  parser was already refused by v0.8.1. The CLI now prints
+  `error: 嵌套过深` there instead of `error: config_error`, and the MCP server
+  writes the `bad_option` stderr line above on each failed call. The MCP
+  response itself is unchanged.
 
 ### Known issues
 
