@@ -69,6 +69,8 @@ privacy: local-private
 | `min_chars_per_page` | `200` | 非空白字符均值低于该阈值时在候选中标记 `quality: low` |
 | `privacy` | `local-private` | 候选与入库 sidecar 的默认隐私分类 |
 
+`candidates_dir` 不要放在 vault 目录之内（例如 `<vault>/_candidates/`）。memfw 0.8.2 起删除记忆时默认级联清理派生数据（`delete: {cascade_derived: true}`），会扫描 `<vault>/_candidates/` 下的候选文件；放在那里的 OCR 候选（包括 `_trash` 里的）只要引用了被删记忆的 id，就会被标成 `target_deleted`，审批入库后这个标记会写进笔记的 frontmatter。请把候选根放在 vault 之外的独立目录。
+
 ## CLI 用法
 
 - **用法/参数错误**（参数缺失或非法、`invalid_id`、`invalid_privacy`、`unsupported_type`、`invalid_config`）：退出码 `2`，stderr 输出单行 `error: <原因词>`（或标准 argparse 错误）。
