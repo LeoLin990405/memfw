@@ -17,10 +17,13 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn
 import typer
 from typer.core import TyperCommand
 
-try:
+if TYPE_CHECKING:
     from typer._click.exceptions import UsageError
-except ImportError:  # Typer versions that still use external Click.
-    from click.exceptions import UsageError  # type: ignore[import-not-found, no-redef]
+else:
+    try:
+        from typer._click.exceptions import UsageError
+    except ImportError:  # Typer versions that still use external Click.
+        from click.exceptions import UsageError
 
 if TYPE_CHECKING:
     from typer._click import Context as _StatusParseContext
