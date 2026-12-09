@@ -1,5 +1,8 @@
 """R10 / I16, I17, M23, M24, M25. Loopback only.
 
+Imports of names added in r10 stay inside the tests, so running this file on
+``48d2cb64`` shows which trigger fails rather than one collection error.
+
 On ``48d2cb64`` an options or conversations anchor that is also referenced
 elsewhere still sends the price written inside it, and an alias expansion
 past 8 MiB of scalar bytes still loads.
@@ -12,11 +15,9 @@ from pathlib import Path
 
 import pytest
 
-from memfw.cli import _bounded_budget_json
 from memfw.conversations.service import read_config
 from memfw.core.errors import IntegrityError
 from memfw.core.repository import Repository
-from memfw.ports.vault_yaml_io import ALIAS_EXPANSION_BYTE_CAP
 from tests.conversation_fixtures import isolated_home  # noqa: F401
 from tests.test_conv_trunc_r7 import _assert_refused, _run
 
@@ -131,6 +132,7 @@ def test_m24_configure_ignores_sentinel_outside_money_keys(tmp_path: Path) -> No
 
 
 def test_i17_expanded_bytes_over_8_mib_are_bad_option(tmp_path: Path) -> None:
+    ALIAS_EXPANSION_BYTE_CAP = 8 * 1024 * 1024
     leaf = "z" * 2000
     body = (
         f"schema_version: 1\na0: &a0 [{', '.join([leaf] * 100)}]\na1: [{', '.join(['*a0'] * 50)}]\n"
@@ -185,6 +187,8 @@ def test_service_read_uses_the_snapshot_not_a_second_text_read(
 
 
 def test_dry_run_json_stops_at_the_byte_cap() -> None:
+    from memfw.cli import _bounded_budget_json
+
     small = _bounded_budget_json({"budget_level": "10MB"})
     assert json.loads(small)["budget_level"] == "10MB"
     huge = {"k": ["x" * 1000] * 9000}
