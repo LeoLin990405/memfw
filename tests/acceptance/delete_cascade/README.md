@@ -113,8 +113,11 @@ suite would report green while measuring nothing.
 | vault key 使用规范化后的真实路径（仅开关开启） | 其他 key 下读不出时报 other_key + unverified | `test_other_key.py::test_an_unreadable_other_key_usage_projection_is_reported_as_unverified` | new |
 | vault key 使用规范化后的真实路径（仅开关开启） | 其他 key 下读不出时报 other_key + unverified | `test_other_key.py::test_an_unreadable_other_key_bm25s_directory_is_reported_as_unverified` | new |
 | vault key 使用规范化后的真实路径（仅开关开启） | 其他 key 下读不出时报 other_key + unverified | `test_other_key.py::test_an_unparseable_other_key_registry_is_reported_as_unverified_for_related_and_catalog` | new |
-| vault key 使用规范化后的真实路径（仅开关开启） | 其他 key 下读不出时报 other_key + unverified（裁定 G3 r5 复审 I-1） | `test_other_key_registry.py::test_an_other_key_registry_entry_whose_file_is_gone_is_not_reported_as_unverified` | new |
-| vault key 使用规范化后的真实路径（仅开关开启） | 其他 key 下读不出时报 other_key + unverified（裁定 G3 r5 复审 M-3） | `test_other_key_registry.py::test_an_other_key_registry_backup_is_scanned_like_the_registry` | new |
+| vault key 使用规范化后的真实路径（仅开关开启） | 其他 key 登记的库不存在时不报，备份同样扫描（变体 A 的混合形式：一个库在、一个不在） | `test_other_key_registry.py::test_an_other_key_registry_entry_whose_file_is_gone_is_not_reported_as_unverified` | new |
+| vault key 使用规范化后的真实路径（仅开关开启） | 其他 key 登记的库不存在时不报，备份同样扫描（变体 B） | `test_other_key_registry.py::test_an_other_key_registry_backup_is_scanned_like_the_registry` | new |
+| vault key 使用规范化后的真实路径（仅开关开启） | 其他 key 登记的库不存在时不报，备份同样扫描（变体 A） | `test_other_key_registry.py::test_an_other_key_registry_whose_files_are_all_gone_is_not_reported` | new |
+| vault key 使用规范化后的真实路径（仅开关开启） | 其他 key 登记的库不存在时不报，备份同样扫描（变体 C） | `test_other_key_registry.py::test_an_unparseable_other_key_registry_backup_is_reported_as_unverified` | new |
+| vault key 使用规范化后的真实路径（仅开关开启） | 其他 key 下的 .tmp-* 目录报 other_key，给出先确认再删除的步骤 | `test_other_key_tmp_dirs.py::test_an_other_key_tmp_directory_is_reported_with_the_confirm_then_delete_steps` | new |
 | 派生库路径登记 | 损坏的登记文件改名备份，不被覆盖 | `test_corrupt_backup.py::test_a_corrupt_registry_is_renamed_to_a_backup_and_a_new_registry_is_started` | new |
 | 派生库路径登记 | 损坏的登记文件改名备份，不被覆盖 | `test_corrupt_backup.py::test_residue_reports_the_registry_backups_as_unverified_and_still_checks_the_new_registry` | new |
 | 派生库路径登记 | 损坏的登记文件改名备份，不被覆盖 | `test_corrupt_backup.py::test_a_repaired_backup_is_treated_as_a_registry_and_a_deleted_backup_is_not_read` | new |
@@ -127,6 +130,8 @@ suite would report green while measuring nothing.
 | residue 检查范围 | 没有读取失败时 stderr 为空 | `test_residue_summary.py::test_residue_stderr_is_empty_when_nothing_could_not_be_read` | guard |
 | 读取统一与原因码（开关开启） | 投影目录不可遍历时 stdout 仍是 JSON | `test_residue_summary.py::test_an_unlistable_projection_directory_still_prints_json_and_fails_closed` | new |
 | 删除级联清理派生存储 | Markdown 解析器的已审结状态先于顶层状态 | `test_markdown_status_precedence.py::test_a_markdown_candidate_the_parser_calls_applied_is_not_rewritten_and_not_pending` | guard |
+| 删除级联清理派生存储 | Markdown 候选的 applied、expires_at、expired 判定 | `test_markdown_status_judgement.py::test_applied_expires_at_and_expired_markdown_candidates_are_decided_as_the_spec_says` | guard |
+| 删除级联清理派生存储 | lifecycle: expired、expired 优先于 status、判状态不校验哈希 | `test_markdown_status_judgement.py::test_lifecycle_expired_and_expired_over_status_are_settled_and_the_hash_is_not_checked` | guard |
 | vault key 使用规范化后的真实路径（仅开关开启） | 开关关闭时 key 与基线相同 | `test_closed_state_key.py::test_the_closed_state_key_capture_is_stable_within_one_ref` | golden |
 | vault key 使用规范化后的真实路径（仅开关开启） | 开关关闭时 key 与基线相同 | `test_closed_state_key.py::test_the_closed_state_key_matches_the_baseline_golden` | golden |
 | vault key 使用规范化后的真实路径（仅开关开启） | 规范写法的 key 与基线相同 | `test_closed_state_key.py::test_the_key_of_a_canonically_spelled_vault_is_the_baseline_key` | guard |
@@ -145,10 +150,10 @@ permission is denied, where the requirement asks for `unverified` /
 `permission_denied`.  It stays in the suite as the acceptance case for that
 requirement.
 
-Two rows of the r5 round are the same kind of exception, by design: the two
-`test_other_key_registry.py` cases are red on r5 as well as on the baseline,
-because they pin the two findings the r5 review ruled must be fixed in r6
-(I-1 and M-3).  They turn green on the commit that fixes them.
+Two rows of the r5 round were the same kind of exception, by design: the two
+first `test_other_key_registry.py` cases are red on r5 as well as on the
+baseline, because they pin the two findings the r5 review ruled must be fixed
+in r6 (I-1 and M-3).  They are green on r6 tip `d41a831`.
 
 ## The audit round (I-1 to I-5)
 
@@ -241,20 +246,26 @@ Q2, plus the two findings of the r5 review.
   spellings are two directories and the scenario has no meaning; those four
   cases then skip with that reason, exactly as the r3 vault-key case does.  On
   this machine (APFS, case-insensitive) they all run.
-- **The two r5-review cases** (`test_other_key_registry.py`) are expected to be
-  red on r5.  The ruling of the r5 review says r5 and r6 differ only in I-1 (a
-  store registered under another key whose file is gone counts as "there is no
-  such store", not as `unverified`) and M-3 (the `.corrupt-*` backups of another
-  key are scanned too).  Measured on r5 tip `d86ba6d`: the gone entry is reported
-  as `other_key` + `unverified` + `os_error`, and a repaired backup of another
-  key is not scanned at all, so residue exits 0.  The spec has no scenario for
-  either state yet -- the ruling asks for a sentence in the spec for each -- so
-  both cases cite the closest existing scenario only to keep them placed in
-  spec-trace and carry a `Ruling:` line as their acceptance criterion; the
-  report raises the missing spec sentence as a QUESTION.  The M-3 case removes
-  the new registry on purpose: measured on r5, keeping it makes the other-key
-  scan report the store of the second build already, which would hide the
-  unscanned backup.
+- **Registries of another key** (`test_other_key_registry.py`) pin the spec r6
+  scenario 「其他 key 登记的库不存在时不报，备份同样扫描」, written for the r5
+  review's I-1 and M-3.  Variant A (both registered files gone: delete stderr
+  empty, no `other_key` related item), a mixed form of A (one file gone, one
+  still listing the memory: exactly one `other_key` item, no `unverified`),
+  variant B (a repaired `.corrupt-*` backup of another key is scanned) and
+  variant C (a backup holding `{not json` is `other_key` + `unverified` +
+  `parse_error` with `detail: "vault key <key>, registry backup <name>"`).
+  Measured on r5 tip `d86ba6d`: the gone entry was reported as `other_key` +
+  `unverified` + `os_error`, and a repaired backup of another key was not
+  scanned.  The B case removes the new registry on purpose: keeping it makes
+  the other-key scan report the store of the second build already, which would
+  hide an unscanned backup.  The other key is made by a byte copy of this vault,
+  so these cases do not need a case-insensitive filesystem.
+- **A `.tmp-*` directory under another key** (`test_other_key_tmp_dirs.py`)
+  pins the spec r6 scenario: the directory survives, residue reports one
+  `other_key` item with `detail: "vault key <key>, bm25s temporary directory
+  .tmp-<name>"`, and its remedy holds the three steps in order (make sure no
+  build is running, delete that directory, run forget residue again) and not
+  `make it readable`.
 - **Corrupt registry backups** (`test_corrupt_backup.py`) pin the observable
   half of the spec sentence: the backup exists and keeps the corrupt bytes, the
   new registry holds only the paths of the second build, residue reports the
@@ -276,9 +287,15 @@ Q2, plus the two findings of the r5 review.
   handling the registered file once.
 - **Explicit parameters and unreadable content** (`test_unreadable_reason.py`)
   pin the three inputs of the spec scenario in one case: `--catalog-db` on
-  random bytes (`unreadable` / `parse_error`), `--worker-state` under a mode
-  0000 parent directory (`permission_denied`), and a bm25s `docs.json` that is
-  not JSON (`unreadable` / `parse_error`).
+  random bytes (`unreadable` / `parse_error`), `--handoff-dir` on a listable
+  directory holding a mode-0000 subdirectory (`unreadable` /
+  `permission_denied`), and a bm25s `docs.json` that is not JSON (`unreadable`
+  / `parse_error`).  Spec r6 replaced the earlier `--worker-state` variant (a
+  path under a mode-0000 parent): an explicit path parameter that cannot be
+  read is stopped by Click's `readable=True` check with exit 2 before the
+  reason-code mapping, which the spec lists as a known limitation.  For the
+  same reason the suite has no case that passes a mode-0000 registered store
+  file through `--related-db`; the spec r6 scenario says so explicitly.
 - **The residue summary line** (`test_residue_summary.py`) pins exactly one
   stderr line of the documented shape, with no path and no traceback, and that
   stderr stays empty when nothing could not be read.  The first case uses a
@@ -305,6 +322,16 @@ Q2, plus the two findings of the r5 review.
   spec files this scenario under developer unit tests (r3 audit M-7); it is
   pinned black-box anyway so that a later change cannot start rewriting a
   candidate the parser calls settled.
+- **How a Markdown status is decided** (`test_markdown_status_judgement.py`)
+  pins the sentence spec r6 added for ruling Q3 and the r6 review's M-3, with
+  the two guard scenarios as written: (a) `applied: true` is `applied`, (b) an
+  `expires_at` alone (in the past) is still pending and gets marked, (c)
+  `expired: true` is not listed; then (d) a top-level `lifecycle: expired`, (e)
+  `expired: true` next to `status: staged` and (f) `expired: true` with a stale
+  `content_hash` are all `expired`: bytes unchanged, not pending, and delete
+  prints no hint naming `candidates`.  Each candidate is staged through the
+  public MCP `memory_remember`; a staged candidate already carries a top-level
+  `lifecycle: active`, so (d) changes that value rather than adding a line.
 - **A registry file whose own permission is denied**
   (`test_registry_file_unreadable.py`) is variant A of the spec scenario
   登记文件读不出或解析失败时不报干净; the r3 round pinned B, C and D.  It was

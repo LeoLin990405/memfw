@@ -28,14 +28,20 @@ def test_explicit_parameters_and_unreadable_content_are_reported_as_unreadable_w
     Scenario: 显式参数与内容读不出时报 unreadable 加原因码
 
     GIVEN three inputs: `--catalog-db` pointing at a regular file of random
-    bytes, `--worker-state` pointing at a path whose parent directory is mode
-    0000, and a default bm25s build whose `docs.json` holds `{not json`.
+    bytes, `--handoff-dir` pointing at a listable directory that holds one
+    subdirectory of mode 0000, and a default bm25s build whose `docs.json`
+    holds `{not json`.
     WHEN the target is deleted and residue runs with those parameters.
     THEN the three items are `error: unreadable` with reason `parse_error`,
     `permission_denied` and `parse_error`, each counts as residue, the command
     exits 1, and stderr is exactly one summary line naming all three.
 
     New behaviour: on r2 the three items carried no reason code.
+
+    Spec r6 replaced the earlier `--worker-state` variant (a path under a
+    mode-0000 parent) with the `--handoff-dir` one: an explicit path parameter
+    that itself cannot be read is stopped by the command-line check first
+    (exit 2, a known limitation), so it never reaches the reason-code mapping.
     """
 
     assert vault.build_bm25s().rc == 0, "默认 bm25s 建库失败"
@@ -52,19 +58,22 @@ def test_explicit_parameters_and_unreadable_content_are_reported_as_unreadable_w
     random_file = vault.root / "outside" / "random.bin"
     random_file.parent.mkdir(parents=True, exist_ok=True)
     random_file.write_bytes(bytes(range(256)) * 8)
-    worker_parent = vault.root / "worker-state-dir"
-    worker_parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(worker_parent, 0o000)
+    handoff_dir = vault.root / "handoff-dir"
+    locked = handoff_dir / "locked-pack"
+    locked.mkdir(parents=True, exist_ok=True)
+    os.chmod(locked, 0o000)
     try:
+        assert os.listdir(handoff_dir) == ["locked-pack"], "前置条件：handoff 目录本身应可列出"
+        assert not os.access(locked, os.R_OK), "前置条件：子目录应当不可读（测试须以非 root 用户运行）"
         run = vault.residue(
             TARGET_ID,
             "--catalog-db",
             str(random_file),
-            "--worker-state",
-            str(worker_parent / "state.sqlite3"),
+            "--handoff-dir",
+            str(handoff_dir),
         )
     finally:
-        os.chmod(worker_parent, 0o700)
+        os.chmod(locked, 0o700)
 
     assert not run.timed_out, f"residue 没有在限时内返回：{run}"
     assert run.rc == 1, f"读不出的项按残留处理，应以 1 退出，实际 {run.rc}：{run.out[:800]}"
@@ -74,7 +83,7 @@ def test_explicit_parameters_and_unreadable_content_are_reported_as_unreadable_w
 
     expected = {
         "catalog": ("flag", "parse_error"),
-        "summaries": (None, "permission_denied"),
+        "handoff": (None, "permission_denied"),
         "bm25s": ("default", "parse_error"),
     }
     for store, (origin, reason) in expected.items():
@@ -90,7 +99,7 @@ def test_explicit_parameters_and_unreadable_content_are_reported_as_unreadable_w
     line = summary_line(run, vault)
     for pair in (
         "catalog: parse_error",
-        "summaries: permission_denied",
+        "handoff: permission_denied",
         "bm25s: parse_error",
     ):
         assert pair in line, f"汇总行应含 {pair}：{line!r}"

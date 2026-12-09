@@ -1,20 +1,19 @@
-"""Registries of another vault key: a gone file, and a backup that still lists stores.
+"""Registries of another vault key: gone files, and backups that still list stores.
 
 Requirement: vault key 使用规范化后的真实路径（仅开关开启）
-Scenario: 其他 key 下读不出时报 other_key + unverified
-Ruling: G3 r5 复审 I-1 与 M-3（规划方裁定，2026-12-08）
+Scenario: 其他 key 登记的库不存在时不报，备份同样扫描
 
-Two cases the r5 review ruled on, both about the registry files of another
-vault key.  The fixtures use a byte copy of this vault (the `cp -R` copy the
-spec's known issues name), so the other key's registry is written by the public
-build command itself; nothing here fabricates a key or a registry.
+The spec r6 scenario for the r5 review's I-1 and M-3: a store registered under
+another key whose file no longer exists counts as "there is no such store",
+exactly as it does under this vault's own key; and the `.corrupt-*` backups of
+another key are scanned like its registry.  The fixtures use a byte copy of
+this vault (the `cp -R` copy the spec's known issues name), so the other key's
+registry and its backups are written by the public build command itself;
+nothing here fabricates a key or a registry.
 
-The spec has no scenario for either state yet: the r5 review ruled that the
-spec has to gain a sentence for I-1 and one for M-3, and that has not been
-synced.  The `Scenario:` line of each case therefore names the closest
-existing scenario (the other-key read-failure family) only so that spec-trace
-can place the two cases; the acceptance criterion of each case is its
-`Ruling:` line, and the report raises the missing spec sentence as a QUESTION.
+The scenario is filed as case-insensitive-filesystem only because the spec
+builds its other key from another spelling of the vault path.  A byte copy
+gives a real other key on any filesystem, so these cases are not skipped.
 """
 
 from __future__ import annotations
@@ -35,6 +34,7 @@ from other_key_support import (
     copy_vault,
     one_warning_line,
     other_key_checks,
+    summary_line,
 )
 
 TARGET_ROWS = "SELECT COUNT(*) FROM related_items WHERE source = 'memory' AND id = ?"
@@ -44,8 +44,7 @@ def test_an_other_key_registry_entry_whose_file_is_gone_is_not_reported_as_unver
     vault: Sandbox,
 ) -> None:
     """Requirement: vault key 使用规范化后的真实路径（仅开关开启）
-    Scenario: 其他 key 下读不出时报 other_key + unverified
-    Ruling: G3 r5 复审 I-1
+    Scenario: 其他 key 登记的库不存在时不报，备份同样扫描
 
     GIVEN a byte copy of this vault whose related projection was built into two
     registered external files, and one of those two files is then removed, so
@@ -57,14 +56,13 @@ def test_an_other_key_registry_entry_whose_file_is_gone_is_not_reported_as_unver
     line still names related because of the store that does exist.
 
     The read layer the spec pins maps ENOENT to "does not exist, not a failure",
-    and the r5 review ruled that this holds for stores registered under another
+    and spec r6 states that this holds for stores registered under another
     key as well.  Measured on r5 tip d86ba6d: the gone entry is reported as
     other_key + unverified + os_error, which is the defect this case pins.
 
-    Note the direction: the cited scenario pins that an other-key store which
-    cannot be read IS reported as unverified; this case pins that an entry
-    whose file no longer exists is NOT (ruling I-1).  The spec has no scenario
-    for that state yet.
+    A mixed form of variant A: the scenario removes both files; here one stays,
+    so the case also proves that the gone entry does not hide the store that
+    is still there.  Variant A as written is the next case.
     """
 
     other = copy_vault(vault.vault, vault.root / "other-vault")
@@ -123,8 +121,7 @@ def test_an_other_key_registry_backup_is_scanned_like_the_registry(
     vault: Sandbox,
 ) -> None:
     """Requirement: vault key 使用规范化后的真实路径（仅开关开启）
-    Scenario: 其他 key 下读不出时报 other_key + unverified
-    Ruling: G3 r5 复审 M-3
+    Scenario: 其他 key 登记的库不存在时不报，备份同样扫描
 
     GIVEN a byte copy of this vault whose registry was corrupted and then
     replaced by a further build, so the store of the first build now lives only
@@ -145,7 +142,7 @@ def test_an_other_key_registry_backup_is_scanned_like_the_registry(
     registration source left under that key, so the case is red on r5 exactly
     because the backups of another key are not scanned.
 
-    The ruling asks only that the backups of another key are scanned too, so the
+    Variant B.  The spec asks only that the backups of another key are scanned too, so the
     count is asserted as at least one item, each of the pinned shape; a commit
     that reports the backup's store twice is not failed by this case.
     """
@@ -212,3 +209,115 @@ def test_an_other_key_registry_backup_is_scanned_like_the_registry(
     assert backup.read_bytes() == backup_before, "residue 是只读命令，不得改写登记备份"
     line = one_warning_line(deleted, vault)
     assert "related" in line, f"delete 的提示应点名 related：{line!r}"
+
+
+def test_an_other_key_registry_whose_files_are_all_gone_is_not_reported(
+    vault: Sandbox,
+) -> None:
+    """Requirement: vault key 使用规范化后的真实路径（仅开关开启）
+    Scenario: 其他 key 登记的库不存在时不报，备份同样扫描
+
+    Variant A as the scenario writes it.  GIVEN a byte copy of this vault whose
+    registry lists two external related stores, and both store files are then
+    removed (their directories stay).
+    WHEN the target is deleted in this vault and residue runs.
+    THEN delete's stderr is empty (the step did not fail), and residue reports
+    no other_key related item and no read failure.
+    """
+
+    other = copy_vault(vault.vault, vault.root / "other-vault")
+    first = build_external_related(vault, other, vault.root / "outside-a" / "a.sqlite")
+    second = build_external_related(vault, other, vault.root / "outside-b" / "b.sqlite")
+    registry = vault.registry_file()
+    key = registry.name.split(".")[0]
+    assert key != canonical_key(vault.vault), (
+        f"前置条件：另一个 vault 的 key 必须与本 vault 的规范 key 不同：{key}"
+    )
+    payload = json.loads(registry.read_text(encoding="utf-8"))
+    assert sorted(payload["stores"]["related"]) == sorted([str(first), str(second)]), (
+        f"前置条件：登记表应当列出两个外部库：{payload}"
+    )
+    first.unlink()
+    second.unlink()
+    assert first.parent.is_dir() and second.parent.is_dir(), "前置条件：两个目录应当仍在"
+    registry_before = registry.read_bytes()
+
+    deleted = vault.delete(TARGET_ID)
+    assert not deleted.timed_out, f"delete 没有在限时内返回：{deleted}"
+    assert deleted.rc == 0, f"delete 失败：{deleted}"
+    assert deleted.err.strip() == "", (
+        f"登记的库都已不存在，不算该步失败，delete 的 stderr 应为空：{deleted.err!r}"
+    )
+
+    run = vault.residue(TARGET_ID)
+    assert not run.timed_out, f"residue 没有在限时内返回：{run}"
+    report = run.json()
+    assert other_key_checks(report, "related") == [], (
+        f"不存在的登记条目不得报出 other_key related：{other_key_checks(report, 'related')}"
+    )
+    failed = [check for check in report["checks"] if check.get("error")]
+    assert failed == [], f"不应当有任何读取失败项：{failed}"
+    assert run.err.strip() == "", f"没有读取失败时 residue 的 stderr 必须为空：{run.err!r}"
+    assert registry.read_bytes() == registry_before, "其他 key 的登记表不得被改写"
+
+
+def test_an_unparseable_other_key_registry_backup_is_reported_as_unverified(
+    vault: Sandbox,
+) -> None:
+    """Requirement: vault key 使用规范化后的真实路径（仅开关开启）
+    Scenario: 其他 key 登记的库不存在时不报，备份同样扫描
+
+    Variant C.  GIVEN a byte copy of this vault whose registry was corrupted to
+    `{not json` and then replaced by a further build, so another key holds a
+    `<key>.json.corrupt-<timestamp>` backup whose content is `{not json`.
+    WHEN the target is deleted in this vault and residue runs.
+    THEN residue exits 1 with an other_key item carrying `error: unverified`,
+    `reason: parse_error` and `detail: vault key <key>, registry backup <name>`;
+    the backup is not modified, and stderr is one summary line without paths.
+    """
+
+    other = copy_vault(vault.vault, vault.root / "other-vault")
+    build_external_related(vault, other, vault.root / "outside-a" / "a.sqlite")
+    registry = vault.registry_file()
+    key = registry.name.split(".")[0]
+    assert key != canonical_key(vault.vault), (
+        f"前置条件：另一个 vault 的 key 必须与本 vault 的规范 key 不同：{key}"
+    )
+    registry.write_text("{not json", encoding="utf-8")
+    build_external_related(vault, other, vault.root / "outside-b" / "b.sqlite")
+    backups = [
+        path for path in vault.derived_registry_files() if ".corrupt-" in path.name
+    ]
+    assert len(backups) == 1, f"应当恰好一份登记备份：{backups}"
+    backup = backups[0]
+    assert backup.name.startswith(key + ".json.corrupt-"), (
+        f"备份名应当以 <key>.json.corrupt- 开头：{backup.name}"
+    )
+    assert backup.read_text(encoding="utf-8") == "{not json", "前置条件：备份内容应为 {not json"
+    backup_before = backup.read_bytes()
+
+    deleted = vault.delete(TARGET_ID)
+    assert not deleted.timed_out, f"delete 没有在限时内返回：{deleted}"
+    assert deleted.rc == 0, f"读不出的备份不得阻止已提交的删除：{deleted}"
+    assert "Traceback" not in deleted.err, f"delete 不得输出 Traceback：{deleted.err!r}"
+
+    run = vault.residue(TARGET_ID)
+    assert not run.timed_out, f"residue 没有在限时内返回：{run}"
+    assert run.rc == 1, f"读不出的其他 key 备份按残留处理，应以 1 退出，实际 {run.rc}：{run.out[:800]}"
+    report = run.json()
+    assert report["clean"] is False, f"clean 应为假：{report}"
+    detail = "vault key " + key + ", registry backup " + backup.name
+    matching = [check for check in other_key_checks(report) if check.get("detail") == detail]
+    assert matching, (
+        f"应当有一项 detail 为 {detail!r} 的 other_key 项：{other_key_checks(report)}"
+    )
+    for check in matching:
+        assert check["error"] == "unverified", f"读不出的备份应报 unverified：{check}"
+        assert check["reason"] == "parse_error", f"{{not json 的原因码应为 parse_error：{check}"
+        assert check["residue"] is True, f"读不出即残留：{check}"
+    assert any(check["store"] == "related" for check in matching), (
+        f"备份登记的是 related，应当至少有一项 related：{matching}"
+    )
+    line = summary_line(run, vault)
+    assert "parse_error" in line, f"汇总行应含 parse_error：{line!r}"
+    assert backup.read_bytes() == backup_before, "residue 是只读命令，不得改写登记备份"
