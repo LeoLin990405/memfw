@@ -29,7 +29,7 @@ from ..ports.privacy import (
     PRIVACY_LEVELS,
     legacy_default_from_config,
 )
-from ..ports.vault_yaml_io import MONEY_REJECT_TOKEN, VaultYamlLimit, parse_vault_text
+from ..ports.vault_yaml_io import MONEY_REJECT_TOKEN
 from ..storage.evidence import gate_evidence_classes
 from ..storage.markdown import MarkdownStorageMixin
 from ..storage.operations import MemoryOperationsMixin, lookup_current
@@ -108,22 +108,6 @@ _PROPOSAL_FIELDS = frozenset(
 # three money keys only.
 _SENTINEL_MESSAGE = "bad_option: sentinel_value"
 _MONEY_KEYS = frozenset({"price_in_per_mtok", "price_out_per_mtok", "max_run_cost_usd"})
-
-
-def conversation_money_overrides(text: str) -> dict[str, str]:
-    """Money spellings from one YAML document, using the shared vault reader.
-
-    The alias, byte, and depth guards run here too, so a caller that does not
-    go through :meth:`Repository.read_config` still cannot unfold a bomb.
-    """
-
-    try:
-        _parsed, overrides = parse_vault_text(text, yaml)
-    except VaultYamlLimit as exc:
-        raise IntegrityError(str(exc)) from exc
-    except RecursionError as exc:
-        raise IntegrityError("嵌套过深") from exc
-    return overrides
 
 
 def _money_sentinel(config: dict[str, Any]) -> bool:
