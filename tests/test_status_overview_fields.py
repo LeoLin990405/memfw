@@ -26,6 +26,23 @@ from memfw.notes.index import NotesIndex
 NOW = datetime(2026, 12, 4, 12, tzinfo=UTC)
 
 
+@pytest.fixture(autouse=True)
+def _isolated_user_dirs(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the worker state default (``~/.local/share/memfw``) off the real home.
+
+    Without it the conversations and cost segments open the operator's real
+    worker database, which ``tests/real_home_guard.py`` (0.8.1) refuses. The
+    home sits outside ``tmp_path``, which some tests use as the vault itself.
+    """
+
+    home = tmp_path_factory.mktemp("isolated-home")
+    monkeypatch.setenv("HOME", str(home))
+    for key in ("XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"):
+        monkeypatch.delenv(key, raising=False)
+
+
 @pytest.fixture
 def repository(tmp_path: Path) -> Repository:
     repo = Repository(tmp_path / "vault", clock=lambda: NOW)
