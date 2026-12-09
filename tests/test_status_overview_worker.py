@@ -254,9 +254,9 @@ GOOGLE_KEY = "AIza" + "SyA0123456789abcdefghijklmnopqrstu"
         (GOOGLE_KEY, "other"),
         (f"gemini:{GOOGLE_KEY}", "other"),
         (f"gemini/{GOOGLE_KEY}", "other"),
-        ("ollama:gen8:11434", "<host>"),
-        ("gen8:11434", "<host>"),
-        ("ollama:gen8:80", "<host>"),
+        ("ollama:host-a:11434", "<host>"),
+        ("host-a:11434", "<host>"),
+        ("ollama:host-a:80", "<host>"),
         ("127.1", "<host>"),
         ("ollama:127.1", "<host>"),
         ("ollama:127.0.1:11434", "<host>"),
@@ -279,13 +279,13 @@ def test_cost_by_backend_hides_a_host_port_backend(vault: tuple[Path, WorkState]
     from memfw.runtime.status_overview_worker import collect_cost
 
     root, work = vault
-    report = RunReport(backend="ollama:gen8:11434").as_dict()
+    report = RunReport(backend="ollama:host-a:11434").as_dict()
     report["backend_usage"] = {"tokens_in": 1, "tokens_out": 2, "cost_usd": 0.0}
     with work.open() as connection:
         _run(connection, "run-000000000001", datetime.now(UTC) - timedelta(minutes=1), report)
     result = collect_cost(root)
     assert list(result["by_backend"]) == ["<host>"]
-    assert "gen8" not in json.dumps(result)
+    assert "host-a" not in json.dumps(result)
 
 
 @pytest.mark.parametrize(
@@ -294,8 +294,8 @@ def test_cost_by_backend_hides_a_host_port_backend(vault: tuple[Path, WorkState]
         ("yi:34", "yi:34"),
         ("llama3:70", "llama3:70"),
         ("openai:gpt-4o:2024", "openai:gpt-4o:2024"),
-        ("ollama:gen8:11434", "<host>"),
-        ("gen8:8080", "<host>"),
+        ("ollama:host-a:11434", "<host>"),
+        ("host-a:8080", "<host>"),
         ("gemini-AIzaSyA0123456789abcdef", "other"),
     ],
 )

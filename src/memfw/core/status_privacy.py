@@ -12,7 +12,7 @@ _BRACKETED_ADDRESS = re.compile(r"(?:^|:)\[([^\]]+)\](?::[0-9]+)?$")
 _SECRET_PREFIX = re.compile(r"(?:^|[:/])(?:sk[-]|gh[pousr]_|akia)", re.IGNORECASE)
 # Google API keys: 'AIza' and a long tail. Case-sensitive so ordinary words stay.
 _GOOGLE_KEY = re.compile(r"(?:^|[^A-Za-z0-9])AIza[0-9A-Za-z_-]{16,}")
-# A port after a host label ('gen8:11434') and dotted-number shorthand ('127.1').
+# A port after a host label ('host-a:11434') and dotted-number shorthand ('127.1').
 _PORT = re.compile(r"[0-9]{2,5}")
 _HOST_LABEL = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+\.?", re.IGNORECASE)
 _DOTTED_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+){1,3}\.?")
@@ -61,7 +61,7 @@ def status_location_marker(value: str) -> str | None:
 
 def _is_port(label: str, previous: str) -> bool:
     """A port after a host: any port after a dotted host label ('box.lan:80'),
-    otherwise 80, 443 or an unprivileged port that is not a year ('gen8:11434').
+    otherwise 80, 443 or an unprivileged port that is not a year ('host-a:11434').
 
     Model tags such as 'llama3:70', 'yi:34' or 'gpt-4o:2024' stay.
     """
