@@ -301,3 +301,11 @@ r4 的 511 项原样保留（慢导入墙钟 12 项 + 「降级必有记录」8 
 | 第 5 轮澄清「任何按 `timeout` 降级的路径（包括导入慢、组装未开始）都 SHALL 写恰好一条降级记录」；T6 r4 N5 的现场样本（导入 1.1 s、`--timeout 0.2`） | 短超时：导入 1.1 s × `--timeout 0.2`、导入 1.5 s × `--timeout 0.5`，各带 / 不带「组装永不结束」，× session-start / closing。导入比「超时 + 0.4 s」至少长 0.5 s，降级是确定的；断言 `degraded timeout`、墙钟 ≤ 超时 + 1.0 s、`degraded.jsonl` 恰好一条 `timeout`（8 项）。不断言内部常数 | `test_t1_slow_import_wall.py` |
 
 区分力（2026-12-07）：r4 `0b314478` 红 8（`rows=[]`）；r5 `90a78b53` 绿 8。数字见 `inbox/reports/claude-t6-hooks-r5-20261207.md`。
+
+## 修订 S（2026-12-09，0.8.2 发版审计 M-1）
+
+`test_t1_timeout_degrade.py::test_boundary_values_are_valid[0.2]` 加上标记 `load_sensitive`（写法与仓库
+`pyproject.toml` 里登记的标记相同，用 `pytest.param(..., marks=pytest.mark.load_sensitive)` 只标这一个
+参数）。断言不变。依据如下：发版审计在 py3.14、load1 约 39 时见到一次失败，session-start 用了 0.76 s，按
+`timeout` 降级。在 0.8.2 整合 tip `bab5cc86` 上单独跑这一项，py3.14 和 py3.11 各 3 次，6 次全部通过（负载
+13–15）。0.2 s 是整条 session-start 的真实预算，在重负载机器上会抖。出现红时，先看机器负载，再单独重跑。
