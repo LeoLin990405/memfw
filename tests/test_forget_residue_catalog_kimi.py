@@ -6,12 +6,31 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
 from memfw_catalog.store import create_schema
 from typer.testing import CliRunner
 
 from memfw.cli import app
 from memfw.core.repository import Repository
 from memfw.curation.residue import projection_residue
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Its own HOME (audit g3-r5 M-2).
+
+    ``forget residue`` of a forgotten memory reads the per-user data directory
+    for stores under other vault keys. In-process, without its own HOME, that
+    was the HOME the run started with: on a machine whose real
+    ``~/.local/share/memfw`` has projection directories, ``real_home_guard``
+    refused the read and the check came back ``unverified``.
+    """
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("MEMFW_CACHE_DIR", raising=False)
+    return home
 
 
 def test_residue_covers_catalog_bm25s_qdrant_and_qmd(tmp_path: Path) -> None:

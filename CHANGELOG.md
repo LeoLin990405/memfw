@@ -215,8 +215,11 @@ projections out of the vault; see the 0.4.0
 - In tests, `tests/real_home_guard` refuses reads of the real home: a test that runs
   `forget residue` for a forgotten memory without its own `HOME`, on a machine whose real
   `~/.local/share/memfw` has projection, registry or bm25s directories, now sees those as
-  `other_key` `unverified` (the scan used to skip what it could not read). Run such tests with
-  an isolated `HOME`, as `inbox/bin/full-run.py` and CI do.
+  `other_key` `unverified` (the scan used to skip what it could not read). The repository's own
+  tests of `forget residue` set their own `HOME`; the acceptance case
+  `catalog/test_admit_everywhere.py::test_forget_residue_reports_the_documented_exit_codes`
+  does not, so run the acceptance suites with an isolated `HOME`, as `inbox/bin/full-run.py`
+  and CI do.
 
 #### Cleaning up `other_key` stores by hand
 
