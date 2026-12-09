@@ -836,6 +836,14 @@ On by default (fixes; rollback in brackets, details under Upgrade Notes):
     admission is being computed, the admitted ids computed against the other
     file can be cached under the first file's signature. After switching a
     catalog symlink (blue-green), restart the serving processes.
+  - Read-only search and the CJK joint admission: with both
+    `MEMFW_CATALOG_ADMIT_HYBRID=1` and `MEMFW_CATALOG_DB` set, a direct Python
+    call `Runtime.search(read_only=True)` checks visibility in the joint
+    admission with the non-strict catalog read, and its cache key does not
+    include `read_only`. A catalog with an active WAL is then opened
+    read-only in a way that can touch its `-shm` file. No shipped read-only
+    entry point reaches this path, and no hidden entry is returned
+    (release audit M-8).
   - `conversation_sessions`: the whole-table re-aggregation after a
     hand-edited generation runs inside the writer's transaction; on a large
     store it holds the store's writer lock for seconds (about as long as a
