@@ -27,6 +27,13 @@ stay byte-for-byte those of 0.8.1, except:
   `--no-working` and `--include-working` (`add-session-working-graph`,
   conversations spec; the option table in that command's help realigns).
   Without the working graph enabled they change no output;
+- `memfw status --help` lists `--full` and its options (`add-status-overview`);
+  `memfw status` without `--full` is unchanged;
+- `memfw memory-related --help` lists `--root` (`fix-memory-related-clearance`);
+  it is only read when `MEMFW_MCP_CLEARANCE` is set, and output without a
+  clearance is unchanged;
+- the new console script `memfw-ocr-ingest` of the separate
+  `memfw-adapter-ocr-ingest` package (`add-ocr-note-ingest`);
 - Core Change (b) below, which has no switch: in a vault whose
   `runtime.recall.adapters` names an external adapter that fails to load, only
   that adapter is degraded and memory rows are returned (0.8.1 degraded
@@ -113,7 +120,8 @@ stay byte-for-byte those of 0.8.1, except:
 
 - `memfw-catalog` 0.2.0 (was 0.1.0): `projection_health` and
   `retrieval_health` take the new keyword `strict_readonly`, which memfw
-  0.8.2 passes. A `memfw-catalog` 0.1.0 wheel built for 0.8.1 raises
+  0.8.2 passes; `read_catalog_status` (new, used by `memfw status --full`)
+  reads the catalog status from a caller-managed connection. A `memfw-catalog` 0.1.0 wheel built for 0.8.1 raises
   `TypeError` under memfw 0.8.2; install the 0.2.0 wheel with it.
 
 ### Upgrade Notes
@@ -344,6 +352,27 @@ stay byte-for-byte those of 0.8.1, except:
     adapter tightens an existing `index_dir` that others can read to `0700`
     when it opens it, as it does for `memfw search --mode two_stage`. Contents
     are not changed; the directory is outside the vault.
+  - Integration audit of r6 (int082b): for up to one worker interval after
+    the configuration changes, the conversations segment and
+    `memfw conversations status` can disagree in either direction: after a
+    lost key or an uninstalled backend adapter the overview still shows `ok`
+    (exit 0) while `conversations status` reports the code, and after the key
+    comes back the overview still shows `backend_not_in_use` while
+    `conversations status` is `ok`. The next worker run settles both (M-2).
+  - A configured backend spec longer than 200 characters, with `expect`
+    written as its first 200 characters, makes the two commands disagree for
+    good: `conversations status` names the truncated spec, the overview the
+    full one (M-3).
+  - `--watch`: the probe guard recognises its own recall threads by name, so
+    another `memfw-recall-*` thread started in the same process while a probe
+    runs is counted as the probe still running, and later frames report
+    `deadline` until it ends. The CLI process has no other recall caller
+    (M-4).
+  - `docs/status-overview.md` says a configured BM25S makes `--probe` never
+    `ok`; that holds only with `adapter_mode: on` and `weight` above 0 (with
+    `adapter_mode: off` or `shadow` the probe is `ok`; `weight: 0.0` reads
+    `probe_failed`). "State and exit code are the same" compares with the
+    probe's own `config_error`, not with `two_stage` (exit 1 against 2) (M-6).
 
 ## [0.8.1] — 2026-12-03
 
