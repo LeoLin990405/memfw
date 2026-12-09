@@ -24,6 +24,7 @@ from tests.test_adapter_ocr_ingest_r2_publish import (
     ADAPTER_SRC,
     MCP_SRC,
     PUBLISH_STAGES,
+    STRICTNESS,
     World,
     _assert_catalog_not_looser,
     _env,
@@ -362,6 +363,17 @@ def test_mj_in_process_undo_itself_fails(tmp_path: Path, fail_stages: str, exist
         assert (w.cands / f".publish-{cid}.old-note").is_file()
     assert len(w.approved()) == n_before
     _assert_catalog_not_looser(w, rel, f"after failed undo ({fail_stages})")
+    # int082b N-b: while the publish is unfinished the catalog is never looser
+    # than the stricter of the old and the new version, whichever bytes the
+    # note holds right now (the interim sidecar must survive a failed undo).
+    floor = "local-private" if existing else "public"
+    if (w.root / rel).is_file():
+        listed = w.catalog_privacy(rel)
+        assert listed is not None, f"after failed undo ({fail_stages}): note not in catalog"
+        assert STRICTNESS[listed] >= STRICTNESS[floor], (
+            f"after failed undo ({fail_stages}): catalog lists {listed!r}, "
+            f"stricter of old/new is {floor!r}"
+        )
 
     lst = w.list()
     assert lst.returncode == 0 and lst.stderr == f"warning: publish_incomplete {cid}\n"
