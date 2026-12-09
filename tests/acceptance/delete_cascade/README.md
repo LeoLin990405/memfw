@@ -27,6 +27,9 @@ delete, and for the extended check scope of `memfw forget residue`.
 | `delete_cascade_support.py` | `Sandbox`, the CLI and stdio-MCP helpers, hashing, residue helpers, golden normalisation |
 | `closed_state_capture.py` | the closed-state capture, importable and runnable |
 | `closed-state-golden.json` | the capture produced on the BASELINE commit |
+| `closed_state_key_capture.py` | the closed-state **vault key** capture, importable and runnable |
+| `closed-state-key-golden.json` | that capture produced on the BASELINE commit |
+| `other_key_support.py` | fixtures for the stores written under another vault key |
 | `_embedding_stub.py` | a deterministic loopback embedding endpoint, run as its own process |
 | `test_*.py` | the cases |
 
@@ -105,6 +108,30 @@ suite would report green while measuring nothing.
 | residue 检查范围（裁定 M-2） | .tmp-* 目录没有 docs.json | `test_bm25s_tmp_dirs.py::test_a_leftover_tmp_directory_without_a_manifest_is_reported_unreadable` | new |
 | residue 检查范围（裁定 M-2） | .tmp-* 目录只列出对照 | `test_bm25s_tmp_dirs.py::test_a_leftover_tmp_directory_that_lists_only_the_control_is_not_residue` | new |
 
+| vault key 使用规范化后的真实路径（仅开关开启） | 升级前用其他写法写下的投影被确认或报 other_key | `test_other_key.py::test_projections_written_under_another_spelling_are_confirmed_or_reported_as_other_key` | new |
+| vault key 使用规范化后的真实路径（仅开关开启） | 升级前用其他写法写下的投影被确认或报 other_key | `test_other_key.py::test_other_key_stores_that_do_not_list_the_memory_are_not_reported` | guard |
+| vault key 使用规范化后的真实路径（仅开关开启） | 其他 key 下读不出时报 other_key + unverified | `test_other_key.py::test_an_unreadable_other_key_usage_projection_is_reported_as_unverified` | new |
+| vault key 使用规范化后的真实路径（仅开关开启） | 其他 key 下读不出时报 other_key + unverified | `test_other_key.py::test_an_unreadable_other_key_bm25s_directory_is_reported_as_unverified` | new |
+| vault key 使用规范化后的真实路径（仅开关开启） | 其他 key 下读不出时报 other_key + unverified | `test_other_key.py::test_an_unparseable_other_key_registry_is_reported_as_unverified_for_related_and_catalog` | new |
+| vault key 使用规范化后的真实路径（仅开关开启） | 其他 key 下读不出时报 other_key + unverified（裁定 G3 r5 复审 I-1） | `test_other_key_registry.py::test_an_other_key_registry_entry_whose_file_is_gone_is_not_reported_as_unverified` | new |
+| vault key 使用规范化后的真实路径（仅开关开启） | 其他 key 下读不出时报 other_key + unverified（裁定 G3 r5 复审 M-3） | `test_other_key_registry.py::test_an_other_key_registry_backup_is_scanned_like_the_registry` | new |
+| 派生库路径登记 | 损坏的登记文件改名备份，不被覆盖 | `test_corrupt_backup.py::test_a_corrupt_registry_is_renamed_to_a_backup_and_a_new_registry_is_started` | new |
+| 派生库路径登记 | 损坏的登记文件改名备份，不被覆盖 | `test_corrupt_backup.py::test_residue_reports_the_registry_backups_as_unverified_and_still_checks_the_new_registry` | new |
+| 派生库路径登记 | 损坏的登记文件改名备份，不被覆盖 | `test_corrupt_backup.py::test_a_repaired_backup_is_treated_as_a_registry_and_a_deleted_backup_is_not_read` | new |
+| 派生库路径登记 | 损坏的登记文件改名备份，不被覆盖 | `test_corrupt_backup.py::test_two_corrupt_registries_leave_two_backups_and_neither_overwrites_the_other` | new |
+| 读取统一与原因码（开关开启） | 默认位置是符号链接时不跟随、不清理 | `test_default_symlink.py::test_a_default_catalog_that_is_a_symlink_to_an_unregistered_copy_is_not_followed` | new |
+| 派生库路径登记 | 默认路径的符号链接不遮蔽登记的真实文件 | `test_default_symlink.py::test_a_default_symlink_that_points_at_a_registered_file_is_handled_once_as_registered` | new |
+| 读取统一与原因码（开关开启） | 显式参数与内容读不出时报 unreadable 加原因码 | `test_unreadable_reason.py::test_explicit_parameters_and_unreadable_content_are_reported_as_unreadable_with_a_reason` | new |
+| 读取统一与原因码（开关开启） | 登记库所在目录不可访问时 delete 与 residue 都不报干净 | `test_residue_summary.py::test_residue_prints_exactly_one_summary_line_naming_every_store_it_could_not_read` | new |
+| 读取统一与原因码（开关开启） | 登记库所在目录不可访问时 delete 与 residue 都不报干净 | `test_residue_summary.py::test_both_registered_store_directories_that_cannot_be_listed_are_summarised_in_one_line` | new |
+| residue 检查范围 | 没有读取失败时 stderr 为空 | `test_residue_summary.py::test_residue_stderr_is_empty_when_nothing_could_not_be_read` | guard |
+| 读取统一与原因码（开关开启） | 投影目录不可遍历时 stdout 仍是 JSON | `test_residue_summary.py::test_an_unlistable_projection_directory_still_prints_json_and_fails_closed` | new |
+| 删除级联清理派生存储 | Markdown 解析器的已审结状态先于顶层状态 | `test_markdown_status_precedence.py::test_a_markdown_candidate_the_parser_calls_applied_is_not_rewritten_and_not_pending` | guard |
+| vault key 使用规范化后的真实路径（仅开关开启） | 开关关闭时 key 与基线相同 | `test_closed_state_key.py::test_the_closed_state_key_capture_is_stable_within_one_ref` | golden |
+| vault key 使用规范化后的真实路径（仅开关开启） | 开关关闭时 key 与基线相同 | `test_closed_state_key.py::test_the_closed_state_key_matches_the_baseline_golden` | golden |
+| vault key 使用规范化后的真实路径（仅开关开启） | 规范写法的 key 与基线相同 | `test_closed_state_key.py::test_the_key_of_a_canonically_spelled_vault_is_the_baseline_key` | guard |
+| 读取统一与原因码（开关开启） | 登记文件读不出或解析失败时不报干净（变体 A：登记文件自身权限被拒） | `test_registry_file_unreadable.py::test_an_unreadable_registry_file_is_reported_as_unverified_for_both_stores` | new |
+
 Class meanings: **new** = the behaviour this change adds, so the case is
 expected to be red on the baseline and green on the delivery commit (no xfail
 is used); **guard** = already true on the baseline, must stay true; **golden** =
@@ -117,6 +144,11 @@ the baseline **and** on r3 tip `fba419b8` (measured 2026-12-08).  Both report
 permission is denied, where the requirement asks for `unverified` /
 `permission_denied`.  It stays in the suite as the acceptance case for that
 requirement.
+
+Two rows of the r5 round are the same kind of exception, by design: the two
+`test_other_key_registry.py` cases are red on r5 as well as on the baseline,
+because they pin the two findings the r5 review ruled must be fixed in r6
+(I-1 and M-3).  They turn green on the commit that fixes them.
 
 ## The audit round (I-1 to I-5)
 
@@ -191,6 +223,103 @@ reported, never cleaned).
   directory that lists only the control memory is not residue, but while it
   exists the key directory must not be reported as a missing build.
 
+## The r5 round (the r3 REJECT's Q2, and the r5 review)
+
+The r3 acceptance came back REJECT with two answered questions: the suite is
+re-run unchanged on r5, and eight new behaviours get cases.  These cases answer
+Q2, plus the two findings of the r5 review.
+
+- **Stores under another vault key** (`test_other_key.py`) build this vault and
+  then leave the corroboration, usage and bm25s projections under the key of a
+  different spelling of the same path: the directory on disk is `MemVault` and
+  the commands are given `MEMVAULT`, with the switch off while they are written,
+  so every command uses the pre-upgrade rule.  The switch is turned back on
+  afterwards.  The two registry cases use a byte copy of this vault as the other
+  vault, so the other key's registry is written by the public build command
+  itself.  The item shapes are pinned verbatim from the spec (`detail: "vault
+  key <key>"` and the two remedies).  On a case-sensitive filesystem the two
+  spellings are two directories and the scenario has no meaning; those four
+  cases then skip with that reason, exactly as the r3 vault-key case does.  On
+  this machine (APFS, case-insensitive) they all run.
+- **The two r5-review cases** (`test_other_key_registry.py`) are expected to be
+  red on r5.  The ruling of the r5 review says r5 and r6 differ only in I-1 (a
+  store registered under another key whose file is gone counts as "there is no
+  such store", not as `unverified`) and M-3 (the `.corrupt-*` backups of another
+  key are scanned too).  Measured on r5 tip `d86ba6d`: the gone entry is reported
+  as `other_key` + `unverified` + `os_error`, and a repaired backup of another
+  key is not scanned at all, so residue exits 0.  The spec has no scenario for
+  either state yet -- the ruling asks for a sentence in the spec for each -- so
+  both cases cite the closest existing scenario only to keep them placed in
+  spec-trace and carry a `Ruling:` line as their acceptance criterion; the
+  report raises the missing spec sentence as a QUESTION.  The M-3 case removes
+  the new registry on purpose: measured on r5, keeping it makes the other-key
+  scan report the store of the second build already, which would hide the
+  unscanned backup.
+- **Corrupt registry backups** (`test_corrupt_backup.py`) pin the observable
+  half of the spec sentence: the backup exists and keeps the corrupt bytes, the
+  new registry holds only the paths of the second build, residue reports the
+  backup as `unverified` / `parse_error` with `detail: "registry backup
+  <names>"` and the dedicated remedy, a repaired backup is treated as a
+  registry, and a deleted backup is no longer read.  The `-<n>` suffix for two
+  backups that share one timestamp is not pinned: the timestamp is a wall-clock
+  microsecond value, and `--now`, `SOURCE_DATE_EPOCH` and the file mtime were
+  all measured to leave it alone, so no black-box case can force the collision.
+  The report raises that as a QUESTION instead of faking an assertion.
+- **Default-position symlinks** (`test_default_symlink.py`) pin both halves of
+  the rule: a default catalog that is a symlink to an unregistered copy is not
+  followed (`unverified` / `os_error`, the copy keeps the target rows), and a
+  symlink that points at a file this vault also registered is handled once, as
+  `origin: registered`.  The spec marks the second half as developer unit test
+  territory; it holds on r5 and is pinned here as a black-box case anyway.  Both
+  halves are red on the baseline: there the second half reported the default
+  position as an item of its own (`origin: default`, measured) instead of
+  handling the registered file once.
+- **Explicit parameters and unreadable content** (`test_unreadable_reason.py`)
+  pin the three inputs of the spec scenario in one case: `--catalog-db` on
+  random bytes (`unreadable` / `parse_error`), `--worker-state` under a mode
+  0000 parent directory (`permission_denied`), and a bm25s `docs.json` that is
+  not JSON (`unreadable` / `parse_error`).
+- **The residue summary line** (`test_residue_summary.py`) pins exactly one
+  stderr line of the documented shape, with no path and no traceback, and that
+  stderr stays empty when nothing could not be read.  The first case uses a
+  registered related directory that cannot be listed plus an explicit
+  `--catalog-db` on random bytes, so that one line has to carry two different
+  reason codes, and asserts the JSON side of both items as well as the
+  registered catalog that stays clean.  The second case uses the GIVEN of the
+  scenario itself (both registered directories mode 0000, before the delete) and
+  pins the JSON items and the summary line together, so that the whole THEN of
+  that scenario is pinned by one case.  The fourth case makes the usage
+  projection directory mode 0000: stdout stays JSON and the exit code is 1, not
+  Click's usage error 2.  The other-key scan reads the same directory and
+  therefore reports an `other_key` item of its own; that case pins the item
+  the scenario names (the one without an origin), requires at least one
+  other-key item -- a directory that cannot be listed SHALL NOT be skipped --
+  and requires of every such item that it carries no `detail`, which is what
+  the spec's remedy text says for a directory that could not be listed.
+- **Markdown status precedence** (`test_markdown_status_precedence.py`) pins
+  that a Markdown candidate the parser already calls settled (`applied: true`
+  in the frontmatter) is neither rewritten nor counted as pending, even when a
+  top-level `status: staged` says otherwise.  It is a guard, not a new
+  behaviour: measured on r2 `12dcf8e` (py3.14 and py3.11) the parser already
+  decided `applied` there, so the explicit top-level status never won.  The
+  spec files this scenario under developer unit tests (r3 audit M-7); it is
+  pinned black-box anyway so that a later change cannot start rewriting a
+  candidate the parser calls settled.
+- **A registry file whose own permission is denied**
+  (`test_registry_file_unreadable.py`) is variant A of the spec scenario
+  登记文件读不出或解析失败时不报干净; the r3 round pinned B, C and D.  It was
+  added after a black-box reproduction measured r5 to behave as the requirement
+  says.  It is red on the baseline for another reason than the first draft
+  claimed: the registry file can be built and made unreadable on r2 as well,
+  but delete prints no stderr line there at all (measured: 0 lines), so the case
+  fails at its first assertion.  The case also asserts that each unverified
+  item carries a remedy and that the remedy names no host path.
+- **The closed-state vault key** (`test_closed_state_key.py` with
+  `closed_state_key_capture.py`) is the golden comparison for "with the switch
+  off the key is the baseline key"; see the next section.  The same file also
+  pins the guard scenario 规范写法的 key 与基线相同: with a canonically spelled
+  vault path the three stores are named by sha256 of the real path, which is the
+  key the baseline rule computes for that path.
 ## How the closed-state golden is built
 
 `closed_state_capture.py` runs the scenario with `delete.cascade_derived:
@@ -225,6 +354,63 @@ so masking it cannot hide a regression:
 independent sandboxes and asserts the two captures are identical, which is what
 proves the masking is complete.
 
+## How the closed-state key golden is built
+
+`closed_state_key_capture.py` runs the closed-state scenario with the vault
+directory really named `MemVault` and every command given the spelling
+`MEMVAULT`, and records what a baseline run has to reproduce:
+
+- `key_rules`: which spelling of the vault path reproduces the observed key
+  (`sha256` of the spelled path, of its absolute form, of its realpath, and the
+  same three for the real vault directory).  Measured on the baseline: the
+  spelled-path realpath rule is the one that holds and the real-vault rules do
+  not, so the difference between the two keys is exactly the case of the last
+  path component, which is what the change is about;
+- `one_key_names_every_store`: the bm25s key directory, the corroboration
+  projection and the usage projection are all named by that one key;
+- `corroboration_meta`: whether the projection recorded a vault path, and
+  whether it is the spelled one;
+- `key_shape`: 24 lowercase hex characters;
+- `bm25s_build`: the exit code and the parts of the build's JSON that do not
+  move (`documents`, `skipped`, and whether `index_dir` is named by the key);
+- `steps`: the normalised stdout, stderr and exit code of the five other steps;
+- `derived_dir_exists`: no derived-store registry directory in the closed state.
+
+The key VALUE is not recorded: it is a digest of the vault path, and every
+sandbox lives under its own temporary root, so two runs of one commit print two
+different keys (measured).  Two more things are left out, both measured on the
+baseline:
+
+- the bm25s build step's stdout and stderr.  Its stdout carries a `fingerprint`
+  that moves with the key; its stderr carries third-party noise that differs
+  between interpreters (jieba `SyntaxWarning` lines on 3.14 and not on 3.11, a
+  wall-clock "Loading model cost" line, and a host temp cache path on both);
+- the literal key directory and file names, for the reason above.
+
+The capture resolves the sandbox root before it creates the vault.  pytest's
+`tmp_path` is already resolved and `tempfile`'s is not, and the baseline key
+rule resolves symlinks, so an unresolved root made the record depend on who
+created the sandbox (measured: the same commit recorded
+`equals_sha256_of_spelled` false standalone and true under pytest) and left a
+`/private<ROOT>` fragment in the masked paths.
+
+To regenerate the golden:
+
+```bash
+cd tests/acceptance/delete_cascade
+python closed_state_key_capture.py > closed-state-key-golden.json
+```
+
+Run that on the BASELINE commit.  Measured on r2: two runs on py3.14 and one on
+py3.11 produce byte-identical files, and the delivery commit r5 produces the
+same bytes on both interpreters.
+
+Because the golden records the rule rather than the value, the literal names
+were also compared directly: a probe runs the same capture on both commits
+under one fixed absolute sandbox path
+(`/private/tmp/mm-accept-dc-fixed-key/sandbox`) and prints the bm25s key
+directory name and both projection file names.  Measured: r2 and r5 print the
+same three names byte for byte.
 ## Notes for the reader
 
 - `memory_remember` adds lexical `related` suggestions of its own, so a
@@ -247,3 +433,14 @@ proves the masking is complete.
   not a SQLite database.  Truncating it to zero bytes still parses as an empty
   database, replacing it with a directory makes both the cascade and residue
   skip it silently, and `chmod 000` aborts the delete before it starts.
+- Every case runs with an isolated `HOME`.  The acceptance card requires it,
+  and the r5 review recorded the reason as M-2: with a real `HOME` that already
+  holds memfw data, the other-key scan reports `unverified` for stores that
+  belong to the developer, which is an environment artefact and not a defect of
+  the delivery.
+- An explicitly given path that exists but is mode 0000 is refused by Click
+  (`readable=True`) with exit code 2 before the command runs.  The control
+  clause of the spec scenario 登记库文件本身读不出 therefore cannot be reached
+  on r5: `--related-db <that file>` never gets as far as an `origin: flag`
+  item.  The planner recorded this as a known issue (r5 review M-4, present
+  since r2); the suite does not pin it and the report raises it as a QUESTION.
