@@ -60,6 +60,8 @@ from .ledger import (
     read_ledger,
     recover_pending_trash,
 )
+from .reject import _ensure_trash_dir, _pick_trash_name
+from .reject import _fsync_dir as _fsync_dir_path
 from .slug import make_slug, note_rel_path
 
 _SHA256_HEX_RE: Final[re.Pattern[str]] = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -1012,6 +1014,46 @@ def _remove_candidate_dir(
         raise OcrIngestError(INTERNAL_ERROR, exit_code=1) from None
 
 
+def _move_candidate_to_trash(
+    candidates_path: Path,
+    cid: str,
+    expected_stat: os.stat_result | None,
+) -> None:
+    """Move an unreadable candidate directory into ``_trash`` instead of deleting it.
+
+    Used when a committed publish is finished but the candidate can no longer
+    be read (a kill inside the post-commit removal, or a candidate someone
+    damaged). Its bytes stay recoverable under ``_trash/<id>-<UTC>`` (int082b
+    N-a); the same symlink and identity checks as the delete apply.
+    """
+
+    cand_path = candidates_path / cid
+    try:
+        live_cand_st = os.lstat(cand_path)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise OcrIngestError(INTERNAL_ERROR, exit_code=1) from None
+
+    if stat.S_ISLNK(live_cand_st.st_mode) or not stat.S_ISDIR(live_cand_st.st_mode):
+        raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1)
+    if expected_stat is not None and (live_cand_st.st_dev, live_cand_st.st_ino) != (
+        expected_stat.st_dev,
+        expected_stat.st_ino,
+    ):
+        raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1)
+
+    trash_root = _ensure_trash_dir(candidates_path)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    final_name = _pick_trash_name(trash_root, f"{cid}-{stamp}")
+    try:
+        os.rename(cand_path, trash_root / final_name)
+    except OSError:
+        raise OcrIngestError(INTERNAL_ERROR, exit_code=1) from None
+    _fsync_dir_path(trash_root)
+    _fsync_dir_path(candidates_path)
+
+
 def _build_approve_result(
     *,
     cid: str,
@@ -1212,19 +1254,44 @@ def _recover_interrupted_publish(
         )
 
         if committed:
-            privacy_out = marker.privacy or cand_privacy
-            if privacy_out is None and rec_meta_fd is not None:
-                disk_sidecar = _read_optional_regular_file_nofollow(
+            # The ledger record alone does not prove the publish is on disk: a
+            # forged marker plus a forged record would otherwise "finish" a
+            # publish that never happened.  The note and the final sidecar must
+            # hold exactly the bytes the marker names (int082b N-a).
+            committed_note = (
+                _read_optional_regular_file_nofollow(
+                    note_filename, dir_fd=rec_dest_fd, unsafe_code=UNSAFE_DEST
+                )
+                if rec_dest_fd is not None
+                else None
+            )
+            committed_sidecar = (
+                _read_optional_regular_file_nofollow(
                     sidecar_filename, dir_fd=rec_meta_fd, unsafe_code=UNSAFE_VAULT
                 )
-                if disk_sidecar is not None:
-                    side_meta, _ = parse_frontmatter(disk_sidecar)
-                    value = side_meta.get("privacy")
-                    if isinstance(value, str) and value in CANONICAL_PRIVACY_CLASSES:
-                        privacy_out = value
+                if rec_meta_fd is not None
+                else None
+            )
+            if (
+                committed_note is None
+                or hashlib.sha256(committed_note).hexdigest() != marker.note_sha256
+                or committed_sidecar is None
+                or hashlib.sha256(committed_sidecar).hexdigest() != marker.sidecar_sha256
+            ):
+                raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+            privacy_out = marker.privacy or cand_privacy
+            if privacy_out is None:
+                side_meta, _ = parse_frontmatter(committed_sidecar)
+                value = side_meta.get("privacy")
+                if isinstance(value, str) and value in CANONICAL_PRIVACY_CLASSES:
+                    privacy_out = value
             if privacy_out is None:
                 raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
-            _remove_candidate_dir(candidates_path, cid, cand_dir_stat)
+            if cand_unreadable is not None:
+                # Never rmtree a candidate we could not read: keep its bytes.
+                _move_candidate_to_trash(candidates_path, cid, cand_dir_stat)
+            else:
+                _remove_candidate_dir(candidates_path, cid, cand_dir_stat)
             _maybe_fail_approve("after_candidate_removed")
             if rec_dest_fd is not None:
                 _remove_temp_residue(rec_dest_fd, (f".tmp-note-{cid}-",))
