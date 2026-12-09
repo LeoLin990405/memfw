@@ -1,0 +1,26 @@
+# memfw-adapter-ocr-ingest: staged local OCR note ingestion adapter for memfw.
+# Converts local PDFs and images via a local MCP stdio OCR server into staged
+# Markdown candidates with an append-only ledger and explicit human approval.
+#
+# Build a wheel:  uv build --wheel --package memfw-adapter-ocr-ingest
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "memfw-adapter-ocr-ingest"
+version = "0.1.0"
+description = "Staged local OCR note ingestion adapter for memfw"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+dependencies = ["memfw-mcp-stdio==0.1.0", "PyYAML==6.0.3"]
+
+[project.scripts]
+memfw-ocr-ingest = "memfw_adapter_ocr_ingest.cli:main"
+
+[tool.uv.sources]
+memfw-mcp-stdio = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/memfw_adapter_ocr_ingest"]
