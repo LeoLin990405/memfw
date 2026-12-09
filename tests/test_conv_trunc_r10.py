@@ -190,3 +190,69 @@ def test_dry_run_json_stops_at_the_byte_cap() -> None:
     huge = {"k": ["x" * 1000] * 9000}
     with pytest.raises(IntegrityError, match="yaml_alias_expansion_limit"):
         _bounded_budget_json(huge)
+
+
+def _byte_bomb_vault(tmp_path: Path) -> Path:
+    """A valid vault whose vault.yaml unfolds past the 8 MiB alias byte cap."""
+
+    root = tmp_path / "vault"
+    Repository(root).init()
+    path = root / "vault.yaml"
+    leaf = "z" * 2000
+    path.write_text(
+        path.read_text(encoding="utf-8")
+        + f"a0: &a0 [{', '.join([leaf] * 100)}]\na1: [{', '.join(['*a0'] * 50)}]\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+def test_limit_refusal_is_a_snapshot_code_not_an_exception(tmp_path: Path) -> None:
+    from memfw.core.vault_yaml import VaultYamlReadError, read_vault_yaml
+
+    root = _byte_bomb_vault(tmp_path)
+    snapshot = read_vault_yaml(root)
+    assert snapshot.config is None
+    assert snapshot.error_code == "config_unreadable"
+    assert snapshot.generation is not None
+    with pytest.raises(VaultYamlReadError, match="yaml_alias_expansion_limit"):
+        snapshot.checked_config()
+    recursive = tmp_path / "recursive"
+    Repository(recursive).init()
+    path = recursive / "vault.yaml"
+    path.write_text(path.read_text(encoding="utf-8") + "r: &r [*r]\n", encoding="utf-8")
+    assert read_vault_yaml(recursive).error_code == "config_unreadable"
+    with pytest.raises(IntegrityError, match="recursive YAML anchor"):
+        Repository(recursive).read_config()
+
+
+def test_mcp_gateway_survives_an_alias_bomb_vault(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from memfw.mcp.server import Gateway
+    from tests.test_wire_fleet_notes_gateway import _rpc
+
+    root = _byte_bomb_vault(tmp_path)
+    gateway = Gateway(root, clearance="public", app="probe")
+    envelope = _rpc(
+        gateway,
+        "tools/call",
+        {"name": "memory_search", "arguments": {"query": "x"}},
+        capsys=capsys,
+    )["result"]
+    # The server stays up and answers with the fixed refusal text.
+    assert envelope["isError"] is True
+    assert envelope["content"] == [
+        {"type": "text", "text": "bad_option: yaml_alias_expansion_limit"}
+    ]
+
+
+def test_adapter_reader_reports_config_unreadable_for_a_bomb(tmp_path: Path) -> None:
+    import yaml
+
+    from memfw.ports.vault_yaml_io import VaultConfigReadError, read_adapter_vault_config
+
+    root = _byte_bomb_vault(tmp_path)
+    with pytest.raises(VaultConfigReadError) as caught:
+        read_adapter_vault_config(root, yaml, lambda _config: "private")
+    assert caught.value.code == "config_unreadable"

@@ -14,7 +14,6 @@ from memfw.ports.vault_yaml_io import (
     ParsedVaultYaml,
     VaultYamlError,
     VaultYamlGeneration,
-    VaultYamlLimit,
     inspect_generation,
     read_config_bytes,
     read_document,
@@ -28,10 +27,15 @@ UniqueSafeLoader = unique_loader(yaml.SafeLoader, yaml.resolver.BaseResolver.DEF
 
 
 class VaultYamlReadError(IntegrityError):
-    """A fixed public error with a safe internal read diagnostic."""
+    """A fixed public error with a safe internal read diagnostic.
 
-    def __init__(self, code: VaultYamlError) -> None:
-        super().__init__("config_error")
+    ``message`` is ``config_error`` unless the reader refused the document
+    for a reason whose text is fixed and safe (alias caps, nesting, recursive
+    anchor), e.g. ``bad_option: yaml_alias_expansion_limit``.
+    """
+
+    def __init__(self, code: VaultYamlError, message: str = "config_error") -> None:
+        super().__init__(message or "config_error")
         self.code = code
 
 
@@ -44,7 +48,7 @@ class VaultYamlSnapshot(ParsedVaultYaml):
     def checked_config(self) -> dict[str, Any] | None:
         """Preserve the distinction between an absent document and a read failure."""
         if self.error_code:
-            raise VaultYamlReadError(self.error_code)
+            raise VaultYamlReadError(self.error_code, self.refusal)
         return self.config
 
     @property
@@ -72,17 +76,13 @@ def read_vault_yaml(root: Path) -> VaultYamlSnapshot:
         vault_root = root.expanduser().resolve()
     except (OSError, RuntimeError, ValueError):
         return VaultYamlSnapshot(error_code="config_unreadable")
-    try:
-        parsed = read_document(vault_root, yaml)
-    except VaultYamlLimit as exc:
-        raise IntegrityError(str(exc)) from exc
-    except RecursionError as exc:
-        raise IntegrityError("嵌套过深") from exc
+    parsed = read_document(vault_root, yaml)
     return VaultYamlSnapshot(
         config=parsed.config,
         error_code=parsed.error_code,
         generation=parsed.generation,
         money_overrides=dict(parsed.money_overrides),
+        refusal=parsed.refusal,
         vault_root=vault_root,
     )
 

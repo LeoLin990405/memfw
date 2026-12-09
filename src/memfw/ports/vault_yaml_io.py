@@ -216,6 +216,8 @@ ALIAS_EXPANSION_BYTE_CAP: Final = 8 * 1024 * 1024
 _ALIAS_LIMIT_MESSAGE: Final = "bad_option: yaml_alias_expansion_limit"
 _NESTING_DEPTH_CAP: Final = 64
 _NESTING_LIMIT_MESSAGE: Final = "bad_option: yaml_nesting_too_deep"
+# Python recursion while composing or constructing (deep nesting, no alias).
+NESTING_REFUSAL: Final = "嵌套过深"
 _MERGE_TAG: Final = "tag:yaml.org,2002:merge"
 _YAML_NUMBER: Final = frozenset({"tag:yaml.org,2002:float", "tag:yaml.org,2002:int"})
 MONEY_REJECT_TOKEN: Final = "bad-float"
@@ -226,9 +228,10 @@ _MoneyPairs = list[tuple[Any, Any, bool]]
 class VaultYamlLimit(Exception):
     """A vault.yaml refusal whose message is safe to show.
 
-    Alias bombs, explicit money tags, and recursive anchors use this. Callers
-    in core turn it into ``IntegrityError``. Adapter readers turn it into
-    ``config_unreadable`` so a bomb cannot be constructed.
+    Alias bombs, deep nesting with aliases, and recursive anchors use this.
+    :func:`read_document` turns it into ``config_unreadable`` plus
+    ``ParsedVaultYaml.refusal``; core's ``checked_config`` raises the message
+    as ``IntegrityError``. A bomb is refused before it is constructed.
     """
 
 
@@ -239,6 +242,10 @@ class ParsedVaultYaml:
     generation: VaultYamlGeneration | None = None
     # Spellings for the conversation service, from the same bytes as ``config``.
     money_overrides: dict[str, str] = field(default_factory=dict)
+    # Safe message of a ``VaultYamlLimit`` (alias caps, nesting, recursive
+    # anchor). ``error_code`` is then ``config_unreadable``, so every reader
+    # that only checks the code fails closed as for unparsable YAML.
+    refusal: str = ""
 
 
 def _kind(node: Any) -> str:
@@ -477,14 +484,21 @@ def read_document(root: Path, yaml: Any) -> ParsedVaultYaml:
     raw, generation, error = read_config_bytes(root)
     if raw is None:
         return ParsedVaultYaml(error_code=error, generation=generation)
-    # Alias limits and recursion stay visible. Every other constructor or
-    # decoder failure is the fixed unreadable code: its message can echo input.
+    # Alias limits and recursion are carried as ``refusal`` with the fixed
+    # unreadable code, never raised: callers that only look at the snapshot
+    # (the MCP runtime, adapters) keep serving ``config_error`` instead of
+    # crashing. Every other constructor or decoder failure is the fixed code
+    # alone: its message can echo input.
     try:
         parsed, overrides = parse_vault_text(raw.decode("utf-8"), yaml)
-    except VaultYamlLimit:
-        raise
+    except VaultYamlLimit as exc:
+        return ParsedVaultYaml(
+            error_code="config_unreadable", generation=generation, refusal=str(exc)
+        )
     except RecursionError:
-        raise
+        return ParsedVaultYaml(
+            error_code="config_unreadable", generation=generation, refusal=NESTING_REFUSAL
+        )
     except Exception:
         return ParsedVaultYaml(error_code="config_unreadable", generation=generation)
     if parsed is not None and not isinstance(parsed, dict):
@@ -525,8 +539,4 @@ def read_adapter_vault_config(
 ) -> AdapterVaultConfig:
     """Capture one config snapshot for an adapter used outside core recall."""
 
-    try:
-        snapshot = read_document(root, yaml)
-    except (VaultYamlLimit, RecursionError) as exc:
-        raise VaultConfigReadError("config_unreadable") from exc
-    return adapter_vault_config(snapshot, legacy_default)
+    return adapter_vault_config(read_document(root, yaml), legacy_default)
