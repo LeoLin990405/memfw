@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
 import select
 import struct
 import subprocess
@@ -79,13 +80,29 @@ def _graph_help(home: Path) -> tuple[int, str, str]:
     return code, text, stderr.decode()
 
 
+# Typer renders its own built-in ``--help`` row, and the row changed between
+# Typer releases (0.27 prints no metavar, 0.29 prints ``<bool>``). memfw does
+# not own that row. Every other byte of the help is memfw's and stays exact.
+_HELP_OPTION_ROW = re.compile(r"^│ --help +(?:<bool> +)?Show this message and exit\. +│$", re.M)
+_HELP_OPTION_SLOT = "<typer built-in --help row>"
+
+
+def _memfw_owned(text: str) -> str:
+    """Replace Typer's one ``--help`` row with a fixed slot; keep the rest byte for byte."""
+
+    rows = _HELP_OPTION_ROW.findall(text)
+    assert len(rows) == 1, rows
+    assert len(rows[0]) == HELP_WIDTH
+    return _HELP_OPTION_ROW.sub(_HELP_OPTION_SLOT, text)
+
+
 def test_graph_help_gold_records_the_one_health_line(tmp_path: Path) -> None:
     code, stdout, stderr = _graph_help(tmp_path / "home")
     gold = (FIXTURE / "graph-help.stdout").read_text(encoding="utf-8")
     delta = (FIXTURE / "graph-help.allowed-delta.txt").read_text(encoding="utf-8")
     assert code == 0
     assert stderr == ""
-    assert stdout == gold
+    assert _memfw_owned(stdout) == _memfw_owned(gold)
     assert delta.endswith("\n") and delta.count("\n") == 1
     line = delta[:-1]
     assert line.startswith("│ health    ")

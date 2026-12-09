@@ -19,6 +19,7 @@ from typer.testing import CliRunner
 from memfw.cli import app
 from memfw.core.repository import Repository
 from memfw.related import RelatedIndex
+from tests._cli_output import strip_ansi
 
 MARK = "zephyrquartz lanternfold marker"
 REMOTE = "public,shared"
@@ -658,7 +659,11 @@ def test_invalid_id_with_newline_cannot_forge_a_second_stderr_line(
 def test_help_adds_only_the_root_option() -> None:
     """M-1: the clearance note lives in a comment, not in the help text."""
 
-    text = CliRunner().invoke(app, ["memory-related", "--help"], terminal_width=200).stdout
+    # Typer fixes FORCE_TERMINAL at import time (on under GitHub Actions), so
+    # CliRunner output can carry style codes inside "--root"; drop them first.
+    text = strip_ansi(
+        CliRunner().invoke(app, ["memory-related", "--help"], terminal_width=200).stdout
+    )
     assert "Read related current memories from the derived edge projection." in text
     assert "--root" in text
     assert "withheld memory" not in text

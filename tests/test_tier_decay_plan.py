@@ -16,6 +16,7 @@ from memfw.cli import app
 from memfw.core.errors import IntegrityError
 from memfw.core.models import Layer, Tier
 from memfw.core.repository import Repository
+from tests._cli_output import plain_env, strip_ansi
 
 NOW = datetime(2026, 6, 1, tzinfo=UTC)
 NOW_ISO = "2026-06-01T00:00:00+00:00"
@@ -381,12 +382,17 @@ def _plan_process(vault: Path, table: Path) -> subprocess.CompletedProcess[str]:
         "no_proxy",
     ):
         env.pop(key, None)
-    return subprocess.run(
+    completed = subprocess.run(
         [sys.executable, "-c", code, str(vault), str(table)],
-        env=env,
+        env=plain_env(env),
         capture_output=True,
         text=True,
         check=False,
+    )
+    # Stderr carries Typer's Rich error text; compare it without style codes
+    # (GitHub Actions forces a terminal). Stdout stays raw.
+    return subprocess.CompletedProcess(
+        completed.args, completed.returncode, completed.stdout, strip_ansi(completed.stderr)
     )
 
 

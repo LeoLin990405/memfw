@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ast
+import os
 import shutil
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 ADAPTER = ROOT / "packages" / "adapters" / "memfw-adapter-notebook-catalog"
@@ -147,10 +150,21 @@ def test_changelog_documents_core_change_b_upgrade_note() -> None:
 
 
 def test_standalone_wheel_build_does_not_use_root_workspace(tmp_path: Path) -> None:
-    """M1: build the package by path. Do not require ``--package`` to fail."""
+    """M1: build the package by path. Do not require ``--package`` to fail.
+
+    The object under test is uv's own workspace handling: the adapter declares
+    ``memfw-ports = { workspace = true }`` and is not a workspace member, and
+    the documented command is ``uv build`` from the repo root. ``pip wheel`` or
+    ``python -m build`` ignore ``[tool.uv.sources]``, so they cannot stand in.
+    The CI ``checks`` job installs no uv; there the test skips, and
+    ``MEMFW_REQUIRE_UV=1`` turns the skip into a failure.
+    """
 
     uv = shutil.which("uv")
-    assert uv is not None
+    if uv is None:
+        if os.environ.get("MEMFW_REQUIRE_UV") == "1":
+            pytest.fail("MEMFW_REQUIRE_UV=1 but uv is not on PATH")
+        pytest.skip("uv is not on PATH; this checks uv's workspace semantics (MEMFW_REQUIRE_UV=1)")
     out = tmp_path / "wheel"
     built = subprocess.run(
         [uv, "build", "--wheel", "--out-dir", str(out), str(ADAPTER)],

@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from memfw.core.repository import Repository
+from tests._cli_output import plain_env, strip_ansi
 
 _PROXY_KEYS = (
     "HTTP_PROXY",
@@ -69,12 +70,17 @@ def _plan(root: Path, table: Path) -> subprocess.CompletedProcess[str]:
             "XDG_STATE_HOME": str(home / "state"),
         }
     )
-    return subprocess.run(
+    completed = subprocess.run(
         [sys.executable, "-c", code, str(root), str(table)],
         check=False,
         capture_output=True,
         text=True,
-        env=env,
+        env=plain_env(env),
+    )
+    # Stderr carries Typer's Rich error text; compare it without style codes
+    # (GitHub Actions forces a terminal). Stdout stays raw.
+    return subprocess.CompletedProcess(
+        completed.args, completed.returncode, completed.stdout, strip_ansi(completed.stderr)
     )
 
 
