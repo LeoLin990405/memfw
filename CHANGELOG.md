@@ -94,6 +94,13 @@ stay byte-for-byte those of 0.8.1, except:
   a single synthetic recall. See the [status overview guide](docs/status-overview.md)
   for the JSON fields, reason codes, deadline and exit codes.
 
+- `add-ocr-note-ingest`: the standalone workspace packages
+  `memfw-adapter-ocr-ingest` (CLI `memfw-ocr-ingest`: `add`, `list`, human-run
+  `approve` / `reject`) and `memfw-mcp-stdio` stage OCR output as note
+  candidates and publish only on human approval; `src/memfw` is unchanged.
+  Fixes and known issues of this change, including its trust boundary, are in
+  [the package CHANGELOG](packages/adapters/memfw-adapter-ocr-ingest/CHANGELOG.md).
+
 ### Changed
 
 - Core Change (b): per-adapter failure isolation (`parse_entries_isolated` and
