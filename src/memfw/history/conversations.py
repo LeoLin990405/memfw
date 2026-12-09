@@ -92,6 +92,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from . import conversation_sessions
 from .index import HistoryError
 from .injected import has_content, strip_structural
 from .redact import has_secret, redact
@@ -303,6 +304,49 @@ class IngestCounts:
     def as_dict(self) -> dict[str, Any]:
         out = {key: value for key, value in self.__dict__.items() if key != "extra"}
         return out | self.extra
+
+
+_SYNC_SAVEPOINT = "memfw_sessions_sync"
+
+
+def _sync_sessions(connection: sqlite3.Connection) -> None:
+    """Re-aggregate the sessions this transaction touched (``conversation_sessions``).
+
+    A no-op when the summary table was never built. The sync runs inside a
+    savepoint. A sync that fails (a row ``memfw_ts_key`` cannot read, a
+    foreign writer's bad text) is rolled back to that savepoint: the dirty keys
+    stay, readers see the table as stale and group the turns instead, and the
+    caller's own writes (the turns) are kept and committed as usual.
+
+    Only a failure that rolled back a transaction the caller had *already
+    open* (a full disk, an I/O error) is raised: the caller then counts the
+    session as failed instead of reporting turns that were never committed.
+    When the caller had nothing open (an unchanged session, the end-of-pass
+    sync) there is nothing of its own to lose, and the failure is not raised.
+    """
+
+    caller_open = connection.in_transaction
+    try:
+        connection.execute(f"SAVEPOINT {_SYNC_SAVEPOINT}")
+    except sqlite3.Error:
+        if caller_open and not connection.in_transaction:
+            raise
+        return
+    try:
+        conversation_sessions.sync(connection)
+    except sqlite3.Error:
+        if not connection.in_transaction:
+            if caller_open:
+                raise
+            return
+        try:
+            connection.execute(f"ROLLBACK TO {_SYNC_SAVEPOINT}")
+            connection.execute(f"RELEASE {_SYNC_SAVEPOINT}")
+        except sqlite3.Error:
+            if caller_open and not connection.in_transaction:
+                raise
+        return
+    connection.execute(f"RELEASE {_SYNC_SAVEPOINT}")
 
 
 class ConversationStore:
@@ -634,6 +678,7 @@ class ConversationStore:
                         simple_path=self._simple_path,
                         simple_loader=self._simple_loader,
                     )
+                _sync_sessions(connection)
                 return counts
             self._force = self._optout_changed(connection, reader.agent)
             relabel = self._labels_changed(connection, reader.agent)
@@ -671,6 +716,7 @@ class ConversationStore:
                         simple_path=self._simple_path,
                         simple_loader=self._simple_loader,
                     )
+            _sync_sessions(connection)
         return counts
 
     def _guarded(
@@ -684,6 +730,7 @@ class ConversationStore:
         counts.sessions_seen += 1
         try:
             self._ingest_session(connection, reader, root, locator, counts)
+            _sync_sessions(connection)
         except Exception:
             connection.rollback()
             counts.sessions_failed += 1

@@ -238,7 +238,10 @@ def _load_rebuild_tombstones() -> dict[str, Any] | None:
 
     try:
         return active_tombstones(database)
-    except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError) as exc:
+    except (
+        ImportError, OSError, RuntimeError, sqlite3.Error, TypeError, ValueError,
+        UnicodeError,
+    ) as exc:
         raise RuntimeError(f"catalog tombstones unreadable: {database}: {exc}") from exc
 
 

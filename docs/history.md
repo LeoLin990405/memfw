@@ -345,6 +345,41 @@ memfw conversations reredact --root VAULT --apply --worker-state --vacuum --json
   `refused`, `verify_failed` or `failed_after_writes`; errors name the SQLite or
   OS error kind, never a value.
 
+## Session summary and list timeout
+
+Listing sessions (`conversations list`, MCP `conversations_list`, Fleet
+`conversation_list`) groups `conversation_turns` per session. On a large store
+that grouping costs seconds per call, so the store can keep it materialised:
+
+```bash
+memfw conversations sessions rebuild --root VAULT   # build or refill (writer lock held)
+memfw conversations sessions status --root VAULT    # absent | ok | stale (+ repair)
+memfw conversations sessions drop --root VAULT      # remove it; schema as if never built
+```
+
+- Ingest never creates the summary; only `rebuild` does. Once it exists, every
+  memfw write (ingest, opt-out, `reredact --apply`) refreshes the sessions it
+  touched in the same transaction. Plain-SQL triggers record each touched
+  session, so a writer that does not know the summary (an older memfw, the
+  sqlite3 shell) leaves it `stale`.
+- Lists read the summary only while it is `ok`; otherwise they group the
+  turns exactly as before. Either way the rows, their order and `next_offset`
+  are the same.
+- A `stale` status also says how it gets back to `ok`: `"repair": "sync"`
+  (sessions are pending; the next memfw write catches up) or `"repair":
+  "rebuild"` (a trigger is missing, or `sessions_version` /
+  `sessions_write_gen` in `conversation_meta` was edited by hand; only
+  `rebuild` repairs it, ingest never re-aggregates the whole table for it).
+- Known issues (0.8.2): a generation moved by hand with no session pending
+  makes the next memfw write re-aggregate every session inside its write
+  transaction, holding the writer lock for seconds on a large store (run
+  `rebuild` instead). A generation moved by hand while a session is pending,
+  or a trigger body replaced under the same name, still reads `ok`; `rebuild`
+  repairs both.
+- A session list stops at `runtime.conversations.list_timeout_ms` in
+  `vault.yaml` (default 20000, accepted 1000 to 120000) and fails with the
+  fixed error `conversation_list_timeout`: no partial list.
+
 ## Incremental refresh
 
 - `memfw history index` skips files whose size, mtime, ctime and inode are

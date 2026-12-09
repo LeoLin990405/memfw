@@ -19,7 +19,7 @@ from .backends import (
     conversation_labels,
 )
 from .policy import SharePolicy
-from .share import ConversationShare, WorkingGraphLookup
+from .share import ConversationShare, WorkingGraphLookup, list_timeout_ms
 from .store import ConversationError, ConversationSource
 from .worker import Budgets, ConversationWorker, Judge, WorkState, state_path
 
@@ -78,6 +78,7 @@ def open_share(
         embedder=embedder,
         embed_cloud=_cloud(config) if embedder is not None else False,
         working_graph=working_graph,
+        list_timeout_ms=list_timeout_ms(config),
     )
 
 

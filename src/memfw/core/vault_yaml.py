@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml
 
@@ -25,6 +25,16 @@ from memfw.ports.vault_yaml_io import (
 from .errors import IntegrityError
 
 UniqueSafeLoader = unique_loader(yaml.SafeLoader, yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG)
+#: ``UniqueSafeLoader`` on libyaml's scanner/parser, or ``None`` without libyaml.
+#: Callers use it only with ``UniqueSafeLoader`` as the referee on any error.
+UniqueCSafeLoader: type[Any] | None = (
+    unique_loader(
+        cast(Any, yaml.CSafeLoader),
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    )
+    if getattr(yaml, "__with_libyaml__", False)
+    else None
+)
 
 
 class VaultYamlReadError(IntegrityError):
@@ -92,6 +102,7 @@ def read_vault_yaml(root: Path) -> VaultYamlSnapshot:
 
 __all__ = [
     "MAX_VAULT_YAML_BYTES",
+    "UniqueCSafeLoader",
     "UniqueSafeLoader",
     "VaultYamlError",
     "VaultYamlGeneration",

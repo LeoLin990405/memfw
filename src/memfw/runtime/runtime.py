@@ -52,10 +52,23 @@ from memfw.context import (
     if_version_request,
     slots_request,
 )
+from memfw.core import parse_cache
 from memfw.core.errors import MemfwError, NotFoundError
+from memfw.core.markdown_parse import parse_memory_markdown
 from memfw.core.models import EventKind, MemoryDocument, Tier
 from memfw.core.repository import Repository
 from memfw.index.readonly import CjkShortAdmission, has_cjk, vault_legacy_privacy
+from memfw.notes.cjk_scoring import (
+    DEFAULT_CJK_SHORT_SCORING,
+    DEFAULT_MAX_SECTIONS,
+    CjkShortScoring,
+    config_cjk_short_scoring,
+    config_max_sections,
+    env_cjk_short_scoring,
+    env_max_sections,
+    validate_cjk_short_scoring,
+    validate_max_sections,
+)
 from memfw.ports.context import (
     CLOSING_READ_TIMEOUT_S,
     MAX_CLOSING_CITED_IDS,
@@ -616,6 +629,16 @@ def _pointer_degraded_code(result: _PointerAdapterResult) -> str:
     return "error"
 
 
+def configure_parse_cache(root: Path, vault_yaml: VaultYamlSnapshot | None) -> None:
+    """Register or drop the parse cache of ``root`` per ``runtime.memory_parse_cache``.
+
+    An unreadable ``vault.yaml`` counts as off: that call runs the uncached path.
+    """
+
+    config = vault_yaml.config if vault_yaml is not None and not vault_yaml.error_code else None
+    parse_cache.configure(root, parse_cache.enabled_from_config(config))
+
+
 class Runtime:
     """Capability objects for one vault: one Runtime per Gateway.
 
@@ -668,7 +691,26 @@ class Runtime:
         slot_providers: Mapping[str, ContextSlotProvider] | None = None,
         writeback_generators: Mapping[str, WritebackGenerator] | None = None,
         diagnostic_recall: bool = False,
+        cjk_short_scoring: str | None = None,
+        cjk_short_scoring_max_sections: int | None = None,
     ) -> None:
+        # ``search.fts.cjk_short_scoring``: explicit, else a bad
+        # ``MEMFW_SEARCH_CJK_SHORT_SCORING`` fails here, at startup.
+        self._cjk_short_scoring: CjkShortScoring | None = (
+            validate_cjk_short_scoring(cjk_short_scoring)
+            if cjk_short_scoring is not None
+            else None
+        )
+        if self._cjk_short_scoring is None:
+            env_cjk_short_scoring()
+        # ``search.fts.cjk_short_scoring_max_sections``: the same order.
+        self._cjk_short_scoring_max_sections: int | None = (
+            validate_max_sections(cjk_short_scoring_max_sections)
+            if cjk_short_scoring_max_sections is not None
+            else None
+        )
+        if self._cjk_short_scoring_max_sections is None:
+            env_max_sections()
         resolved_term_fallback: FtsTermFallback | None = None
         if fts_term_fallback is not None:
             resolved_term_fallback = validate_fts_term_fallback(fts_term_fallback)
@@ -1310,6 +1352,7 @@ class Runtime:
         if repository is None:
             repository = self.open_repository(vault_yaml=vault_yaml)
         vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
+        configure_parse_cache(repository.root, vault_yaml)
         payload = memory_search(
             self,
             repository,
@@ -1960,6 +2003,59 @@ class Runtime:
         snapshot = self._fleet_recall_snapshot
         return snapshot[1] if snapshot is not None else None
 
+    def _cjk_config(
+        self, repository: Repository | None, vault_yaml: VaultYamlSnapshot | None,
+    ) -> Mapping[str, Any] | None:
+        """The parsed ``vault.yaml`` for the CJK settings; ``None`` when missing or unreadable."""
+
+        try:
+            root = self.root if repository is None else repository.root
+            snapshot = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
+            return snapshot.checked_config()
+        except (MemfwError, OSError, ValueError):
+            return None
+
+    def cjk_short_scoring(
+        self, repository: Repository | None = None, *, vault_yaml: VaultYamlSnapshot | None = None,
+        strict: bool = True,
+    ) -> CjkShortScoring:
+        """Resolved ``search.fts.cjk_short_scoring`` (explicit > env > ``vault.yaml`` > ``'off'``).
+
+        A missing or unreadable ``vault.yaml`` is ``'off'``; a readable one
+        with a value other than ``"off"``/``"bm25"`` raises ``ValueError``
+        (a configuration error, never read as either value). A ``search``
+        or ``search.fts`` that is not a mapping raises only when ``strict``
+        (the retriever that applies the setting); every other mode ignores
+        it, as 0.8.1 did.
+        """
+
+        if self._cjk_short_scoring is not None:
+            return self._cjk_short_scoring
+        from_env = env_cjk_short_scoring()
+        if from_env is not None:
+            return from_env
+        configured = config_cjk_short_scoring(
+            self._cjk_config(repository, vault_yaml), strict=strict,
+        )
+        return DEFAULT_CJK_SHORT_SCORING if configured is None else configured
+
+    def cjk_short_scoring_max_sections(
+        self, repository: Repository | None = None, *, vault_yaml: VaultYamlSnapshot | None = None,
+        strict: bool = True,
+    ) -> int:
+        """Resolved ``search.fts.cjk_short_scoring_max_sections`` (default 10,000, at most 50,000).
+
+        Same order and errors as :meth:`cjk_short_scoring`.
+        """
+
+        if self._cjk_short_scoring_max_sections is not None:
+            return self._cjk_short_scoring_max_sections
+        from_env = env_max_sections()
+        if from_env is not None:
+            return from_env
+        configured = config_max_sections(self._cjk_config(repository, vault_yaml), strict=strict)
+        return DEFAULT_MAX_SECTIONS if configured is None else configured
+
     def fts_term_fallback(
         self, repository: Repository | None = None, *, wiring: RecallWiring | None = None,
     ) -> FtsTermFallback:
@@ -2129,6 +2225,7 @@ class Runtime:
         vault_yaml = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
         if vault_yaml.error_code:
             raise RecallConfigError("bad_config", diagnostic=vault_yaml.error_code)
+        configure_parse_cache(repository.root, vault_yaml)
         provider_timeout, total_timeout, source_timeouts, inflight_cap, fanout_limit, wiring = (
             self._resolved_recall_limits(repository, vault_yaml=vault_yaml)
         )
@@ -3107,11 +3204,27 @@ class Runtime:
         if not memories_dir.exists():
             return []
         documents: list[MemoryDocument] = []
-        for path in sorted(memories_dir.glob("*.md")):
+        paths = sorted(memories_dir.glob("*.md"))
+        cache = (
+            parse_cache.for_root(repository.root)
+            if type(repository).parse is Repository.parse else None
+        )
+        if cache is not None:
+            cache.note_population(len(paths))
+        for path in paths:
             try:
-                with path.open("rb") as handle:
-                    raw_text = handle.read().decode("utf-8")
-                document = repository.parse(raw_text, expected_id=path.stem)
+                cached = (
+                    cache.read_document(
+                        path, path.stem, partial(parse_memory_markdown, expected_id=path.stem),
+                    )
+                    if cache is not None else None
+                )
+                if cached is not None:
+                    document = cached
+                else:
+                    with path.open("rb") as handle:
+                        raw_text = handle.read().decode("utf-8")
+                    document = repository.parse(raw_text, expected_id=path.stem)
             except (MemfwError, OSError, UnicodeDecodeError):
                 continue
             if self._visible(document, vault_yaml=vault_yaml):
@@ -4416,6 +4529,8 @@ def build_runtime(
     slot_providers: Mapping[str, ContextSlotProvider] | None = None,
     writeback_generators: Mapping[str, WritebackGenerator] | None = None,
     diagnostic_recall: bool = False,
+    cjk_short_scoring: str | None = None,
+    cjk_short_scoring_max_sections: int | None = None,
 ) -> Runtime:
     """The default assembly: today's behaviour unless a switch is set.
 
@@ -4455,6 +4570,8 @@ def build_runtime(
         slot_providers=slot_providers,
         writeback_generators=writeback_generators,
         diagnostic_recall=diagnostic_recall,
+        cjk_short_scoring=cjk_short_scoring,
+        cjk_short_scoring_max_sections=cjk_short_scoring_max_sections,
     )
 
 

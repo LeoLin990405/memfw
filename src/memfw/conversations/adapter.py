@@ -29,12 +29,14 @@ import dataclasses
 import importlib
 import json
 import sqlite3
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from memfw.history import conversation_sessions
 from memfw.history.index import HistoryError
 from memfw.history.simple_fts import (
     plan_conversation_query,
@@ -120,6 +122,16 @@ def _since(value: str | None) -> str | None:
     return ts_key(text)
 
 
+#: SQLite VM steps between deadline checks (about a millisecond of work).
+PROGRESS_STEPS = 10_000
+#: The clock deadlines are read against (``time.monotonic``; tests replace it).
+clock: Callable[[], float] = time.monotonic
+
+
+class StoreDeadline(TimeoutError):
+    """The source's ``deadline`` passed while a query ran; the query was interrupted."""
+
+
 def _like(term: str) -> str:
     escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"%{escaped}%"
@@ -138,6 +150,10 @@ class SqliteStoreSource:
         self.db = Path(db)
         self.simple_path = simple_path
         self.simple_loader = simple_loader
+        #: Absolute ``clock()`` time after which a running query is interrupted
+        #: (:class:`StoreDeadline`); ``None``: no deadline. Set per call by the
+        #: owner of this source (the share's list timeout, recall's cutoff).
+        self.deadline: float | None = None
 
     def available(self) -> bool:
         if not self.db.is_file() or self.db.is_symlink():
@@ -153,13 +169,25 @@ class SqliteStoreSource:
         if self.db.is_symlink():
             raise ConversationError("conversation store is a symlink")
         uri = f"file:{quote(str(self.db))}?mode=ro"
+        deadline = self.deadline
         with closing(sqlite3.connect(uri, uri=True, timeout=1)) as connection:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA query_only = 1")
             # Stored rows may still hold offset timestamps (written before ingest
             # normalised them): compare and order through the key, never raw text.
             connection.create_function(TS_FUNCTION, 1, ts_key, deterministic=True)
-            yield connection
+            if deadline is not None:
+                # A non-zero return interrupts the running statement; the
+                # connection is closed on the way out, releasing its read lock.
+                connection.set_progress_handler(
+                    lambda: 1 if clock() >= deadline else 0, PROGRESS_STEPS
+                )
+            try:
+                yield connection
+            except sqlite3.OperationalError as exc:
+                if deadline is not None and clock() >= deadline:
+                    raise StoreDeadline("conversation store deadline") from exc
+                raise
 
     @staticmethod
     def _columns(connection: sqlite3.Connection) -> set[str]:
@@ -186,16 +214,57 @@ class SqliteStoreSource:
         self, where: str, params: list[Any], having: str, limit: int, offset: int
     ) -> list[SessionInfo]:
         with self._open() as connection:
-            rows = connection.execute(
-                "SELECT agent, session_id, COUNT(*) AS turns, MIN(offset) AS first_offset,"
-                f" MAX(offset) AS last_offset, MIN({TS_FUNCTION}(NULLIF(ts, ''))) AS started_at,"
-                f" MAX({TS_FUNCTION}(NULLIF(ts, ''))) AS updated_at, MAX(cwd) AS cwd,"
-                " MAX(project) AS project,"
-                f" MAX(origin) AS origin FROM {TURNS_TABLE} WHERE {where}"
-                f" GROUP BY agent, session_id {having}"
-                " ORDER BY updated_at DESC, agent, session_id LIMIT ? OFFSET ?",
-                [*params, limit, offset],
-            ).fetchall()
+            return self._grouped_rows(connection, where, params, having, limit, offset)
+
+    @classmethod
+    def _grouped_rows(
+        cls,
+        connection: sqlite3.Connection,
+        where: str,
+        params: list[Any],
+        having: str,
+        limit: int,
+        offset: int,
+    ) -> list[SessionInfo]:
+        rows = connection.execute(
+            "SELECT agent, session_id, COUNT(*) AS turns, MIN(offset) AS first_offset,"
+            f" MAX(offset) AS last_offset, MIN({TS_FUNCTION}(NULLIF(ts, ''))) AS started_at,"
+            f" MAX({TS_FUNCTION}(NULLIF(ts, ''))) AS updated_at, MAX(cwd) AS cwd,"
+            " MAX(project) AS project,"
+            f" MAX(origin) AS origin FROM {TURNS_TABLE} WHERE {where}"
+            f" GROUP BY agent, session_id {having}"
+            " ORDER BY updated_at DESC, agent, session_id LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+        return cls._infos(rows)
+
+    @classmethod
+    def _summary_rows(
+        cls,
+        connection: sqlite3.Connection,
+        where: str,
+        params: list[Any],
+        since_value: str | None,
+        limit: int,
+        offset: int,
+    ) -> list[SessionInfo]:
+        """The same page from ``conversation_sessions`` (one ordered index read)."""
+
+        clause = where
+        values = list(params)
+        if since_value:
+            clause = f"({where}) AND updated_at >= ?"
+            values.append(since_value)
+        rows = connection.execute(
+            "SELECT agent, session_id, turns, first_offset, last_offset, started_at,"
+            f" updated_at, cwd, project, origin FROM {conversation_sessions.TABLE}"
+            f" WHERE {clause} ORDER BY updated_at DESC, agent, session_id LIMIT ? OFFSET ?",
+            [*values, limit, offset],
+        ).fetchall()
+        return cls._infos(rows)
+
+    @staticmethod
+    def _infos(rows: Sequence[sqlite3.Row]) -> list[SessionInfo]:
         return [
             SessionInfo(
                 app=str(row["agent"]),
@@ -227,10 +296,16 @@ class SqliteStoreSource:
         where, params = scope
         having = ""
         since_value = _since(since)
-        if since_value:
-            having = f"HAVING MAX({TS_FUNCTION}(NULLIF(ts, ''))) >= ?"
-            params = [*params, since_value]
-        return self._session_rows(where, params, having, limit, offset)
+        with self._open() as connection:
+            # One read transaction: the state check and the page see one snapshot
+            # (a concurrent ``sessions drop`` cannot fall between them).
+            connection.execute("BEGIN")
+            if conversation_sessions.usable(connection):
+                return self._summary_rows(connection, where, params, since_value, limit, offset)
+            if since_value:
+                having = f"HAVING MAX({TS_FUNCTION}(NULLIF(ts, ''))) >= ?"
+                params = [*params, since_value]
+            return self._grouped_rows(connection, where, params, having, limit, offset)
 
     def archive_state(self, sessions: Sequence[SessionInfo]) -> dict[tuple[str, str], bool]:
         """Per ``(app, session_id)``: archived in the shape ``sessions`` reports."""

@@ -11,7 +11,7 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Hashable, Mapping
 from contextlib import closing
 from datetime import UTC, datetime
 from functools import cache
@@ -19,6 +19,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any
 
+from . import cjk_joint_admission
 from .core.errors import SearchIndexUnavailableError
 from .core.models import EventKind, MemoryDocument, Tier
 from .core.repository import Repository
@@ -27,6 +28,12 @@ from .entities import EntityIndex, load_dictionary
 from .index.readonly import shared_readonly as shared_readonly  # re-export for old callers
 from .index.readonly import vault_legacy_privacy
 from .notes import HttpEmbeddingProvider, NotesIndex, NotesRetriever, RetrievalConfig
+from .notes.cjk_scoring import (
+    CJK_SHORT_SCORING_FAILED,
+    CJK_SHORT_SCORING_SKIPPED,
+    DEFAULT_CJK_SHORT_SCORING,
+    DEFAULT_MAX_SECTIONS,
+)
 from .notes.http import embedder_sends_off_host
 from .notes.index import (
     CATALOG_EMBEDDER_HYBRID_ENV,
@@ -52,6 +59,9 @@ SEMANTIC_PARTIAL = "semantic_partial"
 #: Levels an off-host embedder may receive without the opt-in.
 _EMBEDDABLE_LEVELS = frozenset({"public", "shared"})
 #: Manifest label recording that the index was built under the gate.
+#: Upper bound of a candidate fetch; the admitted-note count stops there too.
+FETCH_COUNT_CAP = 4096
+
 EMBEDDING_GATE_LABEL = "embedding_gate"
 EMBEDDING_GATE_VALUE = "public,shared"
 
@@ -153,6 +163,9 @@ class MemoryHybridRetriever:
         vault_yaml: VaultYamlSnapshot | None = None,
         read_only: bool = False,
         diagnostic: bool = False,
+        cjk_short_scoring: str = DEFAULT_CJK_SHORT_SCORING,
+        cjk_short_scoring_max_sections: int = DEFAULT_MAX_SECTIONS,
+        admit_key: Hashable | None = None,
     ) -> None:
         self.diagnostic = diagnostic
         self.repository = repository
@@ -162,6 +175,11 @@ class MemoryHybridRetriever:
         self.record_access = False if read_only else record_access
         self.autowarm = False if read_only else autowarm
         self.admit = admit
+        #: A hashable identity of ``admit`` (same key: same verdicts for the
+        #: same memory file), so the CJK joint scoring can reuse its admitted
+        #: ids (``memfw.cjk_joint_admission``). ``None`` with an ``admit``:
+        #: the admission is computed on every search.
+        self.admit_key = admit_key
         #: The locality gate is on (see the class docstring).
         self.embedding_gated = (
             embedder is not None
@@ -176,6 +194,8 @@ class MemoryHybridRetriever:
             catalog_embedder_switch=CATALOG_EMBEDDER_HYBRID_ENV,
             read_only=self.read_only,
             diagnostic=diagnostic,
+            cjk_short_scoring=cjk_short_scoring,
+            cjk_short_scoring_max_sections=cjk_short_scoring_max_sections,
         )
         self.manifest_path = Path(
             manifest_path or (repository.root / ".memory-hybrid.manifest.json")
@@ -251,7 +271,10 @@ class MemoryHybridRetriever:
 
         try:
             return active_tombstones(database)
-        except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError) as exc:
+        except (
+            ImportError, OSError, RuntimeError, sqlite3.Error, TypeError, ValueError,
+            UnicodeError,
+        ) as exc:
             raise RuntimeError(f"catalog tombstones unreadable: {database}: {exc}") from exc
 
     def _manifest_labels(self) -> dict[str, str]:
@@ -429,7 +452,10 @@ class MemoryHybridRetriever:
                         if strict_readonly
                         else active_tombstones(database)
                     )
-                except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError):
+                except (
+                    ImportError, OSError, RuntimeError, sqlite3.Error, TypeError, ValueError,
+                    UnicodeError,
+                ):
                     return False
                 tombstone = tombstones.get(f"mem:{document.id}")
             verdict = admit(
@@ -544,6 +570,38 @@ class MemoryHybridRetriever:
             version = str(frontmatter["version"])
         return version, digest
 
+    def _joint_admission_key(
+        self,
+        tenant: str,
+        source: str,
+        *,
+        include_history: bool,
+        as_of: datetime | None,
+        include_change_events: bool,
+        only_change_events: bool,
+    ) -> Hashable | None:
+        """Everything ``can_return`` depends on besides the memory file, or ``None``.
+
+        ``None`` (no cache) when ``admit`` is set without an ``admit_key``.
+        The class and the visibility rule are part of the key, so a subclass
+        or a replaced rule never reads another's admitted ids.
+        """
+
+        if self.admit is not None and self.admit_key is None:
+            return None
+        return (
+            type(self),
+            self._visible,
+            tenant,
+            source,
+            self.allowed_sources,
+            include_history,
+            None if as_of is None else as_of.isoformat(),
+            include_change_events,
+            only_change_events,
+            self.admit_key,
+        )
+
     def _admitted(self, document: MemoryDocument) -> bool:
         """Whether ``admit`` lets this call warm and log ``document`` (always without one)."""
 
@@ -574,8 +632,9 @@ class MemoryHybridRetriever:
             return 0
         try:
             if path_admit is not None:
+                # ``_fetch_limit`` only compares the count with FETCH_COUNT_CAP.
                 return self.notes_index.count_admitted_notes(
-                    path_admit, change_event_mode=change_event_mode,
+                    path_admit, change_event_mode=change_event_mode, cap=FETCH_COUNT_CAP,
                 )
             conn_ctx = (
                 closing(
@@ -612,7 +671,9 @@ class MemoryHybridRetriever:
             self._memories_count() if use_repo_count
             else self._notes_count(path_admit, change_event_mode=change_event_mode)
         )
-        return min(max(target * 4, self.candidates, min(total, 4096)), 4096)
+        return min(
+            max(target * 4, self.candidates, min(total, FETCH_COUNT_CAP)), FETCH_COUNT_CAP,
+        )
 
     def _touch_hit(
         self, document: MemoryDocument, operation: str, errors: list[str],
@@ -824,6 +885,8 @@ class MemoryHybridRetriever:
         if mode not in {"fts", "hybrid", "vector"}:
             raise ValueError("mode must be fts, hybrid or vector")
         started = time.perf_counter()
+        self.notes_index.cjk_short_scoring_failed = False
+        self.notes_index.cjk_short_scoring_skipped = None
 
         def mismatch_result() -> dict[str, Any]:
             model_versions = {}
@@ -853,14 +916,9 @@ class MemoryHybridRetriever:
         change_event_mode = (
             "only" if only_change_events else ("include" if include_change_events else "exclude")
         )
-        @cache
-        def scoped_admit(memory_id: str) -> bool:
-            if cjk_admit is None or not cjk_admit(memory_id):
-                return False
-            try:
-                document = self.repository.get(memory_id)
-            except Exception:  # noqa: BLE001 - unreadable live memory cannot influence rank
-                return False
+        def can_return(document: MemoryDocument) -> bool:
+            # What this call can return: tenant, source, history/as_of, event
+            # scope and the caller's ``admit`` (a clearance's privacy_admits).
             return (
                 document.tenant == tenant_value
                 and self._source_allowed(document.source, source)
@@ -872,11 +930,53 @@ class MemoryHybridRetriever:
                 and self._admitted(document)
             )
 
+        @cache
+        def returnable(memory_id: str) -> bool:
+            try:
+                document = self.repository.get(memory_id)
+            except Exception:  # noqa: BLE001 - unreadable live memory cannot influence rank
+                return False
+            return can_return(document)
+
+        @cache
+        def scoped_admit(memory_id: str) -> bool:
+            return cjk_admit is not None and cjk_admit(memory_id) and returnable(memory_id)
+
         def admit_path(path: str) -> bool:
             memory_id = Path(path).stem
             return path == f"{memory_id}.md" and scoped_admit(memory_id)
 
+        joint_key = self._joint_admission_key(
+            tenant_value, source, include_history=include_history, as_of=as_of_dt,
+            include_change_events=include_change_events,
+            only_change_events=only_change_events,
+        )
+        joint_ids: list[frozenset[str]] = []
+
+        def joint_admit_path(path: str) -> bool:
+            # The admitted ids are computed once per search (or taken from
+            # the per-generation cache); an exception from ``can_return``
+            # propagates and the joint scoring is skipped (``:admission``).
+            if not joint_ids:
+                joint_ids.append(
+                    cjk_joint_admission.CACHE.admitted_ids(
+                        self.repository, can_return, key=joint_key,
+                    )
+                )
+            memory_id = Path(path).stem
+            return path == f"{memory_id}.md" and memory_id in joint_ids[0]
+
         path_admit = admit_path if cjk_admit is not None else None
+        # The CJK joint scoring (``bm25``) counts only what this call can
+        # return. A ``cjk_admit`` caller already scopes the whole search with
+        # ``path_admit``; any other (native MCP, with or without a clearance)
+        # scopes the joint scoring alone, so every other query is unchanged.
+        self.notes_index.cjk_joint_admit = (
+            joint_admit_path
+            if cjk_admit is None
+            and getattr(self.notes_index, "cjk_short_scoring", "off") == "bm25"
+            else None
+        )
         # Under the gate no query is embedded either (it may be private):
         # hybrid and vector answer from FTS, degraded, with a fixed code.
         if mode != "fts" and self.embedder is not None and not self.embedding_gated:
@@ -1036,6 +1136,13 @@ class MemoryHybridRetriever:
                 for item in results:
                     item["score"] = scores.get(item["id"], 0.0)
         results = results[:target_limit]
+        if self.notes_index.cjk_short_scoring_failed:
+            # The joint CJK scoring failed; the original order was returned.
+            errors.append(CJK_SHORT_SCORING_FAILED)
+        skipped = self.notes_index.cjk_short_scoring_skipped
+        if skipped is not None:
+            # Not attempted (over the section cap, or the admission failed).
+            errors.append(f"{CJK_SHORT_SCORING_SKIPPED}:{skipped}")
         model_versions = {}
         if self.embedder is not None:
             model_versions["embedding"] = str(

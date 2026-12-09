@@ -184,20 +184,60 @@ def _trim_bytes(text: str, limit: int) -> str:
 
 T = TypeVar("T")
 SCAN_FACTOR = 10
+#: The fixed error text of a session list stopped by its timeout.
+LIST_TIMEOUT = "conversation_list_timeout"
+#: ``runtime.conversations.list_timeout_ms``: default and accepted range.
+DEFAULT_LIST_TIMEOUT_MS = 20_000
+LIST_TIMEOUT_RANGE_MS = (1_000, 120_000)
+
+
+def list_timeout_ms(config: Mapping[str, Any] | None) -> int:
+    """The session-list timeout from ``vault.yaml``; the default when absent or invalid."""
+
+    runtime = (config or {}).get("runtime")
+    section = runtime.get("conversations") if isinstance(runtime, Mapping) else None
+    value = section.get("list_timeout_ms") if isinstance(section, Mapping) else None
+    low, high = LIST_TIMEOUT_RANGE_MS
+    if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high:
+        return value
+    return DEFAULT_LIST_TIMEOUT_MS
 
 
 def _page(
-    fetch: Callable[[int, int], list[T]], keep: Callable[[T], bool], limit: int, offset: int
+    fetch: Callable[[int, int], list[T]],
+    keep: Callable[[T], bool],
+    limit: int,
+    offset: int,
+    *,
+    single_fetch: bool = False,
 ) -> tuple[list[T], int | None]:
     """``limit`` kept items from raw position ``offset`` and the raw offset of the next page.
 
     Filtering happens before paging, so a dropped row never ends a page early.
     The scan is bounded; when the bound is hit the next page starts there.
+
+    ``single_fetch`` asks for the whole scan budget at once instead of growing
+    batches, for a ``fetch`` whose every call costs a full aggregation (the
+    session list) and whose order is total: the rows, their order and the next
+    offset are those of the batched scan.
     """
 
     kept: list[T] = []
     raw = offset
     budget = limit * SCAN_FACTOR + 100
+    if single_fetch:
+        requested = budget
+        for item in fetch(requested, raw):
+            raw += 1
+            budget -= 1
+            if not keep(item):
+                continue
+            if len(kept) == limit:
+                return kept, raw - 1
+            kept.append(item)
+        # A short answer means the rows ran out (the batched scan's empty
+        # batch); a full one means the budget did.
+        return kept, (raw if budget == 0 else None)
     batch_size = limit + 1
     while budget > 0:
         batch = fetch(min(batch_size, budget), raw)
@@ -229,6 +269,7 @@ class ConversationShare:
         embedder: Any = None,
         embed_cloud: bool = False,
         working_graph: WorkingGraphLookup | None = None,
+        list_timeout_ms: int | None = None,
     ) -> None:
         self.source = source
         self.policy = policy
@@ -242,6 +283,9 @@ class ConversationShare:
         self.embed_cloud = embed_cloud
         #: Working graph reader (L3b); ``None`` when working graph is disabled.
         self.working_graph = working_graph
+        #: ``runtime.conversations.list_timeout_ms``: ``list_sessions`` stops a
+        #: source query running past it (``LIST_TIMEOUT``); ``None``: no limit.
+        self.list_timeout_ms = list_timeout_ms
 
     # -- helpers ----------------------------------------------------------------
 
@@ -326,7 +370,7 @@ class ConversationShare:
                 return False
             return not archived_only or states.get((row.app, row.session_id), False)
 
-        rows, next_offset = _page(fetch, keep, limit, offset)
+        rows, next_offset = self._timed_page(fetch, keep, limit, offset)
         sessions = []
         for row in rows:
             item = row.as_dict()
@@ -334,6 +378,35 @@ class ConversationShare:
                 item["archived"] = states.get((row.app, row.session_id), False)
             sessions.append(item)
         return {"notice": DATA_NOTICE, "sessions": sessions, "next_offset": next_offset}
+
+    def _timed_page(
+        self,
+        fetch: Callable[[int, int], list[SessionInfo]],
+        keep: Callable[[SessionInfo], bool],
+        limit: int,
+        offset: int,
+    ) -> tuple[list[SessionInfo], int | None]:
+        """``_page`` in one fetch, under the list timeout when the source supports one.
+
+        Past the timeout the running query is interrupted and the fixed
+        ``LIST_TIMEOUT`` error is raised: a partial list would be wrongly ordered.
+        """
+
+        timeout = self.list_timeout_ms
+        supports = hasattr(self.source, "deadline")
+        if timeout is None or not supports:
+            return _page(fetch, keep, limit, offset, single_fetch=True)
+        from .adapter import StoreDeadline, clock
+
+        source: Any = self.source
+        previous = source.deadline
+        source.deadline = clock() + timeout / 1000.0
+        try:
+            return _page(fetch, keep, limit, offset, single_fetch=True)
+        except StoreDeadline:
+            raise ConversationError(LIST_TIMEOUT) from None
+        finally:
+            source.deadline = previous
 
     def search(
         self,

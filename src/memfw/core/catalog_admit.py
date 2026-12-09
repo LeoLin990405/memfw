@@ -153,6 +153,19 @@ def object_record_from_metadata(
     )
 
 
+def catalog_database_path(database: str | Path) -> Path:
+    """The catalog file a configured ``MEMFW_CATALOG_DB`` value names.
+
+    ``~`` is expanded, a relative value is taken against the current directory
+    and symlinks are resolved. Every reader of the catalog's tombstones and
+    every cache keyed on that catalog (``memfw.cjk_joint_admission``) goes
+    through this one resolver, so the file a cache watches is the file the
+    admission opens.
+    """
+
+    return Path(database).expanduser().resolve()
+
+
 def _has_active_sqlite_sidecar(path: Path) -> bool:
     for suffix in ("-wal", "-journal"):
         sidecar = Path(f"{path}{suffix}")
@@ -190,14 +203,15 @@ def active_tombstones(
                     or _has_active_sqlite_sidecar(raw_path)
                 ):
                     raise sqlite3.OperationalError("strict_readonly_refused_catalog")
-                db_path = raw_path.resolve()
+                db_path = catalog_database_path(database)
                 if _has_active_sqlite_sidecar(db_path):
                     raise sqlite3.OperationalError("strict_readonly_refused_catalog")
             except OSError as exc:
                 raise sqlite3.OperationalError("strict_readonly_refused_catalog") from exc
             uri = f"{db_path.as_uri()}?mode=ro&immutable=1"
         else:
-            db_path = raw_path.resolve()
+            # fix-cjk r4: the one resolver the joint-admission cache also signs.
+            db_path = catalog_database_path(database)
             suffix = (
                 "?mode=ro&immutable=1" if not _has_active_sqlite_sidecar(db_path) else "?mode=ro"
             )

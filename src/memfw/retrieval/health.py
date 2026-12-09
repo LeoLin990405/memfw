@@ -783,10 +783,20 @@ _ERROR_PREFIXES: Final[tuple[tuple[str, str], ...]] = (
 )
 
 
+#: ``errors`` prefix of a designed CJK joint-scoring skip (``memfw.notes.cjk_scoring``:
+#: ``:size``, ``:admission``). The original order was returned, which is a
+#: correct answer: no reason code (never ``source_error``). The skip stays
+#: visible, and countable on its own, in the payload's ``errors``. The reason
+#: table is fixed by the ``qdrant-recall-v1`` contract, so no code is added.
+_CJK_SKIPPED: Final = "cjk_short_scoring_skipped:"
+
+
 def _error_reasons(errors: Iterable[Any]) -> set[str]:
     out: set[str] = set()
     for raw in errors:
         text = str(raw)
+        if text.startswith(_CJK_SKIPPED):
+            continue  # a designed skip, not a degradation (see _CJK_SKIPPED)
         if text in _ERROR_CODES:
             out.add(_ERROR_CODES[text])
             continue

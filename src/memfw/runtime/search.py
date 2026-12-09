@@ -767,6 +767,29 @@ def _alias_candidates(
     return rows, ambiguities, None
 
 
+def _privacy_admit_key(runtime: Runtime, vault_yaml: VaultYamlSnapshot) -> Any:
+    """What ``runtime.privacy_admits`` decides by, besides the document; ``None``: unknown.
+
+    The clearance and the legacy privacy default of this ``vault.yaml``
+    (``privacy_admits`` reads both), and the method itself. ``None`` when
+    ``privacy_admits`` is not the class's own method (replaced on the
+    instance) or ``vault.yaml`` cannot be read: the CJK joint admission is
+    then computed for every search instead of reused per vault generation.
+    """
+
+    if runtime.clearance is None:
+        return None
+    method = getattr(runtime.privacy_admits, "__func__", None)
+    if method is None or getattr(runtime.privacy_admits, "__self__", None) is not runtime:
+        return None
+    try:
+        legacy = legacy_default_from_config(vault_yaml.checked_config())
+        clearance = frozenset(runtime.clearance)
+    except Exception:  # noqa: BLE001 - an unreadable setting gets no cache
+        return None
+    return ("privacy_admits", method, clearance, legacy)
+
+
 def _retriever(
     runtime: Runtime, repository: Repository, vault_yaml: VaultYamlSnapshot,
     *, read_only: bool = False,
@@ -789,9 +812,14 @@ def _retriever(
             None if runtime.clearance is None
             else partial(runtime.privacy_admits, vault_yaml=vault_yaml)
         ),
+        admit_key=_privacy_admit_key(runtime, vault_yaml),
         embedding_allow_remote=runtime.embedding_allow_remote(repository, vault_yaml=vault_yaml),
         legacy_privacy_default=legacy_default_from_config(vault_yaml.config),
         read_only=read_only,
+        cjk_short_scoring=runtime.cjk_short_scoring(repository, vault_yaml=vault_yaml),
+        cjk_short_scoring_max_sections=runtime.cjk_short_scoring_max_sections(
+            repository, vault_yaml=vault_yaml,
+        ),
     )
 
 
@@ -1400,6 +1428,13 @@ def memory_search(
 
     doc_scope, ontology_scope = resolve_scopes(scope, search_scope)
     vault_yaml = runtime.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
+    # A bad ``search.fts.cjk_short_scoring`` value is a configuration error
+    # in every mode, not only where the setting applies (never silently off).
+    # A ``search``/``search.fts`` that is not a mapping is refused only by
+    # ``_retriever``, which applies the setting; other modes ignore it, as
+    # 0.8.1 did.
+    runtime.cjk_short_scoring(repository, vault_yaml=vault_yaml, strict=False)
+    runtime.cjk_short_scoring_max_sections(repository, vault_yaml=vault_yaml, strict=False)
     if mode == "two_stage":
         if vault_yaml.error_code:
             raise RecallConfigError("bad_config", diagnostic=vault_yaml.error_code)

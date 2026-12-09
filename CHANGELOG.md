@@ -107,6 +107,44 @@ stay byte-for-byte those of 0.8.1, except:
   candidates and publish only on human approval; `src/memfw` is unchanged.
   Fixes and known issues of this change, including its trust boundary, are in
   [the package CHANGELOG](packages/adapters/memfw-adapter-ocr-ingest/CHANGELOG.md).
+- `search.fts.cjk_short_scoring` (`"off"` default, or `"bm25"`; environment
+  `MEMFW_SEARCH_CJK_SHORT_SCORING`). With `bm25`, `memory_search` on a trigram
+  notes index ranks a query's two-character CJK terms in the same BM25 score
+  as its longer terms instead of appending them unscored. Only queries with a
+  CJK short term change; no index rebuild. Candidates and statistics count
+  only memories the caller can return (filters, tenant, source, history and
+  the clearance, native MCP included); that admission reads memories through
+  the parse cache and keeps the admitted ids per vault generation (any
+  memory file or catalog change recomputes them). A cap,
+  `search.fts.cjk_short_scoring_max_sections` (default 10000, at most
+  50000; `MEMFW_SEARCH_CJK_SHORT_SCORING_MAX_SECTIONS`), counted over the
+  sections the caller can see, keeps the original order above it with
+  `errors` code `cjk_short_scoring_skipped:size`; an admission that raises
+  gives `cjk_short_scoring_skipped:admission`. `retrieval_health` derives no
+  reason (and never `source_error`) from either skip; they stay in `errors`. `search` is now a reserved top-level `vault.yaml` key. See
+  [docs/cjk-short-term-scoring.md](docs/cjk-short-term-scoring.md).
+- Memory parse cache (`runtime.memory_parse_cache` in `vault.yaml`, on by
+  default): one process-local cache per vault keeps each memory file's parse
+  result under its path and file signature (device, inode, mode, size, mtime,
+  ctime, taken from the descriptor the content is read from), so one
+  `memory_search` no longer parses every memory's frontmatter two or three
+  times. Symlinks and non-regular files are never cached; results are
+  independent copies; `false` creates no cache object. Output is unchanged.
+- `memfw conversations sessions rebuild|status|drop`: an optional
+  materialised per-session summary (`conversation_sessions`) of
+  `conversation_turns`, so a session list is one index read instead of a
+  grouping of the whole turns table. Only `rebuild` creates it (ingest never
+  does); once built, every memfw write keeps it current, and lists read it
+  only while `status` is `ok` (otherwise they group the turns as before: same
+  rows, order and `next_offset`). A `stale` status also reports `repair`:
+  `sync` (the next memfw write catches up) or `rebuild`. See
+  [docs/history.md](docs/history.md).
+- Session-list deadline: `conversations list`, MCP `conversations_list` and
+  Fleet `conversation_list` stop at `runtime.conversations.list_timeout_ms`
+  (default 20000, accepted 1000 to 120000) with the fixed error
+  `conversation_list_timeout` and no partial list. `recall` passes its
+  remaining cutoff to the conversation query, which is interrupted when the
+  recall stops waiting.
 
 ### Changed
 
@@ -123,6 +161,10 @@ stay byte-for-byte those of 0.8.1, except:
   0.8.2 passes; `read_catalog_status` (new, used by `memfw status --full`)
   reads the catalog status from a caller-managed connection. A `memfw-catalog` 0.1.0 wheel built for 0.8.1 raises
   `TypeError` under memfw 0.8.2; install the 0.2.0 wheel with it.
+- Memory frontmatter is parsed with libyaml first and re-parsed with the
+  pure-Python loader on any error (or for text libyaml is known to treat
+  differently), so the accepted set and the error text stay those of the
+  pure-Python loader.
 
 ### Upgrade Notes
 
@@ -183,6 +225,31 @@ stay byte-for-byte those of 0.8.1, except:
   nothing for `--limit 0` and counts `--limit` over visible rows only; the
   three entries name the same ids for `limit >= 1` when the visible
   neighbours fall inside the 50-row MCP window.
+- With the catalog switch on (`MEMFW_CATALOG_ADMIT_HYBRID=1`), the CJK joint
+  scoring's admission cache and the tombstone reads now read the
+  `MEMFW_CATALOG_DB` value the same way, so the cache watches the file the
+  admission opens. Before, a value the two read differently let a cached
+  search miss a tombstone change. A catalog that cannot be signed makes the
+  search compute without caching. `MEMFW_CATALOG_DB` is supported only as an
+  absolute path to the catalog file itself: `~`, relative paths and symlinks
+  are not supported (an index built with the catalog switched on refuses a
+  symlink with `catalog_database_symlink`, and `~` fails with
+  `projection_accounting_mismatch`, as in 0.8.1).
+- On Python 3.11, a `MEMFW_CATALOG_DB` that is a symlink loop no longer makes
+  `memory_search` (and the FTS search) raise `RuntimeError` with catalog
+  admission on: the search fails closed (nothing admitted), and index or
+  projection rebuilds report the catalog as unreadable.
+- `conversation_sessions` (built by `memfw conversations sessions rebuild`):
+  a sync that fails on a row `memfw_ts_key` cannot read (for example a
+  non-UTF-8 `ts` written by another tool) no longer fails unchanged sessions
+  or the whole ingest; the table stays stale and lists group the turns. The
+  table now also reads as stale when one of its three triggers is missing or
+  `conversation_turns` was recreated or renamed by hand (`rebuild` restores
+  the triggers). A sync after a hand-edited generation re-aggregates every
+  session only when no dirty session is pending and the meta is current
+  (`sessions_version` is `1` and `sessions_write_gen` exists); with any other
+  meta it re-aggregates nothing, the table stays `stale` and `sessions
+  status` reports `repair: rebuild`.
 
 ### Not included
 
@@ -373,6 +440,49 @@ stay byte-for-byte those of 0.8.1, except:
     `adapter_mode: off` or `shadow` the probe is `ok`; `weight: 0.0` reads
     `probe_failed`). "State and exit code are the same" compares with the
     probe's own `config_error`, not with `two_stage` (exit 1 against 2) (M-6).
+- Retrieval performance and CJK joint scoring (`improve-memory-retrieval-perf`,
+  `fix-cjk-short-term-scoring`):
+  - `cjk_short_scoring_failed` (the joint scoring failed in SQLite) is still
+    counted by `retrieval_health` as `source_error:unknown`: the
+    `qdrant-recall-v1` reason table is fixed at 32 codes in 0.8.2. It gets its
+    own name with the contract revision in 0.8.3. The two skips,
+    `cjk_short_scoring_skipped:size` and `cjk_short_scoring_skipped:admission`,
+    are not counted as `source_error`.
+  - CJK joint scoring latency is gated at 4,000 sections. At 10,000 sections
+    (the default cap) it was measured only, at about +177 ms p95 on native MCP.
+  - In a process that only serves `memory_search`, the parse cache keeps its
+    default 4,096 entries. With more memories than that, the first query after
+    any memory change re-parses every memory for the joint admission (no cache
+    hits). Capacity is to be evaluated in 0.8.3.
+  - The memory parse cache has no byte limit; it holds about 9.5 times the
+    memories' size on disk per process (about 12.7 KB per memory).
+  - `_cached_cjk_live_metadata` (Fleet CJK path) is still its own
+    `lru_cache(4096)` and is swapped out as a whole above 4,096 memories.
+  - The `conversation_sessions` table is not tied to the `memfw_ts_key`
+    version. A change to `ts_key` must require `memfw conversations sessions
+    rebuild`.
+  - On file systems without a real ctime (FAT/exFAT, some SMB/NFS mounts), an
+    in-place rewrite of the same length that restores the mtime can be served
+    from the parse cache. Not measured.
+  - The parse-cache switch takes effect when `Runtime.search`/`recall` runs;
+    other entry points keep using an existing cache object until then (output
+    is unchanged).
+  - `MEMFW_CATALOG_DB` must name the catalog file by its absolute path (see
+    Fixed). If a symlinked catalog is retargeted away and back while one CJK
+    admission is being computed, the admitted ids computed against the other
+    file can be cached under the first file's signature. After switching a
+    catalog symlink (blue-green), restart the serving processes.
+  - `conversation_sessions`: the whole-table re-aggregation after a
+    hand-edited generation runs inside the writer's transaction; on a large
+    store it holds the store's writer lock for seconds (about as long as a
+    `rebuild`). Run `memfw conversations sessions rebuild` instead of waiting
+    for an ingest to do it.
+  - `conversation_sessions` still reads `ok` after two hand edits: a
+    generation moved by hand while a dirty session is pending (the sync then
+    re-aggregates only the dirty sessions), and a trigger whose body was
+    replaced under the same name (only trigger names and their table are
+    checked). Both need someone editing the store by hand; `rebuild` repairs
+    them.
 
 ## [0.8.1] — 2026-12-03
 

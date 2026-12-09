@@ -108,6 +108,8 @@ class GatewayBase:
             source_app=settings.app or None,
             fts_term_fallback=settings.fts_term_fallback,
             working_graph=settings.working_graph,
+            cjk_short_scoring=settings.cjk_short_scoring,
+            cjk_short_scoring_max_sections=settings.cjk_short_scoring_max_sections,
         )
         if vault_yaml.generation is not None:
             self.runtime.vault_yaml_snapshot(self.root, startup_snapshot=vault_yaml)

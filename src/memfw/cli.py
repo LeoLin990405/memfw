@@ -4557,6 +4557,8 @@ def _cli_runtime(root: Path) -> tuple[Repository, Runtime, str | None]:
         clearance=settings.clearance,
         embedding_allow_remote=settings.embedding_allow_remote,
         fts_term_fallback=settings.fts_term_fallback,
+        cjk_short_scoring=settings.cjk_short_scoring,
+        cjk_short_scoring_max_sections=settings.cjk_short_scoring_max_sections,
     )
     return repository, runtime, (settings.app or None)
 
