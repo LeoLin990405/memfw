@@ -1075,7 +1075,10 @@ def _load_catalog_tombstones() -> dict[str, Any]:
 
     try:
         return active_tombstones(database)
-    except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError) as exc:
+    except (
+        ImportError, OSError, RuntimeError, sqlite3.Error, TypeError, ValueError,
+        UnicodeError,
+    ) as exc:
         raise ProjectionError(f"catalog tombstones unreadable: {database}: {exc}") from exc
 
 

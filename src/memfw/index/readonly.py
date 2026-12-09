@@ -850,7 +850,10 @@ def _legacy_visible_related(
     if catalog_enabled and tombstones is None:
         try:
             tombstones = _load_catalog_tombstones()
-        except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError):
+        except (
+            ImportError, OSError, RuntimeError, sqlite3.Error, TypeError, ValueError,
+            UnicodeError,
+        ):
             return []
     seen = cache if cache is not None else {}
     kept: list[str] = []
@@ -1783,7 +1786,10 @@ def search_vault(
     if catalog_enabled:
         try:
             tombstones = _load_catalog_tombstones()
-        except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError):
+        except (
+            ImportError, OSError, RuntimeError, sqlite3.Error, TypeError, ValueError,
+            UnicodeError,
+        ):
             return {
                 "contract": CONTRACT,
                 "mode": "fts",
