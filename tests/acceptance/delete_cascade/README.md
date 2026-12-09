@@ -6,7 +6,9 @@ delete, and for the extended check scope of `memfw forget residue`.
 ## What this suite is
 
 - Author: the independent acceptance author for this change (the developer is
-  Claude).  Nothing here reads `src/`, `packages/` or the developer unit tests.
+  Claude).  Nothing here imports `src/`, `packages/` or the developer unit
+  tests (an adapter without an installed console script is *run* from its
+  source tree as a child process; see "Running").
 - Every observation comes from a real `memfw`, `memfw-mcp` or
   `memfw-adapter-bm25s` process started as a subprocess, from the JSON those
   commands print, and from the files they write.
@@ -43,8 +45,25 @@ python -m pytest tests/acceptance/delete_cascade -q
 MEMFW_BIN=/path/to/venv/bin/memfw python -m pytest tests/acceptance/delete_cascade -q
 ```
 
-The suite never skips: a missing binary is a hard failure, because a skipped
-suite would report green while measuring nothing.
+A missing binary is a hard failure, never a skip, because a skipped suite
+would report green while measuring nothing.
+
+CI (`pip install -e '.[dev]'` plus the catalog packages) does not install
+`packages/adapters/*`, so `memfw-adapter-bm25s` and `memfw-adapter-tailnet`
+are not in its venv.  When an adapter console script is absent, the suite runs
+the same `main()` that script calls from `packages/adapters/<name>/src`, in the
+venv's python with that directory first on `PYTHONPATH` (the adapter then
+imports the memfw under test for its ports; bm25s, numpy, jieba and PyYAML
+come from memfw's dependencies and its `dev` extra).  An installed console
+script always wins.  Only when neither exists does the binary check fail.
+
+The only skips are the scenarios whose precondition is a case-insensitive
+volume (the vault-key case, the four other-key cases and the two closed-state
+key captures, which spell `MemVault` as `MEMVAULT`).  Each probes its own
+temporary directory and skips with the reason on a case-sensitive volume such
+as Linux CI.  `MEMFW_DELETE_CASCADE_STRICT=1` turns those skips into failures
+(use it for the local acceptance run on a case-insensitive APFS volume; the
+variable is read by pytest only and is not passed to the CLIs).
 
 ## Requirement -> scenario -> case
 

@@ -18,9 +18,21 @@ from pathlib import Path
 from typing import Any
 
 from closed_state_key_capture import capture_closed_state_key
-from delete_cascade_support import Sandbox, create_usage_db
+from delete_cascade_support import (
+    Sandbox,
+    create_usage_db,
+    require_case_insensitive_filesystem,
+)
 
 GOLDEN = Path(__file__).with_name("closed-state-key-golden.json")
+
+#: Why the two capture tests need a case-insensitive volume.  The capture
+#: creates the vault as MemVault and gives every command the spelling MEMVAULT;
+#: the golden was recorded on such a volume, where both spellings name one
+#: directory.  On a case-sensitive volume MEMVAULT names no directory, so every
+#: command would refuse it as "Not a memfw vault" and the scenario (which key a
+#: non-canonical spelling yields with the switch off) cannot be set up at all.
+CASE_PRECONDITION = "捕获用 MEMVAULT 指代磁盘上的 MemVault，本场景只在大小写不敏感的文件系统上有意义"
 
 
 def _differences(expected: Any, actual: Any, path: str = "") -> list[str]:
@@ -57,6 +69,7 @@ def test_the_closed_state_key_capture_is_stable_within_one_ref(tmp_path: Path) -
     moves between two runs of the same code.
     """
 
+    require_case_insensitive_filesystem(tmp_path, CASE_PRECONDITION)
     first = capture_closed_state_key(Sandbox(tmp_path / "one"))
     second = capture_closed_state_key(Sandbox(tmp_path / "two"))
 
@@ -78,6 +91,7 @@ def test_the_closed_state_key_matches_the_baseline_golden(sandbox: Sandbox) -> N
     and no derived-store registry directory exists.
     """
 
+    require_case_insensitive_filesystem(sandbox.root, CASE_PRECONDITION)
     assert GOLDEN.is_file(), (
         f"缺少金样文件 {GOLDEN}；在基线提交上运行 closed_state_key_capture.py 生成它"
     )

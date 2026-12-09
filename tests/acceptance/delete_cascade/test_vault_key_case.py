@@ -20,19 +20,11 @@ from delete_cascade_support import (
     TARGET_ID,
     Sandbox,
     checks_by_store,
+    require_case_insensitive_filesystem,
 )
 
 #: The name the vault directory really has on disk.
 REAL_NAME = "CaseVault"
-
-
-def _filesystem_is_case_insensitive(root: Path) -> bool:
-    probe = root / "CaseProbe"
-    probe.mkdir()
-    try:
-        return (root / "caseprobe").is_dir() and (root / "CASEPROBE").is_dir()
-    finally:
-        probe.rmdir()
 
 
 def test_a_bm25s_build_written_under_a_differently_cased_vault_path_is_removed(
@@ -55,8 +47,9 @@ def test_a_bm25s_build_written_under_a_differently_cased_vault_path_is_removed(
     sandbox.vault = sandbox.root / REAL_NAME
     assert sandbox.init_vault().rc == 0, "vault 初始化失败"
     sandbox.add_target_and_control()
-    if not _filesystem_is_case_insensitive(sandbox.root):
-        pytest.skip("文件系统大小写敏感，本场景只在大小写不敏感的文件系统上有意义")
+    require_case_insensitive_filesystem(
+        sandbox.root, "本场景只在大小写不敏感的文件系统上有意义"
+    )
 
     built = sandbox.bm25s("build", "--vault", str(sandbox.root / REAL_NAME.lower()))
     assert built.rc == 0, f"bm25s 建库失败：{built}"

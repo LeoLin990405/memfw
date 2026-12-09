@@ -3,7 +3,9 @@
 The suite is black box.  It never imports memfw: every observation comes
 from a real memfw / memfw-mcp / memfw-adapter-bm25s process started as a
 subprocess, plus the public JSON those commands print and the files they
-write.  Nothing here reads src/ or packages/.
+write.  Nothing here imports src/ or packages/; an adapter whose console
+script is not installed runs from its source tree in a child process (see
+ADAPTER_SOURCES).
 
 Isolation rules every helper obeys:
 
@@ -65,20 +67,136 @@ MEMFW_BM25S = BIN_DIR / "memfw-adapter-bm25s"
 #: stages JSON candidates from a status export the caller supplies.
 MEMFW_TAILNET = BIN_DIR / "memfw-adapter-tailnet"
 
+#: The repository this suite lives in (tests/acceptance/delete_cascade/..).
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+#: Adapter CLIs that have a source fallback, by console-script name: the
+#: package directory under packages/adapters and the module whose main() the
+#: console script calls (the [project.scripts] entry of that package).
+#:
+#: CI installs only memfw itself (pip install -e '.[dev]' plus the catalog
+#: packages), not packages/adapters/*, so the adapter console scripts are not
+#: in the venv there.  The adapters are still the code under test: when the
+#: console script is absent, the suite runs the same main() from the adapter's
+#: own source tree in a child interpreter (the venv's python, so it imports
+#: the memfw under test for its ports).  This is still black box: the
+#: adapter runs as a separate process and the suite only reads what it prints
+#: and writes.  Their third-party dependencies (bm25s, numpy, jieba, PyYAML)
+#: are in memfw's own dependencies or its dev extra.
+ADAPTER_SOURCES: dict[str, tuple[str, str]] = {
+    "memfw-adapter-bm25s": ("memfw-adapter-bm25s", "memfw_adapter_bm25s.cli"),
+    "memfw-adapter-tailnet": ("memfw-adapter-tailnet", "memfw_adapter_tailnet.cli"),
+}
+
 #: Raised when the suite cannot find the CLI it must measure.
 MISSING_BINARY = (
-    "找不到 {name}（查找目录 {bin_dir}）。"
+    "找不到 {name}（查找目录 {bin_dir}；源码回退 {source}）。"
     "设置 MEMFW_BIN 指向被测提交的 memfw 可执行文件，或在装有 memfw 的 venv 里运行 pytest。"
 )
 
 
+def _adapter_source(name: str) -> Path | None:
+    """The src directory of an adapter that has a source fallback, if any."""
+
+    entry = ADAPTER_SOURCES.get(name)
+    if entry is None:
+        return None
+    return REPO_ROOT / "packages" / "adapters" / entry[0] / "src"
+
+
+def _interpreter() -> str:
+    """The python of the environment under test (next to the console scripts)."""
+
+    candidate = BIN_DIR / "python"
+    return str(candidate) if candidate.is_file() else sys.executable
+
+
+def command_for(binary: Path) -> tuple[list[str], dict[str, str]]:
+    """argv prefix and extra environment that run one CLI under test.
+
+    The installed console script wins.  Without it, an adapter listed in
+    ADAPTER_SOURCES runs from its source tree: ``python -c`` calling the same
+    main() the console script calls, with the source directory first on
+    PYTHONPATH.  argparse prog is fixed inside each main(), so usage and error
+    text are the same either way.
+    """
+
+    if binary.is_file():
+        return [str(binary)], {}
+    source = _adapter_source(binary.name)
+    if source is None or not source.is_dir():
+        raise AssertionError(
+            MISSING_BINARY.format(name=binary.name, bin_dir=BIN_DIR, source=source)
+        )
+    module = ADAPTER_SOURCES[binary.name][1]
+    launcher = f"import sys; from {module} import main; sys.exit(main())"
+    inherited = os.environ.get("PYTHONPATH")
+    pythonpath = str(source) + (os.pathsep + inherited if inherited else "")
+    return [_interpreter(), "-c", launcher], {"PYTHONPATH": pythonpath}
+
+
 def require_binaries(*names: str) -> None:
-    """Fail loudly, never skip, when a binary the suite measures is absent."""
+    """Fail loudly, never skip, when a binary the suite measures is absent.
+
+    An adapter counts as present when its console script is installed or its
+    source tree is in this checkout (see ADAPTER_SOURCES).
+    """
 
     for name in names:
-        path = BIN_DIR / name
-        if not path.is_file():
-            raise AssertionError(MISSING_BINARY.format(name=name, bin_dir=BIN_DIR))
+        command_for(BIN_DIR / name)
+
+
+# ---------------------------------------------------------------------------
+# filesystem capabilities
+# ---------------------------------------------------------------------------
+
+#: Set to 1 to turn every capability skip of this suite into a failure, for a
+#: run that must measure every scenario (for example the local acceptance run
+#: on a case-insensitive macOS volume).  Read in the pytest process only; the
+#: subprocess environment drops MEMFW_* names and never needs it.
+STRICT_ENV = "MEMFW_DELETE_CASCADE_STRICT"
+
+
+def strict_mode() -> bool:
+    """True when MEMFW_DELETE_CASCADE_STRICT=1."""
+
+    return os.environ.get(STRICT_ENV, "").strip() == "1"
+
+
+def filesystem_is_case_insensitive(root: Path) -> bool:
+    """True when two spellings of one directory name name the same directory.
+
+    Measured in ``root`` itself (the test's own temporary directory), because
+    case sensitivity is a property of the volume, not of the platform.
+    """
+
+    probe = root / "CaseProbe"
+    probe.mkdir(parents=True)
+    try:
+        return (root / "caseprobe").is_dir() and (root / "CASEPROBE").is_dir()
+    finally:
+        probe.rmdir()
+
+
+def require_case_insensitive_filesystem(root: Path, why: str) -> None:
+    """Skip (with a reason) a scenario whose precondition is a case-insensitive volume.
+
+    The scenarios that call this spell the vault path in a case that differs
+    from the directory on disk and rely on the volume resolving it to the same
+    directory.  On a case-sensitive volume (Linux CI) that spelling names no
+    directory at all, so the scenario cannot be set up; the assertions are not
+    weakened, the scenario is not run.  With MEMFW_DELETE_CASCADE_STRICT=1 the
+    skip becomes a failure.
+    """
+
+    import pytest
+
+    if filesystem_is_case_insensitive(root):
+        return
+    reason = "文件系统大小写敏感（在 " + str(root) + " 实测），" + why
+    if strict_mode():
+        pytest.fail(reason + f"；{STRICT_ENV}=1 要求本场景必须运行", pytrace=False)
+    pytest.skip(reason)
 
 
 # ---------------------------------------------------------------------------
@@ -180,13 +298,14 @@ class Sandbox:
         extra_env: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> Run:
-        argv = [str(binary)]
+        argv, launch_env = command_for(binary)
         if now is not None:
             argv += ["--now", now]
         if seed is not None:
             argv += ["--id-seed", seed]
         argv += args
         env = self.env()
+        env.update(launch_env)
         if extra_env:
             env.update(extra_env)
         limit = TIMEOUT if timeout is None else timeout

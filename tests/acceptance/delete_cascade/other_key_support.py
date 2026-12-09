@@ -74,17 +74,6 @@ class OldKeyWorld:
     registry_dir: Path
 
 
-def filesystem_is_case_insensitive(root: Path) -> bool:
-    """True when two spellings of one directory name name the same directory."""
-
-    probe = root / "OtherKeyProbe"
-    probe.mkdir()
-    try:
-        return (root / "otherkeyprobe").is_dir() and (root / "OTHERKEYPROBE").is_dir()
-    finally:
-        probe.rmdir()
-
-
 def canonical_key(vault: Path) -> str:
     """The key the spec's manual-cleanup recipe computes for a canonical path."""
 

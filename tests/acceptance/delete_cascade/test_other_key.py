@@ -33,6 +33,7 @@ from delete_cascade_support import (
     Sandbox,
     count_rows,
     host_paths_in,
+    require_case_insensitive_filesystem,
     sha256_tree,
 )
 from other_key_support import (
@@ -41,7 +42,6 @@ from other_key_support import (
     build_external_related,
     build_old_key_world,
     canonical_key,
-    filesystem_is_case_insensitive,
     fresh_vault,
     one_warning_line,
     other_key_checks,
@@ -69,10 +69,9 @@ def test_projections_written_under_another_spelling_are_confirmed_or_reported_as
     never looked at and residue answers clean.
     """
 
-    if not filesystem_is_case_insensitive(sandbox.root):
-        pytest.skip(
-            "文件系统大小写敏感：两种写法是两个目录，本场景只在大小写不敏感的文件系统上有意义"
-        )
+    require_case_insensitive_filesystem(
+        sandbox.root, "两种写法是两个目录，本场景只在大小写不敏感的文件系统上有意义"
+    )
     world = build_old_key_world(sandbox)
     usage_before = sha256_tree(world.usage)
     bm25s_before = sha256_tree(world.bm25s_key_dir)
@@ -226,10 +225,9 @@ def test_an_unreadable_other_key_usage_projection_is_reported_as_unverified(
     New behaviour: on r2 nothing scans another key.
     """
 
-    if not filesystem_is_case_insensitive(sandbox.root):
-        pytest.skip(
-            "文件系统大小写敏感：两种写法是两个目录，本场景只在大小写不敏感的文件系统上有意义"
-        )
+    require_case_insensitive_filesystem(
+        sandbox.root, "两种写法是两个目录，本场景只在大小写不敏感的文件系统上有意义"
+    )
     world = build_old_key_world(sandbox)
     usage_before = sha256_tree(world.usage)
     os.chmod(world.usage, 0o000)
@@ -291,10 +289,9 @@ def test_an_unreadable_other_key_bm25s_directory_is_reported_as_unverified(
     New behaviour: on r2 nothing scans another key.
     """
 
-    if not filesystem_is_case_insensitive(sandbox.root):
-        pytest.skip(
-            "文件系统大小写敏感：两种写法是两个目录，本场景只在大小写不敏感的文件系统上有意义"
-        )
+    require_case_insensitive_filesystem(
+        sandbox.root, "两种写法是两个目录，本场景只在大小写不敏感的文件系统上有意义"
+    )
     world = build_old_key_world(sandbox)
     bm25s_before = sha256_tree(world.bm25s_key_dir)
     os.chmod(world.bm25s_key_dir, 0o000)
@@ -357,10 +354,9 @@ def test_an_unparseable_other_key_registry_is_reported_as_unverified_for_related
     would have written.  Its name is the key the public commands computed.
     """
 
-    if not filesystem_is_case_insensitive(sandbox.root):
-        pytest.skip(
-            "文件系统大小写敏感：两种写法是两个目录，本场景只在大小写不敏感的文件系统上有意义"
-        )
+    require_case_insensitive_filesystem(
+        sandbox.root, "两种写法是两个目录，本场景只在大小写不敏感的文件系统上有意义"
+    )
     world = build_old_key_world(sandbox)
     world.registry_dir.mkdir(parents=True, exist_ok=True)
     registry = world.registry_dir / (world.key + ".json")
