@@ -168,6 +168,11 @@ before it can pass:
 - The gate creates its venv with `uv venv --seed`, which installs pip. A venv
   created without `--seed` has no pip, and the documented `python -m pip`
   command then cannot install the wheel.
+- The gate forces `UV_OFFLINE=1`, and offline `uv venv --seed` (uv 0.13.3)
+  does not take the seed packages from the uv cache. Download the `pip`,
+  `setuptools` and `wheel` wheels into a local directory beforehand and set
+  `UV_FIND_LINKS` to that directory when running the gate (the gate passes it
+  through); without it the venv step fails before the test can pass.
 
 (Outside memfw, install the locally built `memfw-ports` wheel next to it.)
 

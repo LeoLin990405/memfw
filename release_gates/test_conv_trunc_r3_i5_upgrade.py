@@ -21,6 +21,10 @@ exits non-zero. Prepare these inputs first (also listed in
   cache fails the wheel build.
 - pip seed: the gate runs ``uv venv --seed``. A venv without that seed has no
   pip, and ``python -m pip`` cannot install the wheel.
+- Seed packages offline: the gate forces ``UV_OFFLINE=1``, and offline
+  ``uv venv --seed`` (uv 0.13.3) does not read the seed from the uv cache. Set
+  ``UV_FIND_LINKS`` to a local directory holding the ``pip``, ``setuptools``
+  and ``wheel`` wheels; the gate passes it through.
 """
 
 from __future__ import annotations
