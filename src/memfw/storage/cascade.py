@@ -1250,11 +1250,17 @@ class OtherKeyStore:
 
 
 def _ro_count(path: Path, kind: str, memory_id: str) -> int:
-    """Rows naming the id in one store of ``kind`` (read-only, creates nothing)."""
+    """Rows naming the id in one store of ``kind`` (read-only, creates nothing).
+
+    Nothing at ``path`` (``ENOENT``, ``ENOTDIR``: a registered store whose
+    file was removed since) is no store: 0, as for this vault's own key
+    (:func:`location_states`). Anything else that cannot be read raises.
+    """
 
     table, where = _NAMING[kind]
     value = f"mem:{memory_id}" if kind == "catalog" else memory_id
-    derived_read.regular_file(path)
+    if not derived_read.regular_file(path):
+        return 0
     derived_read.sqlite_check(path)
     uri = f"file:{quote(str(path), safe='/')}?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
