@@ -68,7 +68,7 @@ def test_pyproject_pins_metadata_scripts_and_entry_points() -> None:
 
     project = data["project"]
     assert project["name"] == "memfw-adapter-notebook-catalog"
-    assert project["dependencies"] == ["memfw-ports==0.4.0"]
+    assert project["dependencies"] == ["memfw-ports==0.5.0"]
     assert project["license"] == "Apache-2.0"
     assert project["license-files"] == ["LICENSE", "NOTICE"]
 

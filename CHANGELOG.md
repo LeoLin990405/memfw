@@ -369,6 +369,8 @@ On by default (fixes; rollback in brackets, details under Upgrade Notes):
   and does not report it. CLI `two_stage` and `fts` search do not emit
   notebooks rows. The package is not a root workspace member; build it with
   `uv build --wheel --out-dir <dir> packages/adapters/memfw-adapter-notebook-catalog`.
+  It pins `memfw-ports==0.5.0`; install it together with the 0.5.0
+  `memfw-ports` wheel built from this tree (`uv build --wheel --package memfw-ports`).
 - `memfw memory-related` honours `MEMFW_MCP_CLEARANCE`: with a clearance set,
   the memory and each neighbour are judged against the vault at the new
   `--root` option (default `.`) by the same rule as MCP `memory_related`
