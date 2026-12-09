@@ -3,7 +3,7 @@
   "entries": [
     {
       "path": "CHANGELOG.md",
-      "line": 1435,
+      "line": 1515,
       "rule": "tailnet_domain",
       "sha256_prefix": "34945e50e15c",
       "reason": "Release notes describing Tailscale MagicDNS domain redaction behavior"
@@ -1998,140 +1998,140 @@
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 295,
+      "line": 296,
       "rule": "tailnet_domain",
       "sha256_prefix": "949b94e69640",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 385,
+      "line": 387,
       "rule": "tailnet_domain",
       "sha256_prefix": "949b94e69640",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 461,
+      "line": 464,
       "rule": "tailnet_domain",
       "sha256_prefix": "949b94e69640",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 515,
+      "line": 518,
       "rule": "tailnet_domain",
       "sha256_prefix": "d58f7226eaf9",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 516,
+      "line": 519,
       "rule": "tailnet_domain",
       "sha256_prefix": "e0beae2552a7",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 530,
+      "line": 533,
       "rule": "tailnet_domain",
       "sha256_prefix": "04b3d65cbbff",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 593,
+      "line": 597,
       "rule": "tailnet_domain",
       "sha256_prefix": "949b94e69640",
-      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
-    },
-    {
-      "path": "tests/test_remote_isolation_060.py",
-      "line": 681,
-      "rule": "tailnet_domain",
-      "sha256_prefix": "ac807b8934c5",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
       "line": 685,
       "rule": "tailnet_domain",
-      "sha256_prefix": "27213107b3e8",
-      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
-    },
-    {
-      "path": "tests/test_remote_isolation_060.py",
-      "line": 686,
-      "rule": "tailnet_domain",
-      "sha256_prefix": "ca4f19873d06",
+      "sha256_prefix": "ac807b8934c5",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
       "line": 689,
       "rule": "tailnet_domain",
-      "sha256_prefix": "f5dba20d8da2",
+      "sha256_prefix": "27213107b3e8",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
       "line": 690,
       "rule": "tailnet_domain",
+      "sha256_prefix": "ca4f19873d06",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 693,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "f5dba20d8da2",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 694,
+      "rule": "tailnet_domain",
       "sha256_prefix": "3f7677e1bf12",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 703,
+      "line": 707,
       "rule": "tailnet_domain",
       "sha256_prefix": "c59fa41993da",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 710,
+      "line": 714,
       "rule": "tailnet_domain",
       "sha256_prefix": "7b6ea4882c76",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 767,
+      "line": 772,
       "rule": "tailnet_domain",
       "sha256_prefix": "949b94e69640",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 863,
+      "line": 869,
       "rule": "tailnet_domain",
       "sha256_prefix": "949b94e69640",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 886,
+      "line": 892,
       "rule": "tailnet_domain",
       "sha256_prefix": "6f67f7937ede",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 887,
+      "line": 893,
       "rule": "tailnet_domain",
       "sha256_prefix": "7a06039d9eb2",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 888,
+      "line": 894,
       "rule": "tailnet_domain",
       "sha256_prefix": "da80a346fcea",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 901,
+      "line": 907,
       "rule": "tailnet_domain",
       "sha256_prefix": "1238e03199eb",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
