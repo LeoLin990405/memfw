@@ -52,7 +52,8 @@ BASELINE_RED: frozenset[str] = frozenset(
         'test_admission_cache.py::test_a_catalog_change_invalidates_the_cache[symlink-already-built]',
         'test_admission_cache.py::test_a_catalog_change_invalidates_the_cache[symlink-built-with-the-catalog]',
         'test_admission_cache.py::test_a_catalog_change_invalidates_the_cache[tilde-already-built]',
-        'test_admission_cache.py::test_a_catalog_change_invalidates_the_cache[tilde-built-with-the-catalog]',
+        # r5b: [tilde-built-with-the-catalog] removed -- under the r5 ruling it is held to
+        # 「响亮降级」, and 0.8.1 degrades loudly in that cell as well (it passes there).
         'test_admission_cache.py::test_a_catalog_environment_change_invalidates_the_cache',
         'test_admission_cache.py::test_a_change_inside_the_two_second_window_is_not_served_from_the_cache',
         'test_admission_cache.py::test_a_hidden_memory_is_never_counted_in_the_statistics[privacy-cli]',

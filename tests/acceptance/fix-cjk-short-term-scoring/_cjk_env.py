@@ -93,6 +93,9 @@ KEEP_VARS = frozenset(
         # Where test_catalog_path_forms.py appends its per-cell degradation
         # pattern (never a product variable; the runner passes it through).
         "MEMFW_FORMS_RECORD",
+        # Where test_admission_cache.py appends the per-call pattern of its two
+        # loud-degradation cells (r5b; never a product variable).
+        "MEMFW_ADMCACHE_RECORD",
         # Applies the baseline strict-xfail marks (see _cjk_baseline.py).
         "MEMFW_BASELINE_XFAIL",
     }

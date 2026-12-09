@@ -7,6 +7,14 @@
 * **不读** `src/`、`packages/`、开发者单测；不改开发代码；不 push / tag / PR / stash。
 * 裁定与缺陷分级见报告 `inbox/reports/minimax-accept-fix-cjk-r5-20261209.md`。
 * 本轮相对 r3 套件（`e38f7dbf`）的改动：按裁定改 Q4/Q5/Q7/Q10/Q12/Q15/Q16，并新增两组 r4/r5 回归（`test_catalog_path_forms.py`、`test_sessions_meta.py`）。
+* **r5b 补丁**（claude 接手 minimax 小卡 `cards-20261209/minimax-fix-cjk-accept-r5b.md`，分支 `claude/accept-fix-cjk-r5b`，
+  保留 `abd1fe25` 及之前的提交；报告 `inbox/reports/claude-accept-fix-cjk-r5b-20261209.md`）：依据 design
+  「minimax r5 验收 REJECT 的裁定」——
+  1. `test_admission_cache.py::test_a_catalog_change_invalidates_the_cache` 的 `[tilde-built-with-the-catalog]`、
+     `[symlink-built-with-the-catalog]` 两格由「不降级」改为「响亮降级」（`LOUD_DEGRADATION_CELLS`，§12）；其余 6 格仍零容忍；
+  2. 按 R5-Q1 把原生入口的比对范围定为「`memory_search` + 原生实际存在的入口」，
+     新增 `test_off_v080.py::test_the_native_scope_is_what_the_native_entry_exposes`；
+  3. `_cjk_baseline.py` 去掉 `[tilde-built-with-the-catalog]`（0.8.1 在这一格同样响亮降级，新判据下基线绿）。
 
 ## 1. 目录
 
@@ -35,7 +43,7 @@
 | 设置：环境变量覆盖 vault.yaml | `test_setting.py::test_environment_variable_overrides_vault_yaml`、`::test_environment_variable_off_overrides_vault_yaml_bm25`、`::test_vault_yaml_alone_reaches_the_retriever` |
 | 设置：非法取值报错 | `test_setting.py::test_invalid_vault_yaml_value_is_a_configuration_error`（14 种字面量）、`::test_invalid_value_is_reported_in_every_mode`（5 模式 × 3 代表值）、`::test_invalid_environment_value_stops_startup`（6 个值；空串不在其中，见下面「空串按未设置」） |
 | 关闭态：off 态金样（Fleet 兼容面对 v0.8.1，Q5） | `test_off_unchanged.py::test_fleet_surface_matches_v081_when_unset`、`::test_fleet_surface_matches_v081_with_explicit_off`、`::test_fleet_surface_matches_v081_with_vault_yaml_off`、`::test_fleet_surface_matches_v081_with_a_section_cap`、`::test_the_two_arms_were_recorded_on_the_same_request_set`、`::test_off_state_does_not_run_joint_scoring`、`::test_off_state_is_stable_across_two_runs` |
-| 关闭态：原生入口对 v0.8.0（Q5） | `test_off_v080.py::test_native_entry_is_byte_identical_to_v080`、`::test_native_entry_with_explicit_off_is_v080`、`::test_native_entry_with_vault_yaml_off_is_v080`、`::test_native_entry_with_a_section_cap_is_still_v080`、`::test_the_split_is_meaningful_and_satisfiable`（0.8.1 与 v0.8.0 在原生请求上若不再一致、或在 Fleet 请求上完全一致，这条会响亮失败） |
+| 关闭态：原生入口对 v0.8.0（Q5；范围按 R5-Q1） | `test_off_v080.py::test_the_native_scope_is_what_the_native_entry_exposes`（原生 `tools/list` 里属于三工具的集合 == v0.8.0 原生金样覆盖的工具集合，且含 `memory_search`；Fleet 面含全部三工具）、`::test_native_entry_is_byte_identical_to_v080`、`::test_native_entry_with_explicit_off_is_v080`、`::test_native_entry_with_vault_yaml_off_is_v080`、`::test_native_entry_with_a_section_cap_is_still_v080`、`::test_the_split_is_meaningful_and_satisfiable`（0.8.1 与 v0.8.0 在原生请求上若不再一致、或在 Fleet 请求上完全一致，这条会响亮失败） |
 | 非 CJK：英文查询在 bm25 下不变 | `test_non_cjk_unchanged.py::test_english_queries_are_unchanged_under_bm25`、`::test_quoted_phrase_queries_are_unchanged_under_bm25`（引号短语含 2 字中文短语与短语语义对照，见 §5.1） |
 | 非 CJK：只有长中文词的查询不变 | `test_non_cjk_unchanged.py::test_long_cjk_queries_are_unchanged_under_bm25`、`::test_long_cjk_queries_do_not_take_the_joint_path`（前提：这些查询不进联合路径，见 §5.3） |
 | 非 CJK：14 条非 CJK 基线不变（Q3 接受自造集；Q4 删去 raw_score 那一半） | `test_non_cjk_unchanged.py::test_non_cjk_parity_set_is_unchanged_under_bm25`、`::test_non_cjk_parity_matches_the_baseline_golden`（只比 id、顺序、score） |
@@ -267,6 +275,10 @@ policy / rounds / source / scope / search_scope / include_change_events / intent
 （`test_setting.py` 57 条最多，其次 `test_admission_cache.py` 25 条、`test_failure_modes.py` 12 条、
 `test_cjk_ranking.py` 9 条、`test_catalog_path_forms.py` 7 条、`test_sessions_meta.py` 2 条）。
 
+**r5b**：去掉 `[tilde-built-with-the-catalog]` 后清单为 **138 条**（该格按裁定改为「响亮降级」，0.8.1 在这一格同样响亮降级，
+基线上是绿的）。r5b 套件 177 条在基线上标记跑：py3.14、py3.11 各 **36 passed / 138 xfailed / 3 skipped，0 failed、0 XPASS**
+（多出的 1 条 passed 是 R5-Q1 的范围测试，属「不变」类）。
+
 时延门模块不在矩阵跑法里（见 §3），所以清单里没有它的条目，`conftest.py` 的钩子对「模块未收集」只是跳过、
 不会报错。**不要**把该模块整块加进清单：四条门臂在基线上应当因 liveness 断言而红（基线没有联合打分，
 off 与 bm25 走同一条路径，顺序不会不同），而 10k 记录那条只断言 `verdict == "只记录"`，在基线上应当是绿的——
@@ -283,10 +295,15 @@ off 与 bm25 走同一条路径，顺序不会不同），而 10k 记录那条�
 套件按实测保持非对称矩阵（6 条查询 × 11 个请求 = 66），并用
 `test_off_v080.py::test_the_split_is_meaningful_and_satisfiable` 钉住「原生一致、Fleet 有差异」这个前提
 （前提不成立时响亮失败）。请规格维护方改写这一句。
+**r5b 已按裁定落地**：design「minimax r5 验收 REJECT 的裁定」R5-Q1 把原生入口改为「只列 memory_search 和原生实际存在的入口」。
+`test_off_v080.py::test_the_native_scope_is_what_the_native_entry_exposes` 用被测 ref 的原生 `tools/list` 推出比对范围，
+并断言它恰好等于 v0.8.0 原生金样覆盖的工具集合——将来哪个 ref 在原生面露出 `memory_explore` / `recall`，这条会响亮失败
+（需要补录金样），不会被悄悄排除在比对之外。
 
 **R5-Q2 — r5 上 `~` 与符号链接形态仍降级，卡片门禁「I1 的 3 条必须全绿」未达成。** 见 §12。
 需要规划方裁定：非绝对路径是按「只支持绝对路径 + 不支持的配置必须响亮失败」（r4 交付裁定 1、Q11/Q13）
 改判据，还是仍按「同源复审 #3 裁定」1 的「不降级」要求改代码。本轮按 Q11/Q13 给出复现并按 Important 处理。
+**r5b 已裁定**：沿用 r4 交付裁定 1（只支持绝对路径），不支持的写法响亮降级是正确的失败关闭；两格期望改为「响亮降级」，见 §12。
 
 **R5-Q3 — 整条准入抛错时的 `skipped:admission` 没有公开注入入口。** design 裁定 Q1/Q2 允许用私有钩子注入，
 并点名「调用方的准入」指 `NotesIndex._admitted_note_ids`；套件据此用私有钩子。若要求只碰公开面，
@@ -346,42 +363,46 @@ Q7 已把规格改写为「删除 `.memory-hybrid.sqlite` 与 `.memory-hybrid.ma
 cd tests/acceptance/fix-cjk-short-term-scoring && shasum -a 256 -c MANIFEST.sha256
 ```
 
-## 12. 交付提交上的已知红（r5：1 个根因、2 条测试，8/8 遍复现）
+## 12. 非绝对路径 catalog 的「响亮降级」（r5b：原 2 条已知红按裁定改判据）
 
-套件在交付提交 r5 `eebb0684` 上有 **2 条测试红**，同一个根因：`MEMFW_CATALOG_DB` 的**路径形态**——
-当 notes 索引是在非绝对路径 catalog 已配置时**构建**的，联合打分会降级
-（design「同源复审 #3 裁定」1 点名的 I1 回归面里「不降级」那一半）。
+**r5b 现状**：r5 `eebb0684` 上全套 **177 条 = 174 passed / 3 skipped / 0 failed**，py3.14 ×2、py3.11 ×2 四遍一致
+（junit：`claude-accept-cjk-r5b-work/r5b-py{314,311}-{1,2}.xml`）。
 
-**复现率**：原样套件（`e38f7dbf`）在 r5 上 **8 遍**（py3.14 ×4、py3.11 ×4），每遍 159 条，
-**失败集合完全相同**：2 failed / 157 passed。r3 的第三条「陈旧」（`[tilde-already-built]`）
-在 8 遍里**一次都没有复现**（0/8；r3 轮是 5/12）。junit：`work/r5-r1-py{314,311}-{1,2,3,4}.xml`。
+**裁定**（design「minimax r5 验收 REJECT 的裁定」）：沿用 r4 交付裁定 1，`MEMFW_CATALOG_DB` 只支持绝对路径；
+不支持的写法响亮地降级是正确的失败关闭，不算缺陷。所以
+`test_admission_cache.py::test_a_catalog_change_invalidates_the_cache` 的两格
+`[tilde-built-with-the-catalog]`、`[symlink-built-with-the-catalog]`（`LOUD_DEGRADATION_CELLS`）改为「响亮降级」，
+其余 6 格仍是零容忍。两格里**每一次**回答（同进程第一次 / 第二次 / 加 tombstone / 删 tombstone，
+以及三个新进程回答）都必须是下面两种之一：
 
-| 测试 | 现象（r5） |
-| --- | --- |
-| `test_admission_cache.py::test_a_catalog_change_invalidates_the_cache[tilde-built-with-the-catalog]` | 索引在 `~` 形态的 catalog 已配置时构建 → **每一次**调用都降级：`errors=['fts index unavailable: projection_accounting_mismatch']`、`reasons` 含 `source_error:fts` 与 `source_unavailable:catalog`、score 全 0.0 |
-| `test_admission_cache.py::test_a_catalog_change_invalidates_the_cache[symlink-built-with-the-catalog]` | 索引在符号链接形态的 catalog 已配置时构建 → **第一次**调用降级 `errors=['fts index unavailable: catalog_database_symlink']`，第二次起正常 |
+* **联合打分跑了**：顺序符合公式（3 行 `STATS_EXPECTED_ORDER`，tombstone 后 2 行 `STATS_TOMBSTONED_ORDER`）；
+* **降级了，且响亮**，同时满足：
+  1. **有理由码**：`errors` 里有以 `fts index unavailable:` / `cjk_short_scoring_failed` / `cjk_short_scoring_skipped:` 开头的码；
+  2. **退回原排序**：`(id, score)` 列表与设置为 `off` 的孪生 vault（同一 catalog 形态、同一步、同进程）的回答逐项相同；
+  3. 可见集合正确（不多不少）。
 
-* **这两种形态的缓存失效在 r5 上是好的**：`test_catalog_path_forms.py`（8 个参数）在 r5 上全绿——
-  tombstone 增删后同进程 == 新进程、可见性双向变化、降级在 `errors` 里说明；同一模块在 r3 上红 5/5
-  （`[tilde-already-built]` 读到旧准入）。所以 I1 的「缓存不失效」那一半已修好，红的只是「不降级」那一半。
-* **逐格降级形态**（模块自己记录，`MEMFW_FORMS_RECORD` → `forms3-r5-py314-record.jsonl`）：
-  `tilde/built-with-the-catalog` **每一次**调用都降级；`symlink/built-with-the-catalog` **只在第一次**
-  调用降级（`catalog_database_symlink`），之后正常；其余 6 格从不降级。r3 上是同一张表。
-  模块对降级的容忍因此是显式的：只有 `TOLERATED_DEGRADATION` 那一格允许**被测量**的回答降级，
-  其它格一旦降级就响亮失败；第一次调用不再被丢弃，必须响亮。
-* r5 的 CHANGELOG 与 docs 写明 `MEMFW_CATALOG_DB` 只支持指向 catalog 文件本身的绝对路径，
-  `~`、相对路径、符号链接都不支持，并写明 `catalog_database_symlink` / `projection_accounting_mismatch`
-  是 0.8.1 起就有的降级码。实测：相对路径（两种索引状态）与符号链接（索引预建）在 r5 上**能正常工作**。
-* 规格原文：「任一记忆文件被编辑、新增、删除或原子替换，或 catalog 任一项变化后，下一次查询 SHALL 重新计算准入」。
-* 判定：**Important**（Q11/Q13：r5 上 `~` 仍降级 → 给出复现并按 Important 处理）。
-  卡片门禁「I1 的 3 条必须全绿」因此**未达成**，见报告结论与 §8 R5-Q2。
+另外，不论是否降级：
+
+* **不陈旧**：加 tombstone 后、删 tombstone 后，同进程回答与新进程回答**逐字节相同**；变更前同进程第二次 == 新进程；
+* **不泄漏**：加 tombstone 后，同进程与新进程的回答里 `st-a` 既不在 ids 里，也不出现在回应文本任何位置；
+* 两次都是联合打分时，冷热缓存回应逐字节相同。
+
+是否降级**只记录、不要求**（R5-Q3：不支持的写法「可能」降级）。记录（`MEMFW_ADMCACHE_RECORD`）在 4 遍里完全一致：
+`tilde/built-with-the-catalog` 7 次回答**全部**降级（`fts index unavailable: projection_accounting_mismatch`）；
+`symlink/built-with-the-catalog` 只有同进程**第一次**降级（`fts index unavailable: catalog_database_symlink`），其余 6 次联合打分。
+
+**区分力（变异，均在 r5 上、两格都杀死）**：把降级回答的 `errors` 去掉 → 红在「没有理由码」；把降级回答的结果反序 → 红在
+「没有退回原排序」；让加 tombstone 后的同进程回答复用旧回答（模拟陈旧）→ 红；在回应里塞一个 `st-a` 字段 → 红在「不泄漏」。
+r3 `b458e0e9` 上这两格同样绿（r3 的陈旧红在 `[tilde-already-built]`，不在这两格）；0.8.1 基线上
+`[tilde-built-with-the-catalog]` 绿（基线同样响亮降级）、`[symlink-built-with-the-catalog]` 红（第二次回答不按公式），
+因此基线清单去掉了前者（§7）。
 
 ### 12.1 r3 的三条红在 r5 上的去向
 
 | r3 的红 | r5 上的状态 |
 | --- | --- |
-| `[tilde-built-with-the-catalog]`（降级） | **仍红**，8/8（r3 也是 12/12） |
-| `[symlink-built-with-the-catalog]`（降级） | **仍红**，8/8（r3 也是 12/12） |
+| `[tilde-built-with-the-catalog]`（降级） | r5 原样套件 8/8 红；**r5b 按裁定改为「响亮降级」后 4/4 绿** |
+| `[symlink-built-with-the-catalog]`（降级） | r5 原样套件 8/8 红；**r5b 按裁定改为「响亮降级」后 4/4 绿** |
 | `[tilde-already-built]`（陈旧，不稳定） | **0/8 复现**；新回归 `test_catalog_path_forms.py` 在 r5 上 8/8 绿、在 r3 上 5/5 红 |
 
 ### 12.2 r2 轮已修、r3 确认转绿的三条（r5 未变）

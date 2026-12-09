@@ -40,11 +40,12 @@ that lands only in `-wal`) and for both ordinary index states:
 
 The tests deliberately do **not** require the joint scoring to run for the
 non-absolute forms: Q11 makes "只支持绝对路径" the criterion.  The「不降级」
-criterion of「同源复审 #3 裁定」1 stays where it was, in
-`test_admission_cache.py::test_a_catalog_change_invalidates_the_cache`, and is
-reported separately -- it is **red on r5**, which is why the acceptance verdict
-is REJECT; the degraded answers this module accepts are still held to loudness,
-freshness and visibility.
+criterion of「同源复审 #3 裁定」1 stays in
+`test_admission_cache.py::test_a_catalog_change_invalidates_the_cache` for six of
+its eight cells; r5b (design「minimax r5 验收 REJECT 的裁定」) turned its two
+non-absolute "built-with-the-catalog" cells into「响亮降级」(reason code,
+original ordering, not stale, no leak).  The degraded answers this module
+accepts are still held to loudness, freshness and visibility.
 
 So that tolerating a degradation here is not a green light for it, two things
 are explicit:
@@ -91,9 +92,9 @@ FORMS = ("tilde", "relative", "symlink", "wal")
 INDEX_STATES = ("built-with-the-catalog", "already-built")
 #: The one cell where a **measured** answer may be degraded: a notes index that
 #: was built while a `~` catalog was configured degrades on *every* call.  That
-#: is the known r5 defect (acceptance report §4 Important 1, README §12); the
-#: 「不降级」test in `test_admission_cache.py` demands no degradation at all and
-#: is red for it.  Degradation in any other cell fails this module.
+#: is the r5 behaviour the r5 ruling accepts as a loud degradation (README §12);
+#: `test_admission_cache.py` holds that cell to「响亮降级」.  Degradation of a
+#: measured answer in any other cell fails this module.
 TOLERATED_DEGRADATION = frozenset({"tilde/built-with-the-catalog"})
 #: An error that names the path that is unavailable.  Substring matching is not
 #: enough: any error that merely contains "unavailable" would pass, including

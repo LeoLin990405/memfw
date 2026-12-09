@@ -9,6 +9,16 @@ Spec (`specs/notes-fts-cjk-ranking/spec.md`, r5 revision, quoted):
 
 Scenarios: off 态原生入口对 v0.8.0 金样.
 
+Design「minimax r5 验收 REJECT 的裁定」R5-Q1 narrows the native entry to
+what the native mode actually exposes: `tools/list` without `initialize`
+answers 15 tools on v0.8.0, 0.8.1 and r5, and neither `memory_explore` nor
+`recall` is among them.  The native comparison scope is therefore
+`memory_search` plus any of the three tools the native entry of the ref under
+test really exposes; `test_the_native_scope_is_what_the_native_entry_exposes`
+pins that, so a ref that starts exposing a native `memory_explore` / `recall`
+fails loudly (its v0.8.0 golden would have to be recorded) instead of being
+silently left out of the comparison.
+
 Design「minimax r3 验收 REJECT 的裁定」Q5 fixed this split.  The r3 round
 compared the whole matrix against v0.8.0 and found that the Fleet
 compatibility surfaces cannot satisfy it (0.8.1 itself already differs there);
@@ -27,7 +37,11 @@ from typing import Any
 import _cjk_env as cjk_env
 import _cjk_golden
 import _cjk_matrix as cjk_matrix
+import _cjk_surface as surface
 import _cjk_vault as cjk_vault
+
+#: The three tools the off-state requirement names for both entries.
+OFF_STATE_TOOLS = ("memory_search", "memory_explore", "recall")
 
 
 def _arms() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
@@ -66,7 +80,8 @@ def test_native_entry_is_byte_identical_to_v080(golden_vault: Path) -> None:
     Scenario: off 态原生入口对 v0.8.0 金样
 
     GIVEN 在 v0.8.0 上用合成 trigram vault、原生模式录制的金样：memory_search
-        （limit 1/5/10/50）、memory_explore、recall（5 种意图）
+        （limit 1/5/10/50）；原生入口不提供 memory_explore、recall（R5-Q1），
+        范围由 test_the_native_scope_is_what_the_native_entry_exposes 钉住
     AND 未配置该设置
     WHEN 在交付提交上以原生模式发出相同请求
     THEN 每个响应与 v0.8.0 金样逐字节相同
@@ -149,4 +164,34 @@ def test_the_split_is_meaningful_and_satisfiable() -> None:
     ]
     assert differing_fleet, (
         "0.8.1 基线与 v0.8.0 在 Fleet 兼容面上完全一致：Q5 的分开比对没有独立信息"
+    )
+
+
+def _tool_of(request_id: str) -> str:
+    """`q0:native.memory_search.limit1` -> `memory_search`."""
+    return request_id.split(":native.", 1)[1].split(".", 1)[0]
+
+
+def test_the_native_scope_is_what_the_native_entry_exposes(golden_vault: Path) -> None:
+    """Requirement: 关闭态逐字节不变 (the native scope, R5-Q1)
+
+    GIVEN 被测提交上原生模式（不发 initialize）的 tools/list
+    WHEN 取其中属于 memory_search、memory_explore、recall 的工具
+    THEN 它们恰好是 v0.8.0 原生金样覆盖的工具集合，且至少含 memory_search
+
+    R5-Q1: the native entry is `memory_search` plus whatever of the three the
+    native mode really exposes.  A tool that the native entry exposes but the
+    golden does not cover would otherwise escape the byte comparison.
+    """
+    exposed = set(surface.tool_names(surface.gateway(golden_vault))) & set(OFF_STATE_TOOLS)
+    assert "memory_search" in exposed, f"原生入口没有 memory_search: {sorted(exposed)}"
+    _, v080 = _arms()
+    compared = {_tool_of(rid) for rid in native_requests(v080)}
+    assert compared == exposed, (
+        f"原生比对范围与原生入口实际提供的工具不一致：金样覆盖 {sorted(compared)}，"
+        f"原生 tools/list 提供 {sorted(exposed)}（R5-Q1：范围 = memory_search + 原生实际存在的入口）"
+    )
+    fleet = set(surface.tool_names(surface.gateway(golden_vault, fleet_compat=True)))
+    assert set(OFF_STATE_TOOLS) <= fleet, (
+        f"Fleet 兼容面缺少 {sorted(set(OFF_STATE_TOOLS) - fleet)}；Fleet 臂（对 v0.8.1）比对不完整"
     )

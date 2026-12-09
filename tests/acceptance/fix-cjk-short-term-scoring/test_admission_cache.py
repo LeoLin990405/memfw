@@ -346,8 +346,31 @@ CATALOG_FORMS = ("absolute", "tilde", "relative", "symlink")
 #: searched before the catalog was pointed at it).
 INDEX_STATES = ("built-with-the-catalog", "already-built")
 
+#: r5b (design「minimax r5 验收 REJECT 的裁定」): `MEMFW_CATALOG_DB` is only
+#: supported as an absolute path (r4 交付裁定 1).  An unsupported form may
+#: degrade, and that is a correct fail-closed, provided the degradation is
+#: **loud**: a reason code, the original (setting-off) ordering, no stale
+#: answer and no leak.  These are the two cells the r5 round measured
+#: degrading (`~` on every call, the symlink on the call that builds the notes
+#: index); every other cell keeps the zero-tolerance criterion below.
+LOUD_DEGRADATION_CELLS = frozenset(
+    {"tilde/built-with-the-catalog", "symlink/built-with-the-catalog"}
+)
+#: An error that names the path that is unavailable (the same whitelist as
+#: `test_catalog_path_forms.LOUD_PREFIXES`; prefix, not substring).
+LOUD_PREFIXES = (
+    "fts index unavailable:",
+    "cjk_short_scoring_failed",
+    "cjk_short_scoring_skipped:",
+)
+#: Where the per-call degradation pattern of the two loud cells is appended
+#: when the runner asks for it (never a product variable).
+ADMCACHE_RECORD_ENV = "MEMFW_ADMCACHE_RECORD"
 
-def _catalog_form(form: str, database: Path, tmp_path: Path) -> tuple[str, Path]:
+
+def _catalog_form(
+    form: str, database: Path, tmp_path: Path, *, link_name: str = "catalog-link.db"
+) -> tuple[str, Path]:
     """(the value of MEMFW_CATALOG_DB, the file the tombstone is written to)."""
     if form == "absolute":
         return str(database), database
@@ -356,7 +379,7 @@ def _catalog_form(form: str, database: Path, tmp_path: Path) -> tuple[str, Path]
         return f"~/{copy.name}", copy
     if form == "relative":
         return os.path.relpath(database, os.getcwd()), database
-    link = tmp_path / "catalog-link.db"
+    link = tmp_path / link_name
     if not link.exists():
         link.symlink_to(database)
     return str(link), database
@@ -379,12 +402,18 @@ def test_a_catalog_change_invalidates_the_cache(
     裁定」1 names `~`、相对路径、符号链接 as the regression cases, because the
     generation has to resolve the same file the visibility rule opens.
 
-    This is the **zero-tolerance** test for degradation: every call here has to
-    have run the joint scoring.  The r4/r5 cache-invalidation regression
+    This is the **zero-tolerance** test for degradation in six of the eight
+    cells: every call there has to have run the joint scoring.  The two cells
+    in `LOUD_DEGRADATION_CELLS` (an unsupported, non-absolute path configured
+    while the notes index is built) follow the r5 ruling instead and are held
+    to「响亮降级」by `_loud_degradation_cell`.  The r4/r5 cache-invalidation regression
     `test_catalog_path_forms.py` deliberately accepts a *loud* degradation in
     one known cell (`TOLERATED_DEGRADATION`), so its green must not be read as
     "no degradation" -- the two modules answer different questions.
     """
+    if f"{form}/{index_state}" in LOUD_DEGRADATION_CELLS:
+        _loud_degradation_cell(form, index_state, tmp_path, monkeypatch)
+        return
     vault = _build_stats_vault(tmp_path, None, name=f"catalog-{form}")
     database = tmp_path / f"catalog-{form}-{index_state}.db"
     surface.catalog_build(vault, database, env=cjk_env.child_env(cjk_env.fake_home(tmp_path)))
@@ -441,6 +470,157 @@ def test_a_catalog_change_invalidates_the_cache(
         f"同进程 ids={back.ids} scores={back.scores}\n"
         f"新进程 ids={fresh_back.ids} scores={fresh_back.scores}"
     )
+
+
+def _joint_scoring_ran(call: surface.ToolCall) -> bool:
+    """The predicate form of `_assert_joint_scoring_ran`."""
+    if any(code.startswith("cjk_short_scoring") for code in call.errors):
+        return False
+    if any("unavailable" in item for item in call.errors):
+        return False
+    if any(reason.startswith("source_error") for reason in call.reasons):
+        return False
+    scores = call.scores
+    return bool(scores) and all(score > 0.0 for score in scores)
+
+
+def _assert_loud_step(
+    call: surface.ToolCall,
+    off: surface.ToolCall | None,
+    expected: tuple[str, ...],
+    what: str,
+) -> str:
+    """One answer of a loud-degradation cell; returns "joint" or the codes.
+
+    A joint-scored answer must have the formula order.  A degraded one must
+    (1) carry a reason code that names the unavailable path, (2) fall back to
+    the original ordering -- the answer the setting-off twin vault gives in the
+    same state, same step -- and (3) still show exactly the visible set (no
+    leaked tombstoned row, no missing admitted row).
+    """
+    assert not call.is_error, f"{what}: 调用报错: {call.text[:300]!r}"
+    if _joint_scoring_ran(call):
+        assert list(call.ids) == list(expected), (
+            f"{what}: 联合打分跑了，但顺序是 {call.ids}，按公式应为 {list(expected)}"
+        )
+        return "joint"
+    loud = [item for item in call.errors if item.startswith(LOUD_PREFIXES)]
+    assert loud, (
+        f"{what}: 降级了但没有理由码（只接受以 {LOUD_PREFIXES} 开头的码）: "
+        f"errors={call.errors} reasons={call.reasons} scores={call.scores}"
+    )
+    assert sorted(call.ids) == sorted(expected), (
+        f"{what}: 降级回答的可见集合是 {call.ids}，应为 {sorted(expected)}（泄漏或缺行）"
+    )
+    if off is not None:
+        assert not off.is_error, f"{what}: off 孪生库调用报错: {off.text[:300]!r}"
+        assert _rows(call) == _rows(off), (
+            f"{what}: 降级没有退回原排序（off 孪生库同一步的回答）\n"
+            f"bm25 降级 rows={_rows(call)} errors={call.errors}\n"
+            f"off      rows={_rows(off)} errors={off.errors}"
+        )
+    return "degraded:" + ",".join(loud)
+
+
+def _assert_no_leak(call: surface.ToolCall, what: str) -> None:
+    """The tombstoned memory appears nowhere in the answer, not only not in ids."""
+    assert "st-a" not in call.ids, f"{what}: tombstone 之后 st-a 仍可见: {call.ids}"
+    assert "st-a" not in call.text, f"{what}: tombstone 之后回应文本里仍出现 st-a: {call.text[:600]!r}"
+
+
+def _loud_degradation_cell(form: str, index_state: str, tmp_path: Path, monkeypatch) -> None:
+    """Scenario: catalog 变化后准入更新, for an unsupported catalog path form.
+
+    r5 ruling: the form may degrade, but only loudly --
+
+    * 有理由码: every degraded answer carries a code naming the unavailable path;
+    * 退回原排序: a degraded answer equals the answer of a twin vault whose
+      setting is `off`, built and called in lock step with the same catalog form;
+    * 不陈旧: after the tombstone is added, and after it is removed, the same
+      process answers byte for byte what a new process answers;
+    * 不泄漏: the tombstoned row is absent from the answer (ids and text) of
+      both processes, and a joint-scored answer has the two-row formula order
+      (the hidden row is not in the statistics).
+
+    Whether a call degrades is recorded, not required: R5-Q3 says the
+    unsupported forms *may* degrade.
+    """
+    cell = f"{form}/{index_state}"
+    env = cjk_env.child_env(cjk_env.fake_home(tmp_path))
+    vault = _build_stats_vault(tmp_path, None, name=f"catalog-{form}")
+    twin = _build_stats_vault(tmp_path, None, name=f"catalog-{form}-off")
+    cjk_vault.set_setting(twin, '"off"')
+    database = tmp_path / f"catalog-{form}-{index_state}.db"
+    twin_database = tmp_path / f"catalog-{form}-{index_state}-off.db"
+    surface.catalog_build(vault, database, env=env)
+    surface.catalog_build(twin, twin_database, env=env)
+    value, write_to = _catalog_form(form, database, tmp_path)
+    twin_value, twin_write_to = _catalog_form(
+        form, twin_database, tmp_path, link_name="catalog-link-off.db"
+    )
+    assert index_state == "built-with-the-catalog", cell
+    assert not surface.notes_index(vault).exists(), f"{cell}: notes 索引不应预先存在"
+
+    pattern: dict[str, str] = {}
+
+    def both(label: str) -> tuple[surface.ToolCall, surface.ToolCall]:
+        monkeypatch.setenv(cjk_env.CATALOG_DB_ENV, value)
+        call = _call(instance)
+        monkeypatch.setenv(cjk_env.CATALOG_DB_ENV, twin_value)
+        off = _call(twin_instance)
+        monkeypatch.setenv(cjk_env.CATALOG_DB_ENV, value)
+        return call, off
+
+    monkeypatch.setenv(cjk_env.CATALOG_HYBRID_ENV, "1")
+    monkeypatch.setenv(cjk_env.CATALOG_DB_ENV, value)
+    instance = _gateway(vault, clearance=CLEARANCE_PUBLIC_SHARED)
+    twin_instance = _gateway(twin, clearance=CLEARANCE_PUBLIC_SHARED)
+
+    first, first_off = both("第一次")
+    pattern["第一次"] = _assert_loud_step(first, first_off, EXPECTED, f"{cell} 第一次")
+    second, second_off = both("第二次")
+    pattern["第二次"] = _assert_loud_step(second, second_off, EXPECTED, f"{cell} 第二次")
+    if pattern["第一次"] == "joint" and pattern["第二次"] == "joint":
+        assert first.text == second.text, f"{cell}: 冷缓存与热缓存的回应不同"
+    fresh_before = _fresh(vault, clearance=CLEARANCE_PUBLIC_SHARED)
+    pattern["新进程-变更前"] = _assert_loud_step(fresh_before, None, EXPECTED, f"{cell} 新进程变更前")
+    assert second.text == fresh_before.text, (
+        f"{cell}: 变更前同进程（第二次）与新进程不一致\n"
+        f"同进程 ids={second.ids} errors={second.errors}\n新进程 ids={fresh_before.ids} errors={fresh_before.errors}"
+    )
+
+    surface.catalog_tombstone(write_to, "mem:st-a", add=True)
+    surface.catalog_tombstone(twin_write_to, "mem:st-a", add=True)
+    after, after_off = both("加 tombstone")
+    fresh_after = _fresh(vault, clearance=CLEARANCE_PUBLIC_SHARED)
+    tomb = cjk_vault.STATS_TOMBSTONED_ORDER
+    pattern["加 tombstone"] = _assert_loud_step(after, after_off, tomb, f"{cell} 加 tombstone 之后")
+    pattern["新进程-加 tombstone"] = _assert_loud_step(fresh_after, None, tomb, f"{cell} 新进程加 tombstone 之后")
+    _assert_no_leak(after, f"{cell} 加 tombstone 之后（同进程）")
+    _assert_no_leak(fresh_after, f"{cell} 加 tombstone 之后（新进程）")
+    assert after.text == fresh_after.text, (
+        f"{cell}: 加 tombstone 后同进程读到了旧准入（陈旧）\n"
+        f"同进程 ids={after.ids} scores={after.scores} errors={after.errors}\n"
+        f"新进程 ids={fresh_after.ids} scores={fresh_after.scores} errors={fresh_after.errors}"
+    )
+
+    surface.catalog_tombstone(write_to, "mem:st-a", add=False)
+    surface.catalog_tombstone(twin_write_to, "mem:st-a", add=False)
+    back, back_off = both("删 tombstone")
+    fresh_back = _fresh(vault, clearance=CLEARANCE_PUBLIC_SHARED)
+    pattern["删 tombstone"] = _assert_loud_step(back, back_off, EXPECTED, f"{cell} 删 tombstone 之后")
+    pattern["新进程-删 tombstone"] = _assert_loud_step(fresh_back, None, EXPECTED, f"{cell} 新进程删 tombstone 之后")
+    assert back.text == fresh_back.text, (
+        f"{cell}: 删 tombstone 后同进程仍与新进程不同（陈旧）\n"
+        f"同进程 ids={back.ids} errors={back.errors}\n新进程 ids={fresh_back.ids} errors={fresh_back.errors}"
+    )
+
+    target = os.environ.get(ADMCACHE_RECORD_ENV)
+    if target:
+        import json
+
+        with open(target, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"cell": cell, "pattern": pattern}, ensure_ascii=False) + "\n")
 
 
 def test_a_catalog_change_invalidates_a_warm_cache(tmp_path: Path, monkeypatch) -> None:

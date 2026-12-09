@@ -13,10 +13,10 @@ compatibility surface only: the native surface answers `tools/list` with 15
 tools and neither of them (the Fleet surface with 27, identical on all three
 refs).  The off-state requirement therefore compares the native
 `memory_search` requests against v0.8.0 and every Fleet request against
-0.8.1 (design「minimax r3 验收 REJECT 的裁定」Q5); the spec's wording
-"原生入口（原生模式的 memory_search、memory_explore、recall）" is raised as a
-QUESTION in the r5 acceptance report, because no ref under test has a native
-`memory_explore` or `recall` to compare.
+0.8.1 (design「minimax r3 验收 REJECT 的裁定」Q5).  The r5 ruling R5-Q1
+narrows the native entry to `memory_search` plus whatever the native mode
+really exposes; `test_off_v080.py::test_the_native_scope_is_what_the_native_entry_exposes`
+pins that scope against `tools/list` of the ref under test.
 """
 
 from __future__ import annotations
