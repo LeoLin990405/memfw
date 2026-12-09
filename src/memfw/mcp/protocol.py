@@ -11,11 +11,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from memfw.core.vault_yaml import VaultYamlReadError
 from memfw.mcp.base import GatewayBase
 from memfw.mcp.schema import INSTRUCTIONS, PROTOCOL, RESOURCES, SERVER_INFO, TOOLS
 from memfw.mcp.tools_context import ResourceQueryError
 from memfw.runtime.recall_adapters import RecallAdapterError, public_config_token
+from memfw.runtime.vault_yaml import VaultYamlReadError
 
 _CONCEPT_ERROR = "alias expansion skipped: a concept file is invalid"
 _INTERNAL_ERROR = "internal error (details in server log)"
