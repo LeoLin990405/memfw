@@ -628,10 +628,18 @@ stay byte-for-byte those of 0.8.1, except:
   - With a clearance set, the CLI reads every neighbour of the memory before
     `--limit` (no cap), so time grows with the neighbour count (about 11 s for
     2,000 neighbours, against 2.4 s for MCP and 3.2 s without a clearance).
+    A withheld memory and an id that does not exist both read as
+    `Memory not found`, but in-process the first takes longer (median about
+    4.3 ms against 1.3 ms); one CLI call's start-up (about 3.4 s) hides the
+    difference, and native MCP has the same order (audit M-4n).
   - Without a clearance, a damaged or locked derived projection still ends
     with exit 1 and a Python traceback that names source paths (as in 0.8.1;
     the closed state must stay byte-identical). One error mapping for the
     three entries is planned in the same follow-up.
+  - On that same path (no clearance, damaged or locked derived projection) the
+    traceback's `cli.py` frame line numbers differ from 0.8.1 (they move with
+    any change to `cli.py`); the behaviour is the same. A byte-for-byte
+    comparison of that output must normalise line numbers (audit M-9).
   - A stored `score` of NaN or ±Infinity prints as `NaN` / `Infinity`, which is
     not standard JSON.
 - Status overview (`add-status-overview`, `memfw status --full`, opt-in):
