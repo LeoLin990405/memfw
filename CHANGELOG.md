@@ -802,6 +802,11 @@ On by default (fixes; rollback in brackets, details under Upgrade Notes):
     whole-table re-aggregation and fails it, holding the writer lock for
     seconds, until a session changes. Both need hand edits (review #5 M1,
     M2).
+  - On Python 3.11, the QMD adapter resolves `MEMFW_CATALOG_DB` outside its
+    error handling, so a catalog symlink loop raises `RuntimeError` there
+    instead of its `cannot read catalog tombstones` error (memfw's own catalog
+    readers fail closed since this release). To be fixed in 0.8.3 (review #5
+    nit).
 - Derived-store cascade on delete (`fix-delete-derived-cascade`, gap G3; `delete.cascade_derived`, on by default):
   - Two vaults that record the same related file path share it: a delete in one vault also
     removes the other vault's projection rows with the same memory id (derived, rebuildable).
