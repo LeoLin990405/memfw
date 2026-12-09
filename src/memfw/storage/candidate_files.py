@@ -129,10 +129,14 @@ def parse_candidate_bytes(path: Path | str, raw_bytes: bytes) -> Candidate:
     expired = not applied and (
         frontmatter.get("expired") is True or frontmatter.get("lifecycle") == "expired"
     )
+    target_deleted = frontmatter.get("target_deleted")
     if applied:
         status = "applied"
     elif expired:
         status = "expired"
+    elif isinstance(target_deleted, list) and target_deleted:
+        # Marked by the delete cascade: the memory it references was deleted.
+        status = "target-deleted"
     else:
         status = "pending"
     return Candidate(

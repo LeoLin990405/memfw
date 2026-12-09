@@ -650,9 +650,21 @@ order and scores are unchanged). An empty answer says which kind of empty it is
   with `mcp.attachments: true`.
 - **Forgetting is a request, then a check.** `memfw-http/3` `POST /forget` only stages a
   request for a person; hidden and missing targets answer the same 404, also on replay after
-  deletion. `memfw forget residue ID` checks, read-only, that a forgotten memory is gone from
-  the FTS index and the related, corroboration, usage and (optionally) entity projections, and names the
-  rebuild for each store that still has it.
+  deletion. A hard delete (`memfw delete --apply`, `forget run --action hard --apply`, an
+  approved delete proposal via `approve-proposal` or `review`) also removes the memory from
+  the related projection (with its vectors), the catalog (including its `meta` input row), the
+  bm25s adapter's builds and the corroboration and usage projections, and marks pending
+  Markdown and JSON candidates that reference it `target-deleted` (vault switch `delete:
+  {cascade_derived: false}` turns this off; a step that fails prints one stderr line, and
+  `memfw recover` replays the cascade after an interrupted delete). `memfw forget residue ID`
+  checks, read-only, that a forgotten memory is gone from the FTS index, those projections,
+  the staged candidates and (optionally) the entity projection, a handoff directory
+  (`--handoff-dir`) and OKF exports (`--okf-export`), and names the remedy for each store that
+  still has it; a store it cannot inspect (a directory it may not search, a symlink where a
+  store belongs, an unreadable registry) is `unverified` with a fixed `reason`
+  (`permission_denied`, `os_error`, `parse_error`; one stderr line names them, no path),
+  never clean; a conversation worker state
+  (`--worker-state`) whose summaries mention it is reported as `retained`, not residue.
 - **Human gate.** `permissions: propose_then_confirm` is the vault default: agents propose, a
   person applies (`candidate-apply`, `update`, `supersede`).
 - **Fail closed.** Under the `strict` policy, privacy (`privacy:`, `sensitivity:`) and

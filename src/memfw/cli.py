@@ -8,7 +8,8 @@ import json
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from copy import copy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -237,6 +238,7 @@ def catalog_build(
         if value is not None:
             arguments.extend((name, str(value)))
     _catalog_run(arguments)
+    _register_derived(vault, "catalog", database, vault / "catalog.sqlite3")
 
 
 @catalog_app.command("status")
@@ -1601,6 +1603,9 @@ def memory_related_build(
     repository = _repo(root)
     index = RelatedIndex(related_db)
     count = index.rebuild_memory(repository)
+    _register_derived(
+        repository.root, "related", related_db, repository.root / ".memfw-related.sqlite"
+    )
     semantic = 0
     if endpoint:
         embedder = HttpEmbeddingProvider(
@@ -1610,7 +1615,14 @@ def memory_related_build(
             **catalog_embedding_options(switch="MEMFW_CATALOG_EMBEDDER_RELATED"),
         )
         admit = _semantic_admit(embedder, allow_remote, repository=repository)
-        semantic = index.build_semantic(embedder, admit=admit, allow_remote=admit is None)
+        from .storage.cascade import cascade_enabled_for_root
+
+        semantic = index.build_semantic(
+            embedder,
+            admit=admit,
+            allow_remote=admit is None,
+            record_owners=cascade_enabled_for_root(repository.root),
+        )
     typer.echo(
         json.dumps(
             {"related_db": str(related_db), "edges": count, "semantic_edges": semantic},
@@ -1752,21 +1764,22 @@ def review(
         if not isinstance(parsed, dict) or not all(isinstance(key, str) for key in parsed):
             raise typer.BadParameter("--edited-output must be a JSON object")
         output = parsed
-    try:
-        result = run_review(
-            root,
-            approve_all=approve_all,
-            filter_type=filter_type,
-            dry_run=dry_run,
-            proposal_id=proposal_id,
-            decision=decision,
-            payload_hash=payload_hash,
-            edited_output=output,
-            apply=apply_proposal,
-        )
-    except IntegrityError as exc:
-        raise typer.BadParameter(str(exc)) from exc
-    typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
+    with _delete_cascade_warning():
+        try:
+            result = run_review(
+                root,
+                approve_all=approve_all,
+                filter_type=filter_type,
+                dry_run=dry_run,
+                proposal_id=proposal_id,
+                decision=decision,
+                payload_hash=payload_hash,
+                edited_output=output,
+                apply=apply_proposal,
+            )
+        except IntegrityError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
 
 
 def _json_option(raw: str | None, option: str) -> Any:
@@ -2395,10 +2408,49 @@ def delete(
                 )
             )
             return
-        repository.delete(memory_id)
+        with _delete_cascade_warning():
+            repository.delete(memory_id)
+            typer.echo(f"Deleted {memory_id}; rollback is unavailable")
     except MemfwError as exc:
         raise typer.BadParameter(str(exc)) from exc
-    typer.echo(f"Deleted {memory_id}; rollback is unavailable")
+
+
+@contextmanager
+def _delete_cascade_warning() -> Iterator[None]:
+    """Collect the delete-cascade failures of this command; print one stderr line at the end.
+
+    The line names stores only (no paths, no text) and points to
+    ``memfw forget residue``. It is printed even when the command fails after
+    a delete was committed.
+    """
+
+    from .storage.cascade import collect_failures, failure_warning
+
+    with collect_failures() as failed:
+        try:
+            yield
+        finally:
+            message = failure_warning(failed)
+            if message is not None:
+                typer.echo(message, err=True)
+
+
+def _register_derived(root: Path, kind: str, store: Path, default: Path) -> None:
+    """Record a related/catalog file written outside its default place (cascade switch on)."""
+
+    from .storage.cascade import cascade_enabled_for_root, register_derived_store_notice
+
+    try:
+        if store.expanduser().absolute() == default.expanduser().absolute():
+            return
+    except OSError:
+        pass
+    if cascade_enabled_for_root(root):
+        # A registry that could not be read is kept aside, never overwritten;
+        # the notice is one stderr line without paths.
+        _written, notice = register_derived_store_notice(root, kind, store)
+        if notice is not None:
+            typer.echo(notice, err=True)
 
 
 @app.command()
@@ -2554,8 +2606,9 @@ def recover(
     if dry_run:
         typer.echo(json.dumps({"pending": repository.pending_path.exists(), "writes": False}))
         return
-    changed = repository.recover_pending()
-    typer.echo(json.dumps({"reconciled_memory_ids": changed}, ensure_ascii=False))
+    with _delete_cascade_warning():
+        changed = repository.recover_pending()
+        typer.echo(json.dumps({"reconciled_memory_ids": changed}, ensure_ascii=False))
 
 
 @log_app.command("replay")
@@ -2972,19 +3025,20 @@ def approve_proposal(
             repository.check_proposal_approval(proposal_id, data)
             typer.echo(json.dumps({"proposal_id": proposal_id, "payload_valid": True}))
             return
-        result = repository.decide_proposal(proposal_id, payload=data)
+        with _delete_cascade_warning():
+            result = repository.decide_proposal(proposal_id, payload=data)
+            typer.echo(
+                json.dumps(
+                    {
+                        "approved": proposal_id,
+                        "memory_id": data.get("memory_id"),
+                        "deleted": result is None,
+                    },
+                    ensure_ascii=False,
+                )
+            )
     except (ValueError, MemfwError) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    typer.echo(
-        json.dumps(
-            {
-                "approved": proposal_id,
-                "memory_id": data.get("memory_id"),
-                "deleted": result is None,
-            },
-            ensure_ascii=False,
-        )
-    )
 
 
 @budget_app.command("show")
@@ -3118,20 +3172,21 @@ def forget_run(
     """Plan policy-driven forgetting; applying soft or hard action is explicit."""
     repository = _repo(root)
     action = {"cold": "soft", "delete": "hard"}.get(action, action)
-    try:
-        result = run_forget(
-            repository,
-            policy,
-            _limits(repository),
-            now=repository._now(),
-            scope=scope,
-            action=action,
-            dry_run=dry_run,
-            actor="human",
-        )
-    except (IntegrityError, ValueError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
-    typer.echo(json.dumps(result.as_dict(), ensure_ascii=False, sort_keys=True, indent=2))
+    with _delete_cascade_warning():
+        try:
+            result = run_forget(
+                repository,
+                policy,
+                _limits(repository),
+                now=repository._now(),
+                scope=scope,
+                action=action,
+                dry_run=dry_run,
+                actor="human",
+            )
+        except (IntegrityError, ValueError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        typer.echo(json.dumps(result.as_dict(), ensure_ascii=False, sort_keys=True, indent=2))
 
 
 @forget_app.command("residue")
@@ -3160,6 +3215,20 @@ def forget_residue(
     qmd_manifest: Annotated[
         Path | None, typer.Option("--qmd-manifest", help="QMD manifest JSON to check")
     ] = None,
+    worker_state: Annotated[
+        Path | None,
+        typer.Option(
+            "--worker-state",
+            help="Conversation worker state to check for summaries naming the memory (retained)",
+        ),
+    ] = None,
+    handoff_dir: Annotated[
+        Path | None, typer.Option("--handoff-dir", help="Handoff pack directory to check")
+    ] = None,
+    okf_export: Annotated[
+        list[Path] | None,
+        typer.Option("--okf-export", help="OKF export directory to check (repeatable)"),
+    ] = None,
 ) -> None:
     """Check that a forgotten memory left nothing in the index or projections.
 
@@ -3168,21 +3237,31 @@ def forget_residue(
     3 when the memory is still live.
     """
     from .curation.residue import projection_residue
+    from .storage.derived_read import collect_unverified, unverified_warning
 
-    try:
-        report = projection_residue(
-            root,
-            memory_id,
-            related_db=related_db,
-            entities_db=entities_db,
-            catalog_db=catalog_db,
-            bm25s_manifest=bm25s_manifest,
-            qdrant_manifest=qdrant_manifest,
-            qmd_manifest=qmd_manifest,
-        )
-    except (MemfwError, ValueError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
+    with collect_unverified() as unverified:
+        try:
+            report = projection_residue(
+                root,
+                memory_id,
+                related_db=related_db,
+                entities_db=entities_db,
+                catalog_db=catalog_db,
+                bm25s_manifest=bm25s_manifest,
+                qdrant_manifest=qdrant_manifest,
+                qmd_manifest=qmd_manifest,
+                worker_state=worker_state,
+                handoff_dir=handoff_dir,
+                okf_exports=tuple(okf_export or ()),
+            )
+        except (MemfwError, ValueError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
+    # Cascade switch on only: one stderr line naming the stores (and reason
+    # codes) whose reads failed; never a path or a traceback.
+    warning = unverified_warning(unverified)
+    if warning is not None:
+        typer.echo(warning, err=True)
     if report["clean"] is None:
         # Not 2: typer uses 2 for usage errors (BadParameter).
         raise typer.Exit(code=3)

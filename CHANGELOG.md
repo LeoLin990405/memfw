@@ -182,6 +182,35 @@ stay byte-for-byte those of 0.8.1, except:
   to `release/0.8.1`. See
   `packages/adapters/memfw-adapter-notebook-catalog/README.md` for the full
   `notebooks` degraded-code table.
+- The cascade is on by default. `delete: {cascade_derived: false}` in `vault.yaml` restores
+  the 0.8.1 delete and residue behaviour (derived stores then keep deleted memories until
+  rebuilt); only the boolean `false` turns it off. It does not undo earlier cascades: stores
+  already cleaned and candidates already marked stay so, and `forget residue --help` still
+  lists the three new options, which are refused (exit 2) while the switch is off.
+- Deleting from a large related projection or catalog rewrites the file (`VACUUM`). A related
+  file with vectors but no `memfw_vector_owners` table (built before this release, with the
+  switch off, or by `memfw notes related-build`) is removed on the next delete of one of its
+  memories, and `forget residue` counts its vectors as possible residue for a deleted memory;
+  remove the file and rebuild it with `memfw memory-related-build --embedding-url`.
+- One candidate file that cannot be scanned makes every `forget residue` report `candidates`
+  as unreadable residue until the file is fixed or removed.
+- Vault key (switch on only): for a vault path already in its stored spelling the key is
+  unchanged. A vault that was used through another letter case (for example `cd vault` then
+  `-r .` in a shell that kept another case, or a path typed in another case) on a
+  case-insensitive volume now keys its projections, bm25s builds and registry under the
+  stored spelling. What an earlier release wrote under the other spelling's key is no longer
+  read by recall, usage or the write gate (usage history and `write-gate/<key>/shadow.jsonl`
+  stay behind under the old key; they are not rebuilt). A delete still finds it: corroboration
+  is cleaned; usage, bm25s and registered related/catalog files that list the memory are
+  reported (stderr line, `origin: "other_key"` in `forget residue`) and must be removed or
+  rebuilt by hand. Rebuild the projections, then remove the old-key files.
+- Candidates marked for another memory (`target_deleted` without this id) now count as
+  pending for this memory and are marked again (the id is appended to `target_deleted`).
+- Not cascaded, only checked: conversation summaries, handoff packs, OKF export directories,
+  Qdrant and QMD (external), a bm25s index built with a custom `--data-dir`, a catalog built
+  directly with `memfw-catalog` outside `memfw catalog build`, JSON candidate packs without a
+  `status` (such as `_candidates/consolidate/*.json`) and Markdown candidates without YAML
+  frontmatter (such as the reference ingestor's HTML-comment header): those stay residue.
 
 ### Fixed
 
@@ -250,6 +279,107 @@ stay byte-for-byte those of 0.8.1, except:
   (`sessions_version` is `1` and `sessions_write_gen` exists); with any other
   meta it re-aggregates nothing, the table stays `stale` and `sessions
   status` reports `repair: rebuild`.
+- A hard delete now carries into the local derived stores (gap G3, derived-store cascade):
+  after the DELETE event is committed, the memory's rows are removed from the related
+  projection (items, edges and the memory's own sqlite-vec vector; the file is vacuumed, or
+  removed when it is not provable which vector is the memory's), the catalog (`objects`,
+  `links`, `legacy_ids` and the memory's `input:mem:<id>` row in `meta`; vacuumed), the
+  corroboration and usage projections, and every bm25s build of the vault's default index
+  that lists it. Pending candidates that reference it
+  are marked `status: target-deleted` (`target_deleted: [id]`): Markdown candidates (body and
+  `content_hash` unchanged) and JSON candidate records with a `status` field, as the staging
+  port writes them for wikigen and other ingestors (`content_sha256` unchanged). A failing step
+  never undoes the delete; `memfw delete`, `forget run`, `approve-proposal`, `review`,
+  `curation review` and `memfw recover` print one stderr line naming the stores and pointing
+  to `memfw forget residue`. `memfw recover` replays the cascade for a committed delete that
+  an interrupted command did not finish (a direct delete, an approved proposal, a budget run).
+  `memfw memory-related-build --embedding-url` records which item each vector was embedded
+  for (table `memfw_vector_owners`, ids and vector digests only), so a later rebuild without
+  embeddings, which renumbers the items, no longer makes a delete remove the wrong vector.
+  `memfw memory-related-build --related-db` and `memfw catalog build --db` record a
+  non-default file in `<cache root>/derived/<vault key>.json` (cache root
+  `~/.local/share/memfw`, or `MEMFW_CACHE_DIR`) so the cascade and the residue check find it.
+- `memfw forget residue` also checks the default and recorded related and catalog files
+  (including vectors recorded for the memory or recorded for no item, the catalog's `meta`
+  input row and `legacy_ids`), the vault's bm25s builds (an index directory that cannot be
+  listed is `unreadable` residue) and the staged candidates (Markdown and JSON alike: pending unless
+  settled by an explicit `approved`, `rejected`, `quarantined`, `applied`, `expired` or
+  `deployed` status; `mem:<id>` inside any JSON string counts as a reference; a file that
+  cannot be scanned within bounds counts as `unreadable`), and takes `--worker-state`
+  (summaries are reported as retained), `--handoff-dir` and `--okf-export` (repeatable).
+- Fail closed when a derived store cannot be inspected. With the switch on, every file-system
+  read of the cascade and of `forget residue` goes through one helper that maps each failure
+  to a fixed `reason`: `permission_denied` (a permission error, on the file or a directory on
+  the way), `os_error` (a symlink or a non-regular file where a store or registry belongs,
+  any other OS error) or `parse_error` (bytes that are not what the writer writes: not JSON,
+  not SQLite, a value of the wrong type, a NUL byte in a recorded path). A default or
+  recorded related or catalog location that fails, and a
+  `<cache root>/derived/<vault key>.json` registry that fails, fail the cascade step (the one
+  stderr line names the store) and are reported by `forget residue` as
+  `error: "unverified"` with that `reason`; explicit paths (`--related-db`, `--catalog-db`,
+  `--entities-db`, `--*-manifest`, `--worker-state`, `--handoff-dir`, `--okf-export`, also
+  when a parent directory cannot be searched) and content that cannot be read keep
+  `error: "unreadable"` and carry the `reason` too. `forget residue` prints one stderr line
+  naming the stores and reasons (no path, no traceback); stdout stays JSON, exit 1; alike on
+  Python 3.11 and 3.14. A default `.memfw-related.sqlite` or `catalog.sqlite3` that is a
+  symlink is not followed and not cleaned (`os_error`), unless it points at a file the
+  registry also records (that file is cleaned under its own path). A missing file (`ENOENT`)
+  is still "no file".
+- A registry that cannot be read is never overwritten: the next `memory-related-build` or
+  `catalog build` that registers a store renames it to `<registry>.corrupt-<UTC time>`, starts
+  a new one and prints one stderr line (reason and file name, no path). The cascade and
+  `forget residue` keep reading the kept file: until it reads again (repaired) or is removed,
+  `related` and `catalog` stay `unverified`. A `stores.<kind>` that is not a list, or an entry
+  that is not a non-empty absolute normalised path, is `parse_error` (a missing kind is
+  "nothing registered").
+- A bm25s build that cannot be removed no longer stops the cascade from removing the other
+  builds (the step still fails).
+- Candidate status: the writer's top-level `status` decides; `metadata.status` is read only
+  when there is no top-level `status`, and a disagreement between the two counts as pending
+  (Markdown and JSON alike). A candidate counts as marked only when its `target_deleted` list
+  names the deleted memory. `mem:<id>` inside a Markdown frontmatter string (a title, a
+  comma-separated list, `{ref: "mem:<id>#L3"}`) counts as a reference.
+- `forget residue` reports `.tmp-*` directories a killed bm25s build left in the vault's index
+  directory (residue when their `docs.json` lists the memory or is missing or unreadable;
+  the remedy gives the steps: make sure no bm25s build is running, delete the directory named in
+  `detail` (its name, vault key and age), rebuild and run the check again); neither the cascade
+  nor the check removes them. A `.tmp-*` directory under another vault key is reported the same
+  way (`detail: "vault key <key>, bm25s temporary directory <name>"`, same steps, not "make it
+  readable").
+- With the cascade switch on (`delete.cascade_derived`, the default), the vault key
+  (`~/.local/share/memfw/<kind>/<key>.sqlite3`, the bm25s adapter's index directory, the
+  derived-store registry, the `vault_path` a projection records) is computed from the vault
+  path in the file system's stored letter case (macOS `F_GETPATH`; on other systems the resolved
+  path, as before), in memfw and in `memfw-adapter-bm25s` alike, so a vault named in another
+  letter case, or another Unicode normalisation (NFC/NFD), on a case-insensitive volume (APFS,
+  HFS+) is the same vault. With the switch off every key is the earlier one (the resolved path
+  as spelled), byte for byte. With the switch on the cascade and `forget residue` also look
+  under the key of the spelling used now and, for a forgotten memory, at every other key's
+  corroboration and usage files, bm25s builds and registered related/catalog files: one that
+  records this vault's path (corroboration) is cleaned; one that cannot be told apart from
+  another vault's (usage, bm25s, registered files carry no vault path) is never changed, but
+  when it lists the memory the delete's stderr line names its store and `forget residue`
+  reports it as residue with `origin: "other_key"`, `detail: "vault key <key>"` and a remedy.
+  Every read of that scan goes through the same helper: a store, directory or registry under
+  another key that cannot be read (a file or directory without permission, a registry that is
+  not JSON, a corroboration file that lists the memory but whose recorded vault path cannot be
+  read, a symlink where a store belongs) fails the step and is reported with
+  `origin: "other_key"`, `error: "unverified"`, its `reason` and a remedy; it is never skipped
+  and never changed. A related or catalog file another key's registry names that is no longer
+  there (`ENOENT`, `ENOTDIR`) is no store, as for this vault's own key: it is not reported.
+  Registries of another key kept aside as `<key>.json.corrupt-*` are read like that key's
+  registry (`detail: "vault key <key>, registry backup <file name>"` when one cannot be read).
+- A recorded-store registry kept aside as `<registry>.corrupt-*` that cannot be read is named
+  in `forget residue` (`detail: "registry backup <file name>"`) with a remedy that says what to
+  do with it (repair it and run the check again, or remove it once none of the stores it lists
+  holds the memory) instead of `memfw memory-related-build`. Two registries kept aside in the
+  same instant get distinct names (`-1`, `-2`, ...) instead of the second replacing the first.
+- `forget residue --related-db '~nosuchuser/x'` (or `--catalog-db`) reports the option
+  `unreadable` with `reason: "os_error"` and one stderr line instead of a traceback. With the
+  switch on, a closed memory whose index state cannot be read carries the read's `reason`.
+- Candidate files are treated as untrusted: a file under `_candidates/` larger than 4 MiB, a
+  YAML cycle, alias bomb or merge key (`<<`), or deeply nested JSON is reported as unreadable
+  instead of hanging a delete or crashing `forget residue`.
 
 ### Not included
 
@@ -483,6 +613,114 @@ stay byte-for-byte those of 0.8.1, except:
     replaced under the same name (only trigger names and their table are
     checked). Both need someone editing the store by hand; `rebuild` repairs
     them.
+- Derived-store cascade on delete (`fix-delete-derived-cascade`, gap G3; `delete.cascade_derived`, on by default):
+  - Two vaults that record the same related file path share it: a delete in one vault also
+    removes the other vault's projection rows with the same memory id (derived, rebuildable).
+  - Marking a candidate can race with a writer that rewrites it at the same moment (the window
+    is narrowed by re-reading before the atomic replace, as `candidates-expire` does).
+  - A JSON record with a `status` is marked as a whole: a claims batch that cites the deleted
+    memory in one of its items is marked `target-deleted` entirely.
+  - A candidate file just under the 4 MiB scan limit can take tens of seconds to parse before it
+    is reported unreadable, and there is no limit on the number of such files.
+  - The bm25s adapter never reclaims a `.tmp-*` directory a killed build left, so `forget
+    residue` keeps reporting it (for this vault, and for every vault on the machine when it is
+    under another vault's key) until it is removed by hand: first make sure no bm25s build is
+    running, then delete it (an interrupted build is never read).
+  - With the switch on, a `.memfw-related.sqlite` or `catalog.sqlite3` in the vault that is a
+    symlink to an unrecorded store keeps the delete step failed and `forget residue` unverified
+    until the link is replaced by the file or the target is recorded by a build.
+  - A delete with a file in the vault that cannot be read fails before the commit with a Python
+    traceback that shows paths (seen on Python 3.11; `storage/transactions.py`, outside this
+    change; to be fixed in 0.8.3). Nothing is deleted.
+  - `forget residue` with the switch on and a vault named in another letter case lists the
+    corroboration and usage checks twice (canonical key and the key of that spelling).
+  - Spec and implementation still differ on details the spec maintainer will settle: a
+    candidate counts as marked whenever `target_deleted` names the id, whatever the top-level
+    status; Markdown `applied: true` and expiry settle a candidate before its `status`; the
+    catalog is `VACUUM`-ed only when rows were removed; a concurrent rewrite of a candidate is
+    detected by comparing its bytes; the corroboration and usage checks of a projection whose
+    directory cannot be used are `unverified` without `origin`.
+  - Not covered by tests yet: the one stderr line of `forget run`, `approve-proposal`, `review`
+    and `curation review` (they share the CLI wrapper `delete` uses).
+  - The vector owner rows trust the related file: an owner row edited by hand to name another
+    memory (digest unchanged) makes a delete keep the original memory's vector. A closed
+    (superseded) memory's vector is not counted by `forget residue` after a lexical rebuild.
+  - Candidate scan scope: only lower-case `.md` and `.json` files are read; files whose name
+    starts with `.` are skipped while directories whose name starts with `.` are walked; other
+    extensions (`.MD`, `.yaml`, `.jsonl`) are not read. No memfw writer produces those.
+  - Vault key upgrade path (switch on): usage rows, bm25s builds and registered related/catalog
+    files that an earlier release wrote under the key of another spelling of this vault carry
+    no vault path, so a delete cannot prove they are this vault's: it leaves them unchanged and
+    fails the step, and `forget residue` reports each one that lists the memory (`other_key`)
+    until it is removed by hand (steps below). An unmounted volume holding a recorded store
+    reads as "no file" (`ENOENT`), not `unverified`.
+  - `other_key` reports are broader than "this vault under another spelling": any other vault on
+    the machine whose corroboration, usage, bm25s or recorded stores list a memory with the same
+    id keeps this vault's `forget residue` not clean (a `cp -R` copy of the vault, or an
+    independent vault given the same `--id`), even a vault that never had the memory (state
+    `absent`). `detail` gives only the key hash, not which vault it is, and the remedy tells to
+    delete the memory "there" without a way to look it up; confirm which vault owns the key
+    first (see the cleanup steps). Any store under another key that cannot be read (another
+    vault's file left without permission, say) keeps every deleted memory of this vault
+    `unverified` until it is readable again. Failing closed was chosen over reporting clean.
+  - Removing a `.corrupt-*` registry backup stops the stores it listed from being checked: if one
+    of them still holds the memory, `forget residue` then reports clean. Check (or rebuild) the
+    stores the backup lists before removing it; the build's stderr line says so.
+  - A registry that cannot be written (not unreadable: for example a file made immutable with
+    `chflags uchg`, or a directory that cannot be locked) makes `memory-related-build --related-db`
+    and `catalog build --db` skip recording the store silently (debug log only); later deletes do
+    not clean that store and `forget residue` does not check it unless named with an option.
+  - A `vault.yaml` that cannot be read or parsed turns the switch on (fail closed). For a vault
+    named in another letter case that then differs from 0.8.2 builds before this change: the
+    registry file name and the extra corroboration and usage checks follow the canonical key.
+    The delete itself stops on the configuration error and nothing is deleted.
+  - `forget residue` options that name a file or directory (`--related-db`, `--catalog-db`,
+    `--entities-db`, the manifests, `--worker-state`, `--handoff-dir`, `--okf-export`) are checked
+    by Click (`readable=True`) before the command runs: one that exists without read permission
+    exits 2 with Click's multi-line usage error, which echoes the path, and stdout is not JSON.
+    It fails closed (no clean report); unchanged since before this change.
+  - In tests, `tests/real_home_guard` refuses reads of the real home: a test that runs
+    `forget residue` for a forgotten memory without its own `HOME`, on a machine whose real
+    `~/.local/share/memfw` has projection, registry or bm25s directories, now sees those as
+    `other_key` `unverified` (the scan used to skip what it could not read). The repository's own
+    tests of `forget residue` set their own `HOME`; the acceptance case
+    `catalog/test_admit_everywhere.py::test_forget_residue_reports_the_documented_exit_codes`
+    does not, so run the acceptance suites with an isolated `HOME`, as `inbox/bin/full-run.py`
+    and CI do.
+  - Only the CLI entry points print the stderr line; deletes through MCP, HTTP or budget
+    enforcement outside the CLI cascade the same way but report a failed step only in the
+    debug log (run `memfw forget residue <id>` to check).
+
+#### Cleaning up `other_key` stores by hand
+
+The cascade never changes a store under another key that it cannot prove is this vault's
+(only corroboration records the vault path). For each check that `memfw forget residue <id>
+-r <vault>` reports with `origin: "other_key"`:
+
+1. Find out whose key it is. `detail` is `vault key <key>`, 24 hex digits: the first 24 hex
+   digits of the SHA-256 of a vault path as it was spelled, resolved. For an old spelling of
+   this vault: `python3 -c 'import hashlib,os,sys; print(hashlib.sha256(os.path.realpath(sys.argv[1]).encode()).hexdigest()[:24])' /path/as/SPELLED`.
+   If it matches none of this vault's spellings, it is another vault's: delete the memory in
+   that vault (or leave it, accepting the report) and do not touch its files.
+2. When it is this vault's old key (paths below under the cache root `~/.local/share/memfw`, or
+   `MEMFW_CACHE_DIR`):
+   - `usage`: `usage/<key>.sqlite3` holds signals only; remove the file.
+   - `corroboration` (reported only when it could not be read): make it readable and run the
+     check again, or remove `corroboration/<key>.sqlite3` and run `memfw corroboration rebuild`.
+   - `bm25s`: remove `~/.local/share/memfw/adapters/bm25s/<key>/` (always under the home
+     directory) and run `memfw-adapter-bm25s --vault <vault> build`.
+   - `related` / `catalog`: the files are listed in `derived/<key>.json`. Rebuild each with
+     `memfw memory-related-build -r <vault> --related-db <file>` or `memfw catalog build --root
+     <vault> --db <file>` (this records it under the current key), then remove
+     `derived/<key>.json`. If that registry is the one reported `unverified`, open it first:
+     it lists the files to rebuild.
+3. For `error: "unverified"` the store could not be read: fix the permission (or replace the
+   symlink with the file) first, then run the check again; it then reports what the store
+   holds. A `bm25s` check whose `detail` ends in `bm25s temporary directory .tmp-<...>` is a
+   build that was interrupted, whichever vault it belongs to: make sure no bm25s build is
+   running on this machine (no `memfw` or `memfw-adapter-bm25s` build or index process), then
+   delete `~/.local/share/memfw/adapters/bm25s/<key>/.tmp-<...>/`; nothing reads it.
+4. Run `memfw forget residue <id> -r <vault>` again until it is clean.
 
 ## [0.8.1] — 2026-12-03
 

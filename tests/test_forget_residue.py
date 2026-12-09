@@ -111,6 +111,15 @@ def test_live_memory_is_not_forgotten(tmp_path: Path, home: Path) -> None:
 
 def test_hard_delete_leaves_projections_until_they_are_rebuilt(tmp_path: Path, home: Path) -> None:
     repository = _vault(tmp_path)
+    # fix-delete-derived-cascade: with the cascade on (default) the delete
+    # itself cleans these projections (tests/test_delete_cascade.py). This
+    # test keeps checking that residue detects leftovers, so it turns the
+    # cascade off, which restores the earlier behaviour.
+    repository.config_path.write_text(
+        repository.config_path.read_text(encoding="utf-8")
+        + "delete:\n  cascade_derived: false\n",
+        encoding="utf-8",
+    )
     related = _related(repository)
     _corroboration(repository, "mem-b")
     usage = _usage(repository, home, "mem-b")

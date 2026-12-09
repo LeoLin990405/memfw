@@ -4,8 +4,9 @@ The index is a disposable projection **outside the vault**, in memfw's local
 data directory and keyed by the vault the same way the usage store is
 (``memfw.usage``): ``~/.local/share/memfw/adapters/bm25s/<key>/``, where
 ``<key>`` is the first 24 hex digits of the sha256 of the vault's resolved
-path. Directories are 0700, every file 0600; a symlinked
-directory is refused. Deleting it loses nothing: the next search rebuilds it.
+path in the file system's stored letter case (:func:`canonical_path`).
+Directories are 0700, every file 0600; a symlinked directory is refused.
+Deleting it loses nothing: the next search rebuilds it.
 
 What it holds, per build ``idx-<fingerprint>/``:
 
@@ -58,6 +59,7 @@ from ._ports import (
     legacy_default_from_config,
     memory_ids,
     read_adapter_vault_config,
+    read_document,
     verify_searchable_accounting,
 )
 
@@ -109,11 +111,75 @@ def hashed(tokens: Iterable[str]) -> list[str]:
 # --- vault reading ----------------------------------------------------------
 
 
-def vault_key(root: Path | str) -> str:
-    """The first 24 hex digits of sha256 of the vault's resolved path (``memfw.usage``)."""
+def canonical_path(root: Path | str) -> str:
+    """The vault's resolved path in the file system's stored letter case.
+
+    The same rule as ``memfw.core.local_data.canonical_path`` (kept here so
+    the adapter does not import memfw core): on a case-insensitive volume
+    (macOS ``fcntl.F_GETPATH``) the stored spelling replaces the resolved
+    path when the two differ by letter case or Unicode normalisation only;
+    otherwise the resolved path is kept, so a canonical path keeps its key.
+    """
 
     resolved = str(Path(root).expanduser().resolve())
-    return hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:24]
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - not POSIX
+        return resolved
+    getpath = getattr(fcntl, "F_GETPATH", None)
+    if getpath is None:
+        return resolved
+    try:
+        descriptor = os.open(resolved, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        try:
+            raw = fcntl.fcntl(descriptor, getpath, bytes(1024))
+        finally:
+            os.close(descriptor)
+    except (OSError, ValueError):
+        return resolved
+    stored = os.fsdecode(raw.split(b"\0", 1)[0])
+
+    def fold(text: str) -> str:
+        return unicodedata.normalize("NFC", text).casefold()
+
+    if stored != resolved and fold(stored) == fold(resolved):
+        return stored
+    return resolved
+
+
+def canonical_keys(root: Path | str) -> bool:
+    """Whether this vault's key uses :func:`canonical_path` (as ``memfw.core.local_data``).
+
+    Only while the vault's ``delete.cascade_derived`` switch is on (default
+    on; only the boolean ``false`` turns it off; a config that cannot be
+    read leaves it on). With the switch off the key is the baseline one: the
+    resolved path as the caller spelled it.
+    """
+
+    import yaml
+
+    try:
+        snapshot = read_document(Path(root).expanduser().resolve(), yaml)
+    except Exception:  # noqa: BLE001 - fail closed: the switch stays on
+        return True
+    if snapshot.error_code or not isinstance(snapshot.config, dict):
+        return True
+    section = snapshot.config.get("delete")
+    return not (isinstance(section, dict) and section.get("cascade_derived") is False)
+
+
+def vault_key(root: Path | str) -> str:
+    """The first 24 hex digits of sha256 of the vault's path (``memfw.usage``).
+
+    The canonical path (:func:`canonical_path`) with the delete-cascade switch
+    on, the resolved path as spelled with it off (:func:`canonical_keys`).
+    """
+
+    if canonical_keys(root):
+        path = canonical_path(root)
+    else:
+        path = str(Path(root).expanduser().resolve())
+    return hashlib.sha256(path.encode("utf-8")).hexdigest()[:24]
 
 
 def read_vault_config(vault: Path) -> AdapterVaultConfig:
