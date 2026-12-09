@@ -297,3 +297,32 @@ def test_the_contract_reason_code_table_is_unchanged() -> None:
     )
     named = sorted(set(re.findall(r"`(cjk_[A-Za-z0-9_.:-]+)`", contract)))
     assert not named, f"合同正文里出现了以 cjk_ 开头的理由码: {named}"
+
+
+# --------------------------------------------------------------------------- #
+# Scenario: 准入跳过不掩盖其他理由码 (the `semantic_empty` half)
+# --------------------------------------------------------------------------- #
+@pytest.mark.skip(
+    reason=(
+        "Q15（design「minimax r3 验收 REJECT 的裁定」）：没有 embedder 时 semantic_empty "
+        "无法从公开入口构造，由开发单测覆盖；本套件用可达的理由码验证同一实质"
+        "（test_an_admission_skip_does_not_mask_the_other_reason_codes）。"
+    )
+)
+def test_an_admission_skip_does_not_mask_semantic_empty(golden_vault: Path) -> None:
+    """Requirement: 跳过码只出现在 errors
+    Scenario: 准入跳过不掩盖其他理由码 (the half the scenario names)
+
+    GIVEN 设置为 bm25，测试钩子让准入判定整体抛出异常，且请求本身会产生 semantic_empty
+    WHEN 调用 memory_search
+    THEN errors 含 cjk_short_scoring_skipped:admission
+    AND retrieval_health 与去掉钩子、设为 off 时相同，仍含 semantic_empty，不含 source_error
+
+    Skipped on purpose: the acceptance environment has no embedder, so the
+    semantic side answers `semantic_unavailable` on both refs and
+    `semantic_empty` cannot be produced from the public surface.  The
+    substance of the scenario (a skip neither masks another reason code nor
+    derives `source_error`) is asserted with the reachable reason codes in
+    `test_an_admission_skip_does_not_mask_the_other_reason_codes`.
+    """
+    raise AssertionError("此测试按 Q15 标注跳过；若它被执行，说明 skip 标记被移除了")

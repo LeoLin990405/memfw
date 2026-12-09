@@ -7,7 +7,8 @@ Spec (`specs/notes-fts-cjk-ranking/spec.md`, quoted):
     中文词、双引号短语），memfw SHALL 返回与 off 逐字节相同的结果。
 
 Scenarios: 英文查询在 bm25 下不变 / 只有长中文词的查询不变 / 14 条非 CJK 基线不变
-（本套件用自己的 14 条替代集，见 README 与报告 QUESTION）/ unicode61 索引不受影响.
+（本套件用自己的 14 条替代集，design「minimax r3 验收 REJECT 的裁定」Q3 接受；
+Q4 删去了 raw_score 那一半）/ unicode61 索引不受影响.
 
 Every test is guarded by `assert_switch_is_live` on a query that *does* take the
 joint path, so a ref where the setting is not wired up fails instead of passing
@@ -165,13 +166,16 @@ def test_non_cjk_parity_matches_the_baseline_golden(golden_vault: Path, monkeypa
 
     GIVEN 在 0.8.1 基线上录制的 14 条无 CJK 查询金样（limit 10 与 limit 50）
     WHEN 在交付提交上以 bm25 重跑
-    THEN 14/14 的 id、顺序与 score 与金样逐字节相同
+    THEN 14/14 的 id、顺序与 score 与金样逐字节相同（响应不含 raw_score，不比较该字段）
 
     The 0.8.1 release audit's own 14-query suite and its serialised golden are
     not in this repository, so the golden is this suite's own 14-query set
-    recorded on the baseline (`record_parity.py`).  Neither ref exposes a
-    `raw_score` field in the `memory_search` response, so the scenario's
-    `raw_score` half cannot be checked; see README and the report.
+    recorded on the baseline (`record_parity.py`) -- accepted by design
+    「minimax r3 验收 REJECT 的裁定」Q3.
+
+    Q4 of the same ruling removed `raw_score` from the scenario: the response
+    carries no such field (only the rank-based `1/(60+rank)` score), so the
+    comparison is over id, order and `score` and nothing else.
     """
     monkeypatch.setenv(cjk_env.SETTING_ENV, "bm25")
     recorded = _parity_recorded()

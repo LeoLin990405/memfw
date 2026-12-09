@@ -378,6 +378,12 @@ def test_a_catalog_change_invalidates_the_cache(
     The four forms are the path shapes a deployment may use; design「同源复审 #3
     裁定」1 names `~`、相对路径、符号链接 as the regression cases, because the
     generation has to resolve the same file the visibility rule opens.
+
+    This is the **zero-tolerance** test for degradation: every call here has to
+    have run the joint scoring.  The r4/r5 cache-invalidation regression
+    `test_catalog_path_forms.py` deliberately accepts a *loud* degradation in
+    one known cell (`TOLERATED_DEGRADATION`), so its green must not be read as
+    "no degradation" -- the two modules answer different questions.
     """
     vault = _build_stats_vault(tmp_path, None, name=f"catalog-{form}")
     database = tmp_path / f"catalog-{form}-{index_state}.db"
@@ -824,3 +830,27 @@ def test_a_pending_transaction_does_not_leave_an_empty_admission_set_in_the_cach
         f"pending 时的空准入集被缓存了: {after.ids}（期望 {list(EXPECTED)}）"
     )
     assert after.text == fresh_after.text, "事务完成后同进程与新进程不同"
+
+
+@pytest.mark.skip(
+    reason=(
+        "Q12（design「minimax r3 验收 REJECT 的裁定」）：带 pending 标记的 vault 会被整个调用"
+        "拒绝，没有可比对的回应，这一半由开发单测覆盖；可观察的那一半见上一条测试。"
+    )
+)
+def test_a_pending_transaction_leaves_the_joint_result_empty(tmp_path: Path) -> None:
+    """Requirement: 准入 id 缓存
+    Scenario: pending 事务时准入为空集且不缓存 (the first half)
+
+    GIVEN 原生模式、设置为 bm25，仓库处于一次未完成写事务（pending）中
+    WHEN 用含 CJK 短词的查询调用 memory_search
+    THEN 联合打分不返回任何记忆（结果与准入拒绝全部记忆时相同）
+
+    Skipped on purpose: the scenario needs a response to compare with "admission
+    rejected everything", and a vault that carries the pending marker is refused
+    by the whole call instead of answering with an empty joint result.  The
+    observable half -- that nothing of the pending state is cached -- is asserted
+    by
+    `test_a_pending_transaction_does_not_leave_an_empty_admission_set_in_the_cache`.
+    """
+    raise AssertionError("此测试按 Q12 标注跳过；若它被执行，说明 skip 标记被移除了")

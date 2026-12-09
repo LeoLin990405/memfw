@@ -59,6 +59,10 @@ from pathlib import Path
 from typing import Any
 
 NOTES_INDEX_NAME = ".memory-hybrid.sqlite"
+#: The manifest the spec names next to the notes index ("删除
+#: `.memory-hybrid.sqlite` 与 `.memory-hybrid.manifest.json` 后由下一次
+#: `memory_search` 重建").
+NOTES_MANIFEST_NAME = ".memory-hybrid.manifest.json"
 MEMORY_INDEX_NAME = "index.sqlite3"
 
 
@@ -353,6 +357,54 @@ def sqlite_fault(predicate: Predicate) -> Iterator[list[tuple[str, str]]]:
             continue
     try:
         yield fired
+    finally:
+        sqlite3.connect = real_connect  # type: ignore[assignment]
+        for module, attribute, original in saved:
+            try:
+                setattr(module, attribute, original)
+            except Exception:  # pragma: no cover - defensive
+                pass
+
+
+@contextlib.contextmanager
+def reverse_unordered_selects() -> Iterator[list[str]]:
+    """Make SQLite answer every unordered SELECT of this process in reverse.
+
+    `PRAGMA reverse_unordered_selects=ON` is a connection-level setting of the
+    SQLite library itself: it changes no statement, only the order in which the
+    rows of a SELECT without `ORDER BY` come back.  A ranking that is decided by
+    an explicit `ORDER BY` or by an explicit tie-break in the caller is
+    unaffected; one that leans on the scan order is not.
+
+    Yields the list of databases the pragma was applied to, so a test can assert
+    that it really was in force (a connection that was never opened would make
+    the comparison vacuous).
+    """
+    real_connect = sqlite3.connect
+    applied: list[str] = []
+
+    def patched_connect(*args: Any, **kwargs: Any) -> Any:
+        connection = real_connect(*args, **kwargs)
+        try:
+            connection.execute("PRAGMA reverse_unordered_selects=ON")
+            applied.append(str(args[0]) if args else "")
+        except Exception:  # pragma: no cover - a read-only connection still works
+            pass
+        return connection
+
+    saved: list[tuple[Any, str, Any]] = []
+    sqlite3.connect = patched_connect  # type: ignore[assignment]
+    for name, module in list(sys.modules.items()):
+        if not name.startswith("memfw") or module is None:
+            continue
+        try:
+            if getattr(module, "connect", None) is real_connect:
+                saved.append((module, "connect", real_connect))
+                setattr(module, "connect", patched_connect)
+        except Exception:  # pragma: no cover - defensive
+            continue
+    try:
+        yield applied
     finally:
         sqlite3.connect = real_connect  # type: ignore[assignment]
         for module, attribute, original in saved:

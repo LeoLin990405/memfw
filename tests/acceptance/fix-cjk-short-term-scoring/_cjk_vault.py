@@ -663,17 +663,22 @@ def set_memory_mode(vault: Path, memory_id: str, mode: int) -> None:
 
 
 def rebuild_notes_index(vault: Path) -> None:
-    """Drop the derived notes projection so the next search rebuilds it.
+    """Refresh the notes index the way the spec says it is refreshed.
 
-    `memfw index rebuild` rebuilds `index.sqlite3` and leaves
-    `.memory-hybrid.sqlite` alone, so a memory that appears after the first
-    search never reaches the notes index.  The projection is derived and
-    rebuildable (docs), so deleting it is how a test puts such a memory into the
-    index.  See README "假设".
+    Spec (r5 revision; design「minimax r3 验收 REJECT 的裁定」Q7): 「刷新 notes
+    索引」指删除 `.memory-hybrid.sqlite` 与 `.memory-hybrid.manifest.json` 后由下一次
+    `memory_search` 重建（或在全新目录构建一个新库）；`memfw index rebuild`
+    不刷新该文件（见已知限制）。
+
+    `memfw index rebuild` rebuilds `index.sqlite3` and leaves the notes index
+    alone, so a memory that appears after the first search never reaches the
+    notes index.  The projection is derived and rebuildable (docs), so deleting
+    both files is how a test puts such a memory into the index.
     """
-    path = Path(vault) / surface.NOTES_INDEX_NAME
-    if path.exists():
-        path.unlink()
+    for name in (surface.NOTES_INDEX_NAME, surface.NOTES_MANIFEST_NAME):
+        path = Path(vault) / name
+        if path.exists():
+            path.unlink()
 
 
 # --------------------------------------------------------------------------- #

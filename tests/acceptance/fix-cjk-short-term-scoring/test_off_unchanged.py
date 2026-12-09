@@ -1,45 +1,45 @@
 # ruff: noqa: E501
-"""Acceptance tests -- Requirement: 关闭态逐字节不变.
+"""Acceptance tests -- Requirement: 关闭态逐字节不变 (the Fleet compatibility arm).
 
-Spec (`specs/notes-fts-cjk-ranking/spec.md`, quoted):
+Spec (`specs/notes-fts-cjk-ranking/spec.md`, r5 revision, quoted):
 
-    设置为 off 或未配置时，memfw SHALL 让 memory_search、memory_explore、recall
-    （原生与 Fleet 兼容两种模式）的响应与 0.8.1 基线逐字节相同，SHALL NOT 执行
-    联合打分。
+    设置为 off 或未配置时，memfw SHALL NOT 执行联合打分，且响应 SHALL 与对应基线
+    逐字节相同。基线按入口分开：原生入口（原生模式的 memory_search、memory_explore、
+    recall）对 v0.8.0；Fleet 兼容面（Fleet 兼容模式的 memory_search、memory_explore、
+    recall）对 v0.8.1，因为 0.8.1 的 Fleet 兼容面本身已与 v0.8.0 不同（`path`、
+    `withheld_total`、`candidate_count`/`hit_count` 等）。
 
-Scenario: off 态金样.
+Scenarios: off 态 Fleet 兼容面对 v0.8.1 金样.
+
+This module is the Fleet half; the native half (against v0.8.0) is
+`test_off_v080.py`.  Design「minimax r3 验收 REJECT 的裁定」Q5 fixed the split:
+the r3 round found that "off equals v0.8.0" cannot hold on the Fleet
+compatibility surfaces because 0.8.1 itself already differs there, so the
+Fleet surface is compared against the 0.8.1 baseline and the native entry
+against v0.8.0.
 
 The golden is recorded by `record_golden.py` on the 0.8.1 baseline
 (`16160df2`) and on the v0.8.0 tag, per `sqlite<version>+py<major.minor>`
 environment, and stored in `_cjk_golden.py`.  The only normalisation is
-`recall.elapsed_ms`, which differs between two runs of the *same* commit; every
-other byte is compared as-is.
-
-The task also asks for "off 时对 v0.8.0 逐字节".  The two recorded arms show that
-0.8.1 itself already differs from v0.8.0 on the Fleet compatibility surfaces
-(`path` / `withheld_total` fields in Fleet memory_search and memory_explore, and
-a different candidate count in Fleet recall), while every native `memory_search`
-request is byte-identical between the two.  A delivered commit therefore cannot
-be byte-identical to v0.8.0 on the Fleet surfaces without also being different
-from the 0.8.1 baseline the spec names.  This suite asserts the achievable
-claim -- off equals v0.8.0 on every request on which 0.8.1 already equalled
-v0.8.0, and equals the 0.8.1 baseline on the rest -- and pins the pre-existing
-delta with a golden-only test.  See README "未决问题" and the report.
+`recall.elapsed_ms`, which differs between two runs of the *same* commit;
+every other byte is compared as-is.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import _cjk_env as cjk_env
 import _cjk_golden
 import _cjk_matrix as cjk_matrix
 import _cjk_surface as surface
+import _cjk_vault as cjk_vault
 
 QUERY = "备份迁移 scheduler"
 
 
-def _arms() -> tuple[dict[str, dict[str, object]], dict[str, dict[str, object]]]:
+def _arms() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     """`(baseline, v0.8.0)` golden matrices recorded for this environment."""
     environment = cjk_matrix.env_key()
     arms = _cjk_golden.ARMS.get(environment)
@@ -48,107 +48,102 @@ def _arms() -> tuple[dict[str, dict[str, object]], dict[str, dict[str, object]]]
         f"用 record_golden.py 在基线上补录"
     )
     missing = {"baseline", "v0.8.0"} - set(arms)
-    assert not missing, (
-        f"本环境 {environment} 缺少 {sorted(missing)} 臂的金样（已有: {sorted(arms)}）"
-    )
+    assert not missing, f"本环境 {environment} 缺少 {sorted(missing)} 臂的金样（已有: {sorted(arms)}）"
     return arms["baseline"], arms["v0.8.0"]
 
 
-def _recorded(arm: str) -> dict[str, dict[str, object]]:
-    return _arms()[0 if arm == "baseline" else 1]
+def fleet_requests(recorded: dict[str, dict[str, Any]]) -> list[str]:
+    """The Fleet compatibility requests of a recorded matrix."""
+    return sorted(rid for rid in recorded if ":fleet." in rid)
 
 
-def test_unset_matches_the_baseline_golden(golden_vault: Path) -> None:
-    """Requirement: 关闭态逐字节不变
-    Scenario: off 态金样
-
-    GIVEN 在 0.8.1 基线上用合成 trigram vault 录制的金样
-    AND 未配置该设置
-    WHEN 在交付提交上以相同请求调用
-    THEN 每个响应与金样逐字节相同
-    """
-    recorded = _recorded("baseline")
-    actual = cjk_matrix.run_matrix(golden_vault)
-    problems = cjk_matrix.compare(recorded, actual)
-    assert not problems, "未配置时与基线金样不一致:\n" + "\n".join(problems[:20])
-    assert len(actual) == len(recorded), f"请求数不同: {len(actual)} / {len(recorded)}"
-
-
-def test_explicit_off_matches_the_baseline_golden(golden_vault: Path, monkeypatch) -> None:
-    """Requirement: 关闭态逐字节不变
-    Scenario: off 态金样
-
-    The same golden with `cjk_short_scoring: "off"` set explicitly.
-    """
-    monkeypatch.setenv(cjk_env.SETTING_ENV, "off")
-    recorded = _recorded("baseline")
-    actual = cjk_matrix.run_matrix(golden_vault)
-    problems = cjk_matrix.compare(recorded, actual)
-    assert not problems, "显式 off 时与基线金样不一致:\n" + "\n".join(problems[:20])
-
-
-def test_v080_delta_is_confined_to_the_fleet_surfaces() -> None:
-    """Requirement: 关闭态逐字节不变
-    Scenario: off 态金样 (the v0.8.0 arm, golden-only)
-
-    The recorded v0.8.0 and 0.8.1 matrices may only differ on the Fleet
-    compatibility surfaces.  This pins the finding that makes "off equals
-    v0.8.0" unreachable there, without running the ref under test.
-    """
-    baseline, v080 = _arms()
-    assert set(baseline) == set(v080), "两臂金样的请求集合不同"
-    differ = sorted(rid for rid in baseline if baseline[rid]["sha256"] != v080[rid]["sha256"])
-    assert differ, "两臂金样完全一致：v0.8.0 臂没有提供独立信息"
-    native = [rid for rid in differ if ":native." in rid]
-    assert not native, (
-        "0.8.1 基线与 v0.8.0 在 native memory_search 上已经不同: "
-        + ", ".join(native[:10])
-    )
-    assert all(":fleet." in rid for rid in differ), (
-        "0.8.0 与 0.8.1 的差异出现在未预期的面上: " + ", ".join(differ[:10])
-    )
-
-
-def test_off_matches_v080_wherever_081_already_matched(golden_vault: Path) -> None:
-    """Requirement: 关闭态逐字节不变
-    Scenario: off 态金样 (the v0.8.0 arm)
-
-    GIVEN v0.8.0 与 0.8.1 基线的金样
-    WHEN 在交付提交上以未配置状态跑同一矩阵
-    THEN 每个在 0.8.1 基线上已与 v0.8.0 逐字节相同的请求，在交付提交上仍与
-         v0.8.0 逐字节相同（native memory_search 全部属于此类）
-    AND 其余请求与 0.8.1 基线逐字节相同（即与 v0.8.0 的差异只有 0.8.1 自带的那部分）
-    """
-    baseline, v080 = _arms()
-    agree = sorted(rid for rid in baseline if baseline[rid]["sha256"] == v080[rid]["sha256"])
-    differ = sorted(set(baseline) - set(agree))
-    assert agree, "两臂金样没有任何一致的请求"
-
-    actual = cjk_matrix.run_matrix(golden_vault)
-
-    native_ids = sorted(rid for rid in baseline if ":native." in rid)
-    assert native_ids and set(native_ids) <= set(agree), (
-        "native memory_search 在 0.8.1 基线上就已与 v0.8.0 不同: "
-        + ", ".join(sorted(set(native_ids) - set(agree))[:10])
-    )
-
-    problems = [
-        f"{rid}: 与 v0.8.0 金样不同（记录 ids={v080[rid]['ids']} 实际 ids={actual[rid]['ids']}）"
-        for rid in agree
-        if actual[rid]["sha256"] != v080[rid]["sha256"]
-    ]
-    assert not problems, "off 在 0.8.1 已与 v0.8.0 一致的请求上偏离了 v0.8.0:\n" + "\n".join(
-        problems[:20]
-    )
-
+def _assert_fleet_matches_v081(actual: dict[str, dict[str, Any]], what: str) -> None:
+    """Every Fleet request equals the 0.8.1 baseline golden, byte for byte."""
+    baseline, _ = _arms()
+    fleet = fleet_requests(baseline)
+    assert fleet, "0.8.1 基线金样里没有 Fleet 兼容面的请求"
     problems = [
         f"{rid}: 与 0.8.1 基线金样不同（记录 ids={baseline[rid]['ids']} 实际 ids={actual[rid]['ids']}）"
-        for rid in differ
+        for rid in fleet
         if actual[rid]["sha256"] != baseline[rid]["sha256"]
     ]
-    assert not problems, (
-        "off 与 v0.8.0 的差异比 0.8.1 基线自带的差异更多:\n" + "\n".join(problems[:20])
+    assert not problems, f"{what}: Fleet 兼容面与 v0.8.1 基线不一致:\n" + "\n".join(problems[:20])
+
+
+def test_fleet_surface_matches_v081_when_unset(golden_vault: Path) -> None:
+    """Requirement: 关闭态逐字节不变
+    Scenario: off 态 Fleet 兼容面对 v0.8.1 金样
+
+    GIVEN 在 v0.8.1 上用同一合成 vault、Fleet 兼容模式录制的金样
+    AND 未配置该设置
+    WHEN 在交付提交上以 Fleet 兼容模式发出相同请求
+    THEN 每个响应与 v0.8.1 金样逐字节相同
+    AND 本场景 SHALL NOT 拿 Fleet 兼容面的响应去比 v0.8.0
+    """
+    baseline, _ = _arms()
+    actual = cjk_matrix.run_matrix(golden_vault)
+    _assert_fleet_matches_v081(actual, what="未配置")
+    assert len(actual) == len(baseline), f"请求数不同: {len(actual)} / {len(baseline)}"
+
+
+def test_fleet_surface_matches_v081_with_explicit_off(golden_vault: Path, monkeypatch) -> None:
+    """Requirement: 关闭态逐字节不变
+    Scenario: off 态 Fleet 兼容面对 v0.8.1 金样 (环境变量 off)
+    """
+    monkeypatch.setenv(cjk_env.SETTING_ENV, "off")
+    actual = cjk_matrix.run_matrix(golden_vault)
+    _assert_fleet_matches_v081(actual, what="MEMFW_SEARCH_CJK_SHORT_SCORING=off")
+
+
+def test_fleet_surface_matches_v081_with_vault_yaml_off(golden_vault: Path) -> None:
+    """Requirement: 关闭态逐字节不变
+    Scenario: off 态 Fleet 兼容面对 v0.8.1 金样 (vault.yaml "off")
+    """
+    cjk_vault.set_setting(golden_vault, '"off"')
+    try:
+        actual = cjk_matrix.run_matrix(golden_vault)
+    finally:
+        cjk_vault.clear_search_block(golden_vault)
+    _assert_fleet_matches_v081(actual, what='vault.yaml cjk_short_scoring: "off"')
+
+
+def test_fleet_surface_matches_v081_with_a_section_cap(golden_vault: Path, monkeypatch) -> None:
+    """Requirement: 关闭态逐字节不变
+    Scenario: off 态 Fleet 兼容面对 v0.8.1 金样 (off + 上限 1)
+
+    A configured section cap must not reach the joint scoring while the setting
+    is off: no `cjk_short_scoring_skipped:size` may appear, and the answers stay
+    what the baseline answered.
+    """
+    monkeypatch.setenv(cjk_env.SETTING_ENV, "off")
+    monkeypatch.setenv(cjk_env.MAX_SECTIONS_ENV, "1")
+    cjk_vault.set_setting_and_cap(golden_vault, '"off"', "1")
+    try:
+        actual = cjk_matrix.run_matrix(golden_vault)
+    finally:
+        cjk_vault.clear_search_block(golden_vault)
+    codes = {
+        rid: [code for code in row["errors"] if code.startswith("cjk_short_scoring")]
+        for rid, row in actual.items()
+    }
+    offending = {rid: value for rid, value in codes.items() if value}
+    assert not offending, f"off 状态下出现了联合打分的码: {offending}"
+    _assert_fleet_matches_v081(actual, what="off + 上限 1")
+
+
+def test_the_two_arms_were_recorded_on_the_same_request_set() -> None:
+    """Requirement: 关闭态逐字节不变 (the premise of the split, golden-only)
+
+    The two recorded arms must describe the same requests, otherwise "native
+    against v0.8.0, Fleet against v0.8.1" compares different things.
+    """
+    baseline, v080 = _arms()
+    assert set(baseline) == set(v080), (
+        "两臂金样的请求集合不同: "
+        f"{sorted(set(baseline) ^ set(v080))[:10]}"
     )
+    assert fleet_requests(baseline), "金样里没有 Fleet 兼容面的请求"
+    assert [rid for rid in baseline if ":native." in rid], "金样里没有原生入口的请求"
 
 
 def test_off_state_does_not_run_joint_scoring(golden_vault: Path) -> None:

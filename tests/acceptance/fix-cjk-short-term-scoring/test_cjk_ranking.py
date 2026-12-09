@@ -82,19 +82,65 @@ def test_results_are_deterministic(spec_vault: Path) -> None:
     assert first.ids[0] == A
 
 
+def _section_ids_by_path(vault: Path) -> dict[str, int]:
+    """`{note path: section id}` as the notes index holds it (read-only)."""
+    with surface.sqlite_readonly(surface.notes_index(vault)) as connection:
+        rows = connection.execute(
+            "SELECT n.path, s.id FROM sections s JOIN notes n ON s.note_id = n.id"
+        ).fetchall()
+    mapping = {str(path): int(section_id) for path, section_id in rows}
+    assert mapping, f"notes 索引里没有节: {vault}"
+    return mapping
+
+
 def test_ties_break_by_ascending_section_id(tie_vault: Path) -> None:
     """Requirement: CJK 短词参与相关度排序
     Scenario: 结果确定 ("分数相同时 SHALL 按节 id 升序")
 
     Two memories with byte-identical title and body have identical joint
-    scores, so the order is decided by the section id: the earlier path
-    (`tie-a.md`) has the lower note id and therefore the lower section id.
+    scores, so the order is decided by the section id.  The section ids are
+    read back from the notes index, so the assertion is about *section id
+    order* and not about the alphabetical order of the file names.
     """
     on = cjk_matrix.search_text(tie_vault, cjk_vault.TIE_QUERY, setting="bm25", limit=10)
     assert on.ids == ["tie-a", "tie-b"], f"并列时没有按节 id 升序: {on.ids}"
     # The notes index really holds both notes with the same text.
     assert surface.count_notes(tie_vault) == 2
     assert surface.count_sections(tie_vault) == 2
+    section_ids = _section_ids_by_path(tie_vault)
+    answered = [section_ids[f"{memory_id}.md"] for memory_id in on.ids]
+    assert len(set(answered)) == 2, f"两个并列的节没有各自的节 id: {section_ids}"
+    assert answered == sorted(answered), (
+        f"并列的两节没有按节 id 升序: 回答顺序 {on.ids} 对应节 id {answered}"
+    )
+
+
+def test_ties_do_not_depend_on_the_order_the_candidates_are_read_in(tie_vault: Path) -> None:
+    """Requirement: CJK 短词参与相关度排序
+    Scenario: 结果确定 (the tie-break is explicit, not the scan order)
+
+    design「minimax r3 验收 REJECT 的裁定」Q10: the joint candidate query
+    carries an explicit `ORDER BY` on the section id, and the spec says the
+    result "SHALL NOT 依赖候选行的读取顺序".  With
+    `PRAGMA reverse_unordered_selects=ON` every unordered SELECT of the process
+    answers in reverse, so a ranking that leans on the scan order flips while an
+    explicit one does not.
+    """
+    normal = cjk_matrix.search_text(tie_vault, cjk_vault.TIE_QUERY, setting="bm25", limit=10)
+    with surface.reverse_unordered_selects() as applied:
+        reversed_rows = cjk_matrix.search_text(
+            tie_vault, cjk_vault.TIE_QUERY, setting="bm25", limit=10
+        )
+    index_connections = [path for path in applied if surface.NOTES_INDEX_NAME in path]
+    assert index_connections, (
+        f"notes 索引的连接没有在 PRAGMA 生效期间打开（打开过的连接: {applied[:5]}），"
+        "这个比较是空的"
+    )
+    assert normal.ids == ["tie-a", "tie-b"], f"并列时没有按节 id 升序: {normal.ids}"
+    assert reversed_rows.text == normal.text, (
+        "候选行的读取顺序反过来之后回答就变了："
+        f"正常 ids={normal.ids} 反序 ids={reversed_rows.ids}"
+    )
 
 
 def test_score_outranks_section_id(tie_control_vault: Path) -> None:

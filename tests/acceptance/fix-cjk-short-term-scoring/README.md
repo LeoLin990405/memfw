@@ -2,10 +2,11 @@
 
 为 change `fix-cjk-short-term-scoring`（0.8.2 必须项）写的黑盒验收测试。
 
-* 被测：r3 tip `b458e0e9`（perf `8c0699a5` 与 fix-cjk r2 `4048e4eb` 的合并结果）。
-* 依据：`proposal.md`、`specs/notes-fts-cjk-ranking/spec.md`（含 r3 补句与 r4 修订）、`design.md`（含「开发交付后裁定」「同源审计 #1 裁定」「r2 交付裁定」「r3 交付裁定」「同源复审 #3 裁定」）、`docs/cjk-short-term-scoring.md`，以及本仓库既有验收套件（`relax_fts/`、`privacy_probe/`、`searchable_memory/`、`recall_060/`）。
-* **不读** `src/`、`packages/`；不改开发代码；不 push / tag / PR。
-* 裁定与缺陷分级见报告 `inbox/reports/minimax-accept-fix-cjk-r3-20261208.md`。
+* 被测：r5 tip `eebb0684`（r4 `094031b5` → r3 `b458e0e9` → perf `8c0699a5` 与 fix-cjk r2 `4048e4eb`）。
+* 依据：`proposal.md`、`specs/notes-fts-cjk-ranking/spec.md`（含 r3 补句、r4 修订与 r5 裁定修订）、`design.md`（含「开发交付后裁定」「同源审计 #1 裁定」「r2 交付裁定」「r3 交付裁定」「同源复审 #3 裁定」「r4 交付裁定」「同源定向复审 #4 裁定」「minimax r3 验收 REJECT 的裁定」Q1–Q16「r5 交付裁定」）、`docs/cjk-short-term-scoring.md`、`docs/history.md`，以及本仓库既有验收套件（`relax_fts/`、`privacy_probe/`、`searchable_memory/`、`recall_060/`、`conversations_v3/`）。
+* **不读** `src/`、`packages/`、开发者单测；不改开发代码；不 push / tag / PR / stash。
+* 裁定与缺陷分级见报告 `inbox/reports/minimax-accept-fix-cjk-r5-20261209.md`。
+* 本轮相对 r3 套件（`e38f7dbf`）的改动：按裁定改 Q4/Q5/Q7/Q10/Q12/Q15/Q16，并新增两组 r4/r5 回归（`test_catalog_path_forms.py`、`test_sessions_meta.py`）。
 
 ## 1. 目录
 
@@ -16,11 +17,13 @@
 | `_cjk_surface.py` | **唯一**接触产品的地方：Gateway + `handle()`、`memfw` CLI、notes 索引只读探查、SQLite 故障注入 |
 | `_cjk_vault.py` | 合成 vault 与合成记忆（规格场景库、并列库、准入库、上限库、2000 条时延语料） |
 | `_cjk_queries.py` | 自造题集（英文、长中文词、CJK 短词、引号短语、14 条非 CJK 替代集） |
-| `_cjk_matrix.py` | 请求矩阵（memory_search 4 个 limit、memory_explore、recall 5 意图；native 与 Fleet）与逐字节摘要 |
+| `_cjk_matrix.py` | 请求矩阵（原生 memory_search 4 个 limit；Fleet memory_search limit10 + memory_explore + recall 5 意图）与逐字节摘要。**非对称是实测结果**：三个 ref 的原生入口 `tools/list` 都没有 `memory_explore` / `recall`，见模块 docstring 与报告 QUESTION |
 | `_cjk_golden.py` | **生成物**：基线 / v0.8.0 / parity 三臂金样，按 `sqlite<版本>+py<主.次>` 分环境 |
 | `_cjk_structure_golden.py` | **生成物**：`search` 段非映射时，fts / multihop / two_stage 三个模式在基线上的回应 |
 | `_cjk_baseline.py` | 「基线必红」清单（默认不生效，见 §7） |
 | `record_golden.py` / `record_parity.py` / `record_structure.py` | 在指定 ref 上重录金样（不是测试） |
+| `test_catalog_path_forms.py` | **r4/r5 回归**：catalog 四形态（`~`、相对路径、符号链接、WAL）× 两种索引状态下，tombstone 增删都让准入缓存失效；降级必须响亮（r3 红 5/5、r5 绿） |
+| `test_sessions_meta.py` | **r4/r5 回归**：会话库 meta 被手改（审计点名的两种状态）后不做整表重算、`sessions status` 报 `stale` + `repair: rebuild`、rebuild 后恢复（r3 红、r5 绿） |
 | `test_*.py` | 验收测试 |
 | `run_at_ref.sh` | 指向共享 runner `tests/acceptance/run_at_ref.sh` 的薄壳 |
 
@@ -31,36 +34,41 @@
 | 设置：未配置等同 off | `test_setting.py::test_unset_is_equivalent_to_off` |
 | 设置：环境变量覆盖 vault.yaml | `test_setting.py::test_environment_variable_overrides_vault_yaml`、`::test_environment_variable_off_overrides_vault_yaml_bm25`、`::test_vault_yaml_alone_reaches_the_retriever` |
 | 设置：非法取值报错 | `test_setting.py::test_invalid_vault_yaml_value_is_a_configuration_error`（14 种字面量）、`::test_invalid_value_is_reported_in_every_mode`（5 模式 × 3 代表值）、`::test_invalid_environment_value_stops_startup`（6 个值；空串不在其中，见下面「空串按未设置」） |
-| 关闭态：off 态金样 | `test_off_unchanged.py::test_unset_matches_the_baseline_golden`、`::test_explicit_off_matches_the_baseline_golden`、`::test_off_state_does_not_run_joint_scoring`、`::test_off_state_is_stable_across_two_runs` |
-| 关闭态：任务追加的 v0.8.0 臂 | `test_off_unchanged.py::test_off_matches_v080_wherever_081_already_matched`、`::test_v080_delta_is_confined_to_the_fleet_surfaces` |
+| 关闭态：off 态金样（Fleet 兼容面对 v0.8.1，Q5） | `test_off_unchanged.py::test_fleet_surface_matches_v081_when_unset`、`::test_fleet_surface_matches_v081_with_explicit_off`、`::test_fleet_surface_matches_v081_with_vault_yaml_off`、`::test_fleet_surface_matches_v081_with_a_section_cap`、`::test_the_two_arms_were_recorded_on_the_same_request_set`、`::test_off_state_does_not_run_joint_scoring`、`::test_off_state_is_stable_across_two_runs` |
+| 关闭态：原生入口对 v0.8.0（Q5） | `test_off_v080.py::test_native_entry_is_byte_identical_to_v080`、`::test_native_entry_with_explicit_off_is_v080`、`::test_native_entry_with_vault_yaml_off_is_v080`、`::test_native_entry_with_a_section_cap_is_still_v080`、`::test_the_split_is_meaningful_and_satisfiable`（0.8.1 与 v0.8.0 在原生请求上若不再一致、或在 Fleet 请求上完全一致，这条会响亮失败） |
 | 非 CJK：英文查询在 bm25 下不变 | `test_non_cjk_unchanged.py::test_english_queries_are_unchanged_under_bm25`、`::test_quoted_phrase_queries_are_unchanged_under_bm25`（引号短语含 2 字中文短语与短语语义对照，见 §5.1） |
 | 非 CJK：只有长中文词的查询不变 | `test_non_cjk_unchanged.py::test_long_cjk_queries_are_unchanged_under_bm25`、`::test_long_cjk_queries_do_not_take_the_joint_path`（前提：这些查询不进联合路径，见 §5.3） |
-| 非 CJK：14 条非 CJK 基线不变 | `test_non_cjk_unchanged.py::test_non_cjk_parity_set_is_unchanged_under_bm25`、`::test_non_cjk_parity_matches_the_baseline_golden` |
+| 非 CJK：14 条非 CJK 基线不变（Q3 接受自造集；Q4 删去 raw_score 那一半） | `test_non_cjk_unchanged.py::test_non_cjk_parity_set_is_unchanged_under_bm25`、`::test_non_cjk_parity_matches_the_baseline_golden`（只比 id、顺序、score） |
 | 非 CJK：unicode61 索引不受影响 | `test_non_cjk_unchanged.py::test_unicode61_index_is_unaffected` |
 | 排序：只含短词的相关记忆排到前面 | `test_cjk_ranking.py::test_short_only_memory_ranks_first` |
 | 排序：候选集合不变 | `test_cjk_ranking.py::test_candidate_set_is_unchanged` |
-| 排序：结果确定（含并列按节 id 升序） | `test_cjk_ranking.py::test_results_are_deterministic`、`::test_ties_break_by_ascending_section_id`、`::test_score_outranks_section_id` |
+| 排序：结果确定（含并列按节 id 升序，Q10） | `test_cjk_ranking.py::test_results_are_deterministic`、`::test_ties_break_by_ascending_section_id`（按 notes 索引里读回的真实节 id 升序）、`::test_ties_do_not_depend_on_the_order_the_candidates_are_read_in`（`PRAGMA reverse_unordered_selects=ON` 把所有无序 SELECT 反过来，并断言 notes 索引那条连接确实在 PRAGMA 生效期间打开）、`::test_score_outranks_section_id` |
 | 排序：公式常数（k1=1.2、b=0.75、tf 不重叠） | `test_cjk_ranking.py::test_term_frequency_saturation_uses_k1_1_2`、`::test_length_normalisation_uses_b_0_75`、`::test_tf_counts_non_overlapping_occurrences` |
 | 排序：比较口径按 ASCII 小写（design 2.2） | `test_cjk_ranking.py::test_query_case_does_not_change_the_joint_ranking` |
 | 排序：tf 按字段计，不跨字段边界（docs） | `test_cjk_ranking.py::test_term_frequency_does_not_cross_field_boundaries` |
 | 不可见行不影响可见行的分数 | `test_admission.py::test_adding_a_private_memory_does_not_change_visible_results`、`::test_fleet_mode_private_memory_does_not_change_visible_results`、`::test_off_mode_visible_ids_survive_a_private_memory`、`::test_the_private_memory_is_visible_without_a_clearance` |
 | 不可见行：语料统计（N、avgdl）只算可见行 | `test_admission.py::test_statistics_ignore_memories_the_caller_cannot_see` |
-| 不可见行：Scenario Outline 的 tenant / history / as_of 三维（source 与 clearance 两维见上两行；事件范围一维不可构造，见 §8 Q7） | `test_admission_dimensions.py::test_a_memory_of_another_tenant_does_not_change_the_visible_scores`、`::test_a_superseded_memory_does_not_change_the_visible_scores`、`::test_a_memory_created_after_as_of_does_not_change_the_visible_scores`（每条都带「同一条隐藏行被准入时顺序确实翻转」的对照臂） |
+| 不可见行：Scenario Outline 的 tenant / history / as_of 三维（source 与 clearance 两维见上两行；事件范围一维按 Q16 标注跳过） | `test_admission_dimensions.py::test_a_memory_of_another_tenant_does_not_change_the_visible_scores`、`::test_a_superseded_memory_does_not_change_the_visible_scores`、`::test_a_memory_created_after_as_of_does_not_change_the_visible_scores`（每条都带「同一条隐藏行被准入时顺序确实翻转」的对照臂） |
 | 不可见行：准入不改变不走联合打分的查询 | `test_admission_dimensions.py::test_admission_does_not_change_a_query_that_never_takes_the_joint_path` |
 | 失败退回：注入 SQL 错误 | `test_failure_modes.py::test_sqlite_error_falls_back_to_the_original_order`、`::test_sqlite_error_on_a_short_only_query_falls_back_to_the_original_order`、`::test_sqlite_error_in_the_corpus_statistics_falls_back_to_the_original_order`、`::test_sqlite_error_in_the_section_count_falls_back_to_the_original_order`、`::test_off_is_unaffected_by_the_joint_sql_fault`、`::test_off_never_runs_any_joint_statement`、`::test_shadow_failure_does_not_mark_the_primary_query`（联合打分路径上的语句清单见 §5.2，shadow 模式见 §5.4） |
 | 失败退回：r2 新增码 | `test_failure_modes.py::test_admission_failure_falls_back_with_the_code`、`::test_admission_failure_never_leaks_a_private_row`、`::test_section_cap_skips_joint_scoring`、`::test_default_section_cap_is_ten_thousand`、`::test_section_cap_ceiling_is_fifty_thousand` |
 | 单条记忆读不了：不进结果、不记 `:admission`、不跳过联合打分、不计入统计（r4 修订 /「同源复审 #3 裁定」5） | `test_failure_modes.py::test_an_unreadable_memory_is_not_admitted_and_is_not_reported`（权限位 / 内容无法解析两种变体）、`::test_an_unreadable_memory_is_not_counted_in_the_statistics`、`::test_a_visible_memory_that_cannot_be_read_is_not_counted_in_the_statistics`（索引里确实有它的节、且形状对统计敏感；上一条是「先破坏再首次检索」，索引里没有它的节，对统计不具区分力，见 §13） |
 | 准入缓存：记忆文件 / catalog / 环境变量 / 2 秒窗口 / pending 变化后下一次查询必须重算 | `test_admission_cache.py::test_a_memory_file_change_invalidates_the_cache`（编辑、新增、删除、原子替换）、`::test_a_catalog_change_invalidates_the_cache`（4 种路径形态 × 2 种索引状态）、`::test_a_catalog_change_in_the_wal_invalidates_the_cache`、`::test_a_catalog_environment_change_invalidates_the_cache`、`::test_a_change_inside_the_two_second_window_is_not_served_from_the_cache`、`::test_a_pending_transaction_does_not_leave_an_empty_admission_set_in_the_cache` |
 | 准入缓存：缓存**真正变热**之后，同尺寸同 mtime 的改写与 catalog tombstone 仍然让它失效 | `test_admission_cache.py::test_a_same_size_same_mtime_change_invalidates_a_warm_cache`、`::test_a_catalog_change_invalidates_a_warm_cache`（先静置 `SETTLE_SECONDS = 3.0`；变异测试发现原有用例测不到热缓存后补的，见 §13、§14） |
+| 准入缓存：pending 事务时联合结果为空（Q12 标注跳过） | `test_admission_cache.py::test_a_pending_transaction_leaves_the_joint_result_empty`（skip；带 pending 标记的 vault 会被整个调用拒绝，没有可比对的回应；可观察的那一半是上一行里的 `::test_a_pending_transaction_does_not_leave_an_empty_admission_set_in_the_cache`） |
+| 准入缓存：catalog 四形态（`~`、相对路径、符号链接、WAL）× 两种索引状态的 r4/r5 回归 | `test_catalog_path_forms.py::test_a_tombstone_add_and_delete_invalidate_a_warm_cache`（8 个参数；缓存先静置变热；加/删 tombstone 后同进程 == 新进程、可见性双向变化；联合打分真跑时顺序按公式；降级必须响亮。r3 红 5/5、r5 绿） |
+| 会话汇总表（conversation_sessions）：meta 被手改后不整表重算、status 提示 rebuild、rebuild 后恢复（r4/r5 回归） | `test_sessions_meta.py::test_a_hand_edited_meta_never_recomputes_the_whole_table`（`write_gen_missing` / `version_2_gens_differ` 两种审计状态；标记行只可能被整表重算修好；脏键路径仍刷新变化会话的行；`conversations list` 走分组 SQL 不返回坏行；r3 红、r5 绿） |
+| 准入场景里「刷新 notes 索引」（Q7） | `_cjk_vault.rebuild_notes_index` 删除 `.memory-hybrid.sqlite` 与 `.memory-hybrid.manifest.json` 后由下一次 `memory_search` 重建（`memfw index rebuild` 不刷新前者，见 §8） |
 | 准入缓存：不同准入参数分开存放、不写盘 | `test_admission_cache.py::test_two_clearances_do_not_share_one_admitted_set`、`::test_two_as_of_values_do_not_share_one_admitted_set`、`::test_source_and_tenant_do_not_share_one_admitted_set`、`::test_more_than_thirty_two_parameter_sets_stay_separate`、`::test_the_admission_cache_is_never_written_to_disk` |
 | 准入缓存命中时统计不含私有 id（原生 MCP / Fleet / CLI × 两种隐藏口味 × 两种 clearance） | `test_admission_cache.py::test_a_hidden_memory_is_never_counted_in_the_statistics` |
 | 节数上限按可见节计数（准入之后才数） | `test_section_cap_visible.py::test_the_cap_counts_only_visible_sections`（native/Fleet × 隐藏行含/不含查询词）、`::test_a_visible_memory_over_the_cap_skips_joint_scoring`、`::test_the_default_cap_does_not_count_hidden_sections` |
-| 关闭状态与 v0.8.0 逐字节一致 | `test_off_v080.py::test_native_memory_search_is_byte_identical_to_v080`、`::test_explicit_off_in_vault_yaml_matches_v080_wherever_081_matched`、`::test_off_with_a_section_cap_configured_is_still_v080` |
+| 关闭状态与 v0.8.0 逐字节一致（原生入口） | 见上面「关闭态：原生入口对 v0.8.0（Q5）」一行 |
 | 4k 节配对时延门（p95 增量 ≤150 ms）与 10k 记录 | `test_latency_gate.py::test_the_4k_section_latency_gate`、`::test_the_10k_section_latency_is_recorded`（只记录） |
 | 设置：空串按未设置（r3 补句 / I2） | `test_setting.py::test_empty_environment_values_fall_back_to_vault_yaml`、`::test_empty_environment_values_fall_back_to_off_when_nothing_is_configured`、`::test_empty_environment_values_do_not_exempt_the_structure_check` |
 | 设置：`search` / `search.fts` 非映射只在适用的模式报错 | `test_setting.py::test_a_search_block_that_is_not_a_mapping_is_refused_only_where_it_applies`、`::test_a_non_empty_environment_value_exempts_the_structure_check` |
 | 跳过码只出现在 errors：跳过时 health 与未跳过相同（含 `memory_explore` 的嵌套 `search.errors`） | `test_skip_codes.py::test_a_size_skip_leaves_the_health_byte_identical`（memory_search / memory_explore；health 子树按原始字节比较，并核对跳过码在整份回应里只出现在 `errors` 数组中） |
 | 跳过码只出现在 errors：准入跳过不掩盖其他理由码 | `test_skip_codes.py::test_an_admission_skip_does_not_mask_the_other_reason_codes`（hybrid / vector；规格点名的 `semantic_empty` 在本环境不可构造，见 §8 Q6） |
+| 跳过码只出现在 errors：准入跳过不掩盖 `semantic_empty`（Q15 标注跳过） | `test_skip_codes.py::test_an_admission_skip_does_not_mask_semantic_empty`（skip；本环境没有 embedder，`semantic_empty` 造不出来，实质由上一行覆盖） |
 | 跳过码只出现在 errors：理由码表不变（32 码、无 `cjk_` 前缀） | `test_skip_codes.py::test_the_contract_reason_code_table_is_unchanged`（读被测 ref 的 `docs/retrieval-health-codes.json` 与 `contracts/qdrant-recall-v1.md`） |
 | 设置：上限环境变量覆盖 vault.yaml | `test_setting.py::test_the_cap_environment_variable_overrides_vault_yaml`（yaml=50000、env=1 → `skipped:size`；并核对跳过后返回 off 的排序） |
 | 不需要重建索引 | `test_no_rebuild.py::test_enabling_bm25_does_not_write_the_notes_index`、`::test_one_index_answers_both_settings` |
@@ -73,7 +81,7 @@
 
 ```bash
 # 交付提交（默认不带任何 xfail）
-MEMFW_VENV=/path/to/py314venv tests/acceptance/fix-cjk-short-term-scoring/run_at_ref.sh b458e0e9
+MEMFW_VENV=/path/to/py314venv tests/acceptance/fix-cjk-short-term-scoring/run_at_ref.sh eebb0684
 
 # 0.8.1 基线：套用「基线必红」strict xfail 清单
 MEMFW_BASELINE_XFAIL=1 MEMFW_VENV=/path/to/py314venv \
@@ -90,7 +98,11 @@ MEMFW_VENV=/path/to/py314venv tests/acceptance/fix-cjk-short-term-scoring/run_at
 
 # 时延记录落盘（记录文件必须落在可写目录；不要用 /tmp）
 MEMFW_PERF_RECORD=.../perf.json MEMFW_LATENCY_GATE_RECORD=.../gate.json \
-  MEMFW_VENV=... run_at_ref.sh b458e0e9
+  MEMFW_VENV=... run_at_ref.sh eebb0684
+
+# 会话库回归的 ingest 耗时记录（test_sessions_meta.py 逐行追加 JSON）
+MEMFW_SESSIONS_META_RECORD=.../sessions.jsonl MEMFW_SUITE_TARGET=.../test_sessions_meta.py \
+  MEMFW_VENV=... run_at_ref.sh eebb0684
 ```
 
 runner 会为 `<ref>` 建一次性 worktree、只拷 `*.py`、用 `PYTHONPATH` 指向该 ref 的源码树（不装 wheel），
@@ -102,7 +114,11 @@ runner 会为 `<ref>` 建一次性 worktree、只拷 `*.py`、用 `PYTHONPATH` �
 
 * `memfw.mcp.server.Gateway(root, *, clearance=..., fleet_compat=...)` 与 `Gateway.handle(jsonrpc_message)`，
   回应取 `result.content[0].text`（JSON）+ `isError`——既有验收套件 `recall_060`、`searchable_memory` 用的同一公开面。
-* `memfw` 命令行 `init`、`index rebuild`。
+* `memfw` 命令行 `init`、`index rebuild`；会话库回归用 `conversations sessions status|rebuild` 与 `conversations list`。
+* `tools/list`：确认三个 ref 的原生 / Fleet 工具面（§8 R5-Q1）。
+* 会话库的 ingest 入口：`memfw.history.conversations.ConversationStore(path).ingest(reader, [StoreRoot(...)])`，
+  reader 是注册进 `memfw.history.sources.READERS` 的自造 reader——没有能 ingest 任意 agent 源的命令行（§13）。
+  观察面仍是公开 CLI 与只读 SQLite 内省；手改 meta、写坏标记行属于 SQLite 故障注入。
 * `.memory-hybrid.sqlite`：只读打开（`file:...?mode=ro`），看 `sqlite_master`（确认 `tokenize='trigram'`）、
   `meta.fts_tokenizer`、`sections` / `notes` 计数与 `notes.path`。
 * 响应字段：`results[].id`、顺序、`score`、`errors`；`recall` 的 `elapsed_ms`。
@@ -245,48 +261,58 @@ policy / rounds / source / scope / search_scope / include_change_events / intent
 
 「不变」类测试（off 金样、非 CJK parity、Fleet recall parity、不重建索引、理由码表）在基线上通过，不在清单里。
 
-本轮的清单由 `work/gen_baseline_r3_union.py` 从**两个解释器各自的未标记基线跑**（`--junitxml`）取**并集**生成，
-所以「只在 py3.11 上红」的测试也在清单里。时延门模块不在矩阵跑法里（见 §3）：它在基线上不会红
-（基线没有联合打分，off 与 bm25 走同一条路径，Δ 恒为 0），因此清单里没有它的条目，
-`conftest.py` 的钩子对「模块未收集」只是跳过，不会报错。
+本轮的清单由 `work/gen_baseline_r5_union.py` 从**两个解释器各自的未标记基线跑**（`--junitxml`）取**并集**生成，
+所以「只在 py3.11 上红」的测试也在清单里。本轮实测：py3.14 与 py3.11 各 **139 红 / 176 收集**，
+两个红集合**逐条相同**（没有「只在一个解释器上红」的条目），并集 **139 条**、覆盖 14 个模块
+（`test_setting.py` 57 条最多，其次 `test_admission_cache.py` 25 条、`test_failure_modes.py` 12 条、
+`test_cjk_ranking.py` 9 条、`test_catalog_path_forms.py` 7 条、`test_sessions_meta.py` 2 条）。
+
+时延门模块不在矩阵跑法里（见 §3），所以清单里没有它的条目，`conftest.py` 的钩子对「模块未收集」只是跳过、
+不会报错。**不要**把该模块整块加进清单：四条门臂在基线上应当因 liveness 断言而红（基线没有联合打分，
+off 与 bm25 走同一条路径，顺序不会不同），而 10k 记录那条只断言 `verdict == "只记录"`，在基线上应当是绿的——
+本轮**没有**在基线上跑时延门来核对这一点，所以清单里既不加它也不声明它在基线上的颜色。
 
 ## 8. 未决问题（QUESTION）
 
-**Q1 — 准入失败没有公开注入入口。** 规格点名了 `cjk_short_scoring_skipped:admission` 却没有点名怎么让准入抛错。
-本套件用 A2 的私有钩子；若验收方被要求只碰公开面，这条场景无法黑盒验证。
+编号用 R5-Q*，避免与 design 的裁定编号 Q1–Q16 混淆。
 
-**Q2 — 整条准入抛错时的 `skipped:admission`（r2 的两条红已按 r4 修订收口）。** r2 轮发现「单个记忆的准入文档
-抛错时产品继续联合打分、静默丢掉该记忆」并按当时的文档断言为红；design「同源复审 #3 裁定」5 与规格 r4 修订
-把它改成「单条记忆读不了：不进结果、不记 `:admission`、不跳过联合打分、不计入统计」，套件按新裁定重写为
-`test_an_unreadable_memory_is_not_admitted_and_is_not_reported` 与
-`test_an_unreadable_memory_is_not_counted_in_the_statistics`，原来两条红测试已删除。仍然未决的只有
-**整条**准入抛错时的注入点没有公开入口（A2 / Q1）：`_joint_admission_document` 整条抛错时交付 ref 退回原排序、
-`errors` 为空、不记 `:admission`，套件只钉 fail-safe 行为（不抛给调用方、不泄露私有行），不钉该码（A3）。
+**R5-Q1 — 修订规格里「原生入口（原生模式的 memory_search、memory_explore、recall）」在产品里不存在。**
+实测（`tools/list`，v0.8.0 `9f8ecc93`、0.8.1 基线 `16160df2`、r5 `eebb0684` 三版**完全一致**）：
+原生入口 15 个工具，**没有** `memory_explore` 与 `recall`；Fleet 兼容面 27 个工具，含这两个。
+所以「原生入口比 v0.8.0」只覆盖 `memory_search`，`memory_explore` / `recall` 只能作为 Fleet 请求比 0.8.1。
+套件按实测保持非对称矩阵（6 条查询 × 11 个请求 = 66），并用
+`test_off_v080.py::test_the_split_is_meaningful_and_satisfiable` 钉住「原生一致、Fleet 有差异」这个前提
+（前提不成立时响亮失败）。请规格维护方改写这一句。
 
-**Q3 — 14 条非 CJK 基线不在仓库。** 见 A5。另外两个 ref 的 `memory_search` 响应都**没有** `raw_score` 字段
-（只有名次分 `1/(60+rank)`），所以规格该场景里「`raw_score` 与金样逐字节相同」这一半无法核对。
+**R5-Q2 — r5 上 `~` 与符号链接形态仍降级，卡片门禁「I1 的 3 条必须全绿」未达成。** 见 §12。
+需要规划方裁定：非绝对路径是按「只支持绝对路径 + 不支持的配置必须响亮失败」（r4 交付裁定 1、Q11/Q13）
+改判据，还是仍按「同源复审 #3 裁定」1 的「不降级」要求改代码。本轮按 Q11/Q13 给出复现并按 Important 处理。
 
-**Q4 — 「off 对 v0.8.0 逐字节」在 Fleet 面上不可满足。** 录制的两臂显示：0.8.1 自身已与 v0.8.0 在 Fleet 兼容面
-不同（Fleet `memory_search` / `memory_explore` 多了 `path` 与 `withheld_total` 字段；Fleet `recall` 的
-`candidate_count` / `hit_count` 不同），而 native `memory_search` 全部逐字节一致。交付提交不可能同时与 v0.8.0 和
-0.8.1 基线逐字节相同。套件断言可达的部分（0.8.1 已与 v0.8.0 一致的请求上仍一致；其余与 0.8.1 基线一致），
-并用 `test_v080_delta_is_confined_to_the_fleet_surfaces` 把这条既有差异钉住。
+**R5-Q3 — 整条准入抛错时的 `skipped:admission` 没有公开注入入口。** design 裁定 Q1/Q2 允许用私有钩子注入，
+并点名「调用方的准入」指 `NotesIndex._admitted_note_ids`；套件据此用私有钩子。若要求只碰公开面，
+这条场景无法黑盒验证。
 
-**Q5 — `memfw index rebuild` 不刷新 `.memory-hybrid.sqlite`。** 基线与交付 ref 行为相同（既有行为），
-所以「加入受限记忆后重建索引」这条路径无法把新记忆送进 notes 索引。准入场景改用两个全新构建的库，
-并断言受限记忆确实在第二个库的 notes 索引里。
+**R5-Q4 — 14 条非 CJK 基线不在仓库。** design 裁定 Q3 接受自造的 14 条集，金样在基线上录制；
+Q4 已把 `raw_score` 那一半从规格删去，套件只比 id、顺序、score。
 
-**Q6 — 「准入跳过不掩盖其他理由码」点名的 `semantic_empty` 不可构造。** 验收环境里没有配置 embedder，
-两个 ref 的语义侧一律报 `semantic_unavailable`（hybrid / vector / two_stage / recall 实测），
-`semantic_empty`（「语义侧跑了但一条没召回」）因此无法从公开面产生。
-`test_skip_codes.py::test_an_admission_skip_does_not_mask_the_other_reason_codes` 用可达的理由码
-（`keyword_only` + `semantic_unavailable`）验证该场景的实质：跳过码不掩盖其他理由码、不推导 `source_error`、
-health 与 off 逐字节相同。要按字面验证 `semantic_empty` 那一半，需要一个可用的 embedder 或产品侧注入点。
+**R5-Q5 — `memfw index rebuild` 不刷新 `.memory-hybrid.sqlite`。** 基线与交付 ref 行为相同（既有行为）。
+Q7 已把规格改写为「删除 `.memory-hybrid.sqlite` 与 `.memory-hybrid.manifest.json` 后由下一次
+`memory_search` 重建」，`_cjk_vault.rebuild_notes_index` 按此实现。
 
-**Q7 — Scenario Outline 的「事件范围」维度不可构造。** 实测：`memory_search` 的 `scope` 与
-`include_change_events` 参数不按变更事件 id 过滤，`search_scope` 是枚举（传事件 id 会得到 `invalid_scope`），
-记忆 frontmatter 里写 `change_event:` 也不改变可见性。因此「只属于事件 E2 的记忆」无法从公开面造出来，
-该维度没有测试；tenant / source / history / as_of / clearance 五维都有覆盖。
+**R5-Q6 — 「准入跳过不掩盖其他理由码」点名的 `semantic_empty` 不可构造。** 验收环境没有 embedder，
+两个 ref 的语义侧一律报 `semantic_unavailable`。Q15 裁定标注后跳过，实质由
+`test_an_admission_skip_does_not_mask_the_other_reason_codes` 覆盖。
+
+**R5-Q7 — Scenario Outline 的「事件范围」维度不可构造。** 实测 `scope` / `include_change_events` 不按事件 id 过滤、
+`search_scope` 是枚举、frontmatter 的 `change_event:` 不改变可见性。Q16 裁定标注后跳过。
+
+**R5-Q8 — 回应里没有「联合打分已运行」的正向信号。** `retrieval_health.score_kind` 在 off 下同样是 `bm25`，
+`results[].why` 同为 `lexical`，`score` 是名次分。Q14 接受夹具梯度形状的验法（见 §13）。
+
+**R5-Q9 — 会话库回归的「r3 红」只落在 `repair` 字段上。** r3 与 r5 在两种手改状态下**都不**整表重算
+（整表重算是 r4 引入的缺陷，r5 修掉），所以「不整表重算」在两版都成立；只在 r5 成立的是
+`sessions status` 的 `repair: rebuild` 提示与 rebuild 后的完整恢复链路。更强的可观察量
+（一次 ingest 里整表 `INSERT … GROUP BY` 的次数）需要 trace 回调，属白盒，本套件不收。
 
 ## 9. 金样
 
@@ -320,64 +346,51 @@ health 与 off 逐字节相同。要按字面验证 `semantic_empty` 那一半�
 cd tests/acceptance/fix-cjk-short-term-scoring && shasum -a 256 -c MANIFEST.sha256
 ```
 
-## 12. 交付提交上的已知红（r3：1 个根因、3 条测试，其中 1 条不稳定）
+## 12. 交付提交上的已知红（r5：1 个根因、2 条测试，8/8 遍复现）
 
-套件在交付提交 r3 `b458e0e9` 上有 **3 条测试红**，同一个根因：`MEMFW_CATALOG_DB` 的**路径形态**会让联合打分
-降级，或让准入缓存不失效（design「同源复审 #3 裁定」1 点名的 I1 回归面）。
+套件在交付提交 r5 `eebb0684` 上有 **2 条测试红**，同一个根因：`MEMFW_CATALOG_DB` 的**路径形态**——
+当 notes 索引是在非绝对路径 catalog 已配置时**构建**的，联合打分会降级
+（design「同源复审 #3 裁定」1 点名的 I1 回归面里「不降级」那一半）。
 
-**复现率（三轮矩阵合计 12 遍）**：两条「降级」在每一遍都红（**12/12**）；第三条「陈旧」
-（`[tilde-already-built]`）复现 **5/12**——161 条套件那一轮 3/4、162 条那一轮 2/4、164 条这一轮 0/4。
-它是否复现与套件版本、解释器都无关，取决于运行时的外部扰动（见下面第 4 条，报告 Minor 1 / Q13）。
+**复现率**：原样套件（`e38f7dbf`）在 r5 上 **8 遍**（py3.14 ×4、py3.11 ×4），每遍 159 条，
+**失败集合完全相同**：2 failed / 157 passed。r3 的第三条「陈旧」（`[tilde-already-built]`）
+在 8 遍里**一次都没有复现**（0/8；r3 轮是 5/12）。junit：`work/r5-r1-py{314,311}-{1,2,3,4}.xml`。
 
-| 测试 | 现象 |
+| 测试 | 现象（r5） |
 | --- | --- |
-| `test_admission_cache.py::test_a_catalog_change_invalidates_the_cache[tilde-built-with-the-catalog]` | 索引在 `~` 形态的 catalog 已配置时构建 → **每一次**调用都降级：`errors=['fts index unavailable: projection_accounting_mismatch']`、`reasons` 含 `source_error:fts` 与 `source_unavailable:catalog`、score 全 0.0，联合打分根本不运行（tombstone 仍影响可见性） |
-| `test_admission_cache.py::test_a_catalog_change_invalidates_the_cache[tilde-already-built]`（**不稳定**，5/12） | 索引先建好再配 `~` 形态 catalog → 联合打分运行，但 **catalog 变化不使准入缓存失效**：删除 tombstone 后同进程仍返回 `['st-c', 'st-b']`（`st-a` 没回来），应为 `['st-b', 'st-a', 'st-c']` |
+| `test_admission_cache.py::test_a_catalog_change_invalidates_the_cache[tilde-built-with-the-catalog]` | 索引在 `~` 形态的 catalog 已配置时构建 → **每一次**调用都降级：`errors=['fts index unavailable: projection_accounting_mismatch']`、`reasons` 含 `source_error:fts` 与 `source_unavailable:catalog`、score 全 0.0 |
 | `test_admission_cache.py::test_a_catalog_change_invalidates_the_cache[symlink-built-with-the-catalog]` | 索引在符号链接形态的 catalog 已配置时构建 → **第一次**调用降级 `errors=['fts index unavailable: catalog_database_symlink']`，第二次起正常 |
 
-* 绝对路径与相对路径两种形态，在两种索引状态下都正确（增删 tombstone 后「同进程 == 新进程」，且顺序符合公式）。
-* 符号链接形态在索引预建后完全正确（增删都失效）。
-* `~` 形态的**陈旧方向不稳定**：本次运行是「删除 tombstone 后陈旧」，本轮探针里也见过「新增 tombstone 后陈旧」；
-  方向取决于这期间是否有别的进程写过 catalog 库。因此用例同时给两条断言：与新进程逐字节比较，以及不依赖
-  新进程扰动的公式期望序（`STATS_TOMBSTONED_ORDER` / `STATS_EXPECTED_ORDER`）。
+* **这两种形态的缓存失效在 r5 上是好的**：`test_catalog_path_forms.py`（8 个参数）在 r5 上全绿——
+  tombstone 增删后同进程 == 新进程、可见性双向变化、降级在 `errors` 里说明；同一模块在 r3 上红 5/5
+  （`[tilde-already-built]` 读到旧准入）。所以 I1 的「缓存不失效」那一半已修好，红的只是「不降级」那一半。
+* **逐格降级形态**（模块自己记录，`MEMFW_FORMS_RECORD` → `forms3-r5-py314-record.jsonl`）：
+  `tilde/built-with-the-catalog` **每一次**调用都降级；`symlink/built-with-the-catalog` **只在第一次**
+  调用降级（`catalog_database_symlink`），之后正常；其余 6 格从不降级。r3 上是同一张表。
+  模块对降级的容忍因此是显式的：只有 `TOLERATED_DEGRADATION` 那一格允许**被测量**的回答降级，
+  其它格一旦降级就响亮失败；第一次调用不再被丢弃，必须响亮。
+* r5 的 CHANGELOG 与 docs 写明 `MEMFW_CATALOG_DB` 只支持指向 catalog 文件本身的绝对路径，
+  `~`、相对路径、符号链接都不支持，并写明 `catalog_database_symlink` / `projection_accounting_mismatch`
+  是 0.8.1 起就有的降级码。实测：相对路径（两种索引状态）与符号链接（索引预建）在 r5 上**能正常工作**。
 * 规格原文：「任一记忆文件被编辑、新增、删除或原子替换，或 catalog 任一项变化后，下一次查询 SHALL 重新计算准入」。
-* 判定：Important（I1：catalog 形态会让联合打分降级或读到旧准入；design 裁定必修、不降级、r4 修）。
+* 判定：**Important**（Q11/Q13：r5 上 `~` 仍降级 → 给出复现并按 Important 处理）。
+  卡片门禁「I1 的 3 条必须全绿」因此**未达成**，见报告结论与 §8 R5-Q2。
 
-### 12.1 上一轮（r2）已修、本轮确认转绿
+### 12.1 r3 的三条红在 r5 上的去向
 
-| r2 的红 | r3 上的状态 |
+| r3 的红 | r5 上的状态 |
 | --- | --- |
-| `test_setting.py::test_invalid_environment_value_stops_startup[]`（空串） | 已按 r3 补句 / I2 改写为「空串按未设置」，转绿 |
-| `test_setting.py::test_max_sections_environment_rejects_other_values[]`（空串） | 同上，转绿 |
-| `test_failure_modes.py::test_partial_admission_failure_is_not_silent` | 已按「同源复审 #3 裁定」5 / r4 修订改写为两条「单条记忆读不了」测试，转绿 |
+| `[tilde-built-with-the-catalog]`（降级） | **仍红**，8/8（r3 也是 12/12） |
+| `[symlink-built-with-the-catalog]`（降级） | **仍红**，8/8（r3 也是 12/12） |
+| `[tilde-already-built]`（陈旧，不稳定） | **0/8 复现**；新回归 `test_catalog_path_forms.py` 在 r5 上 8/8 绿、在 r3 上 5/5 红 |
 
-### 12.2 r2 报告里仍需留意的一项（r3 未变）
+### 12.2 r2 轮已修、r3 确认转绿的三条（r5 未变）
 
-上一轮报告的 Q4（off 与 v0.8.0 在 Fleet 面上不可同时逐字节一致）不是缺陷而是既有差异，套件只钉可达的部分。
-
-### 12.3 上一轮（r2）的原始记录（保留备查）
-
-| 测试 | 现象 |
+| r2 的红 | 状态 |
 | --- | --- |
-| `test_setting.py::test_invalid_environment_value_stops_startup[]` | `MEMFW_SEARCH_CJK_SHORT_SCORING=""` 既不报配置错误也不阻止启动，回应与 off 逐字节相同 |
-| `test_setting.py::test_max_sections_environment_rejects_other_values[]` | `MEMFW_SEARCH_CJK_SHORT_SCORING_MAX_SECTIONS=""` 不报配置错误，上限按默认值生效 |
-| `test_failure_modes.py::test_partial_admission_failure_is_not_silent` | 单个记忆的准入文档抛错时，该记忆被静默丢掉、联合打分继续、`errors` 为空，可见顺序与健康情况不同 |
-
-* 规格原文：「环境变量 `MEMFW_SEARCH_CJK_SHORT_SCORING` 存在时 SHALL 覆盖 vault.yaml。任何其他取值（其他字符串、
-  布尔、数字、映射）SHALL 被当作配置错误报告，SHALL NOT 静默按 off 或 bm25 处理。」
-* 交付 ref 把「存在但为空」的环境变量当作未设置：既不覆盖 vault.yaml，也不报错。
-* 对照：纯空白值（`" "`、`"\t"`、`"\n"`）、其余非法值、以及 vault.yaml 里的空串（`''` / `""`）都正确报配置错误。
-* 判定：Important（违反显式 SHALL NOT，且 yaml 侧与 env 侧行为不一致）。
-
-第二个根因（部分准入失败）：
-
-* 文档原文：「If the caller's admission cannot be evaluated (it raises), the joint scoring is not attempted:
-  the original order is returned and `errors` carries `cjk_short_scoring_skipped:admission`.」
-* 交付 ref 在**单个**记忆的准入文档抛错时继续联合打分，只把该记忆从候选里去掉；`errors` 为空。
-  调用方看不到任何信号，结果与健康情况不同（少一条记忆、其余顺序改变）。
-* 判定：Important（文档规定的 fail-safe 在部分失败时不成立，且静默改变答案）。
-
-（以上是 r2 轮的原始记录；r3 上这三条已按 §12.1 收口，本轮的裁定见 §12 开头与报告。）
+| `test_setting.py::test_invalid_environment_value_stops_startup[]`（空串） | 按 r3 补句 / I2 改写为「空串按未设置」，绿 |
+| `test_setting.py::test_max_sections_environment_rejects_other_values[]`（空串） | 同上，绿 |
+| `test_failure_modes.py::test_partial_admission_failure_is_not_silent` | 按「同源复审 #3 裁定」5 / r4 修订改写为两条「单条记忆读不了」测试，绿 |
 
 ## 13. 已知限制
 
@@ -414,48 +427,68 @@ cd tests/acceptance/fix-cjk-short-term-scoring && shasum -a 256 -c MANIFEST.sha2
   即使隐藏行被错误计入 N / avgdl / df 也不会翻掉可见顺序；「语料统计只算可见行」由
   `test_admission.py` 的 stats 夹具（计入即翻序）钉住。
 
-## 14. 变异测试（套件区分力）
+* 原生入口没有 `memory_explore` / `recall`（三版一致），所以关闭态矩阵只能非对称；见 §8 R5-Q1。
+* `test_catalog_path_forms.py` 在**降级**回答上只钉「可见集合 + 新鲜度 + 响亮」，不钉公式顺序：
+  降级时排序退回原路径，公式不适用；「不降级」由 `test_admission_cache.py` 的断言负责并单独报告（§12）。
+  降级本身不是无条件的：只有已知缺陷那一格（`TOLERATED_DEGRADATION` = `tilde/built-with-the-catalog`）
+  允许**被测量**的回答降级，其余 7 格一旦降级就响亮失败；**第一次**调用不再被丢弃，它必须响亮
+  （r5 上符号链接形态在「索引还要现建」的那一次调用降级，见 §12），并把逐格降级形态写进
+  `MEMFW_FORMS_RECORD` 指定的 JSONL。
+* `test_sessions_meta.py` 的断言顺序是**结构在前、提示在后**：标记行（整表重算与否）与脏键行、
+  `conversations list` 回退先判，`repair: rebuild` 最后判。r3 停在提示那一半（代理红），
+  r4 `094031b5` 停在标记行那一半（行为红：整表重算把坏行修好了），r5 全绿（见 §14）。
+* `test_sessions_meta.py` 的 ingest 入口是产品 Python API（`ConversationStore.ingest` + 注册进
+  `memfw.history.sources.READERS` 的自造 reader）：没有能 ingest 任意 agent 源的命令行。
+  观察到的一切都是公开面（`sessions status|rebuild`、`conversations list`）加只读 SQLite 内省，
+  手改本身是 SQLite 故障注入。计时断言用「干净 meta 上同形状的增量 ingest」做基线，
+  结构断言（标记行、脏键行、`repair`）承担判定。
+* 会话库回归的语料是 40 会话 × 100 turn：整表重算与否由标记行结构判定，不靠耗时；耗时只作旁证
+  （r5 手改态 0.083–0.089 s，r3 手改态 0.066–0.073 s，健康态 0.062–0.078 s）。
 
-在沙箱里把交付 ref 的源码改坏再跑套件（驱动 `work/mut_r3final_driver.py`，沙箱 `work/mut-r3b-yvz2/`，
-最终一轮的驱动 `work/mut_r3final2_driver.py`、结果 `work/mut_r3final2_results.json`、日志 `work/mut_r3final2_driver.log`；
-前两轮的过程证据保留在 `work/mut_r3_driver.py`、`work/mut_r3b*`、`work/mut_r3final*`）。本轮 **13 个变异**，
-编号与 r2 那一轮不同（r2 的 M01–M27 见 §14.1）。**13 / 13 全部被杀死**，没有 survived，也没有 turned_green。
+## 14. 本轮的区分力证据（r3 红 / r5 绿）
 
-判定口径：目标模块里已有「交付提交上本来就红」的测试时（`test_admission_cache.py` 的 3 条 catalog 红），
-不能用退出码判杀死，要比较**失败集合**与未变异时的差集（`new=` 新增失败、`green=` 意外转绿）。
-驱动先校验锚点存在且唯一（`anchor_hits`），命中数不对就判「不可构造」——所以下表的「存活」是真实存活。
+本轮**不重做源码变异**：独立验收作者不读 `src/`、`packages/`、开发者单测，无法在不读源码的前提下构造
+锚点变异（r3 轮的 13 个变异由 `work/mut_r3final2_driver.py` 在沙箱里完成，过程与结果保留在
+`work/mut_r3final2_*`、`work/mut-r3b-yvz2/`）。本轮新增的两组回归用**被测对象本身**做区分力证据：
+r3 是「坏」的版本，r5 是「好」的版本。
 
-| 变异 | 把什么改坏 | 目标模块 | 判定 | 新增失败 |
+| 回归 | r3 `b458e0e9` | r4 `094031b5` | r5 `eebb0684` | 红的断言 |
 | --- | --- | --- | --- | --- |
-| M05 | 语料统计（N / avgdl）把不可见行也算进去 | `test_admission.py`、`test_admission_cache.py` | killed | 7 |
-| M06 | 节数上限按「全部节」而不是「可见节」计数 | `test_section_cap_visible.py` | killed | 5 |
-| M07 | 上限比较 off-by-one（等于上限就跳过） | `test_section_cap_visible.py` | killed | 5 |
-| M09 | 准入缓存代际忽略 ctime | `test_failure_modes.py`、`test_admission_cache.py` | killed（**补测后**） | 1 |
-| M10 | 准入缓存代际忽略 catalog 库 / `-wal` 的签名 | `test_admission_cache.py` | killed（**补测后**） | 1 |
-| M13 | 环境变量空串被当成有效值（不再回退 vault.yaml / off） | `test_setting.py` | killed | 3 |
-| M14 | `search` / `search.fts` 非映射时不再报错 | `test_setting.py` | killed | 3 |
-| M16 | 读不了的记忆仍被准入集合收下 | `test_failure_modes.py` | killed（**补测后**） | 1 |
-| M17 | Fleet 兼容模式下不跑联合打分 | `test_fleet_recall_parity.py`、`test_section_cap_visible.py` | killed | 3 |
-| M20 | off 态下仍跑联合打分 | `test_off_v080.py`、`test_off_unchanged.py` | killed | 7 |
-| M21 | 准入判定忽略 tenant 维度 | `test_admission_dimensions.py` | killed | 1 |
-| M22 | 跳过码被推导成理由码（跳过不再豁免） | `test_skip_codes.py` | killed | 4 |
-| M23 | 理由码表新增一个 `cjk_` 码 | `test_skip_codes.py` | killed | 1 |
+| `test_catalog_path_forms.py`（8 参数） | **5/5 遍红**（py3.14 ×3、py3.11 ×2；每遍 8 参数里 1 条红） | 8/8 绿（缓存失效在 r4 已修好） | 8/8 绿 | `[tilde-already-built]` 加 tombstone 之后：同进程读到了旧准入（catalog 的变化没有让缓存失效） |
+| `test_sessions_meta.py`（2 参数） | **2/2 红（代理红）** | **2/2 红（行为红）** | 2/2 绿 | r3：stale 的会话汇总表应提示 `repair: rebuild`（status 只有 `{"state": "stale", "sessions": 40}`）；r4：整表重算发生了——未变化会话的坏行被修好了 |
 
-* **M16 补测前存活**：原两条「读不了」测试是「先破坏文件、再首次检索」，notes 索引里没有那条记忆的节，
-  统计污染不可观测（见 §13）。补的 `test_a_visible_memory_that_cannot_be_read_is_not_counted_in_the_statistics`
-  杀死它（新增失败正是这一条）。
-* **M09 / M10 补测前存活 = 套件缺口，不是等价变异**：这两条变异改的是准入缓存的**代际摘要**
-  （M09 丢掉 `st_ctime_ns`，M10 丢掉 catalog 库与 `-wal` 的签名）。套件原有的
-  `test_a_memory_file_change_invalidates_the_cache[same-size-same-mtime]` 与
-  `test_a_catalog_change_invalidates_the_cache[absolute]` 都在**第一次调用之后立刻改写**——
-  而产品首次检索会写 catalog 库（投影注册）并刷新它的 ctime，代际因此落在 2 秒 racy 窗口内
-  （`settled=False`），准入集合**根本没有写进缓存**；此时「重算」与「命中旧缓存」在公开面上不可区分，
-  两条变异都能存活。补的 `test_a_same_size_same_mtime_change_invalidates_a_warm_cache` 与
-  `test_a_catalog_change_invalidates_a_warm_cache` 先静置 `SETTLE_SECONDS = 3.0` 让代际 settled、
-  缓存真正变热，再做同一个改写——两条变异都被杀死。
-* 补的这两条测试只断言响应与顺序（`after.ids`、`after.text == fresh_after.text`、
-  `STATS_TOMBSTONED_ORDER`），**没有**读产品的缓存对象（`hits` / `misses` 这类模块属性），
-  保持纯公开面；r3 上两条都通过。
+* 0.8.1 基线（`16160df2`）上这两组回归同样红，而且红得更彻底：四形态 8 个参数里 **7 条红**
+  （基线没有联合打分，顺序不按公式；唯一绿的是 `[tilde-built-with-the-catalog]`——基线上 `~` 形态同样
+  响亮降级，符合本模块「降级必须响亮」的契约）；会话库 **2/2 红**，且红在预置阶段
+  （0.8.1 的 `memfw conversations` 根本没有 `sessions` 子命令，退出码 2）。
+* 四形态回归比 r3 套件自带的 `[tilde-already-built]` 稳定得多：r3 套件那条在 r3 上 12 遍只红 5 次
+  （它在第一次调用之后立刻改写，缓存常常还没变热），本模块先静置 `SETTLE_SECONDS = 3.0` 让缓存真正变热，
+  于是 r3 上 5/5 复现。
+* 会话库回归的两种红要分开看：**r3 是代理红**（r3 从来没有这个缺陷，只差 r5 新增的 `repair` 提示字段，
+  见 §8 R5-Q9）；**r4 `094031b5` 才是行为红**——r4 引入了「每次 sync 整表重算」，标记行被修好
+  （`sessions5-r4-py314.xml`，断言原文「整表重算发生了——未变化会话的坏行被修好了」）。
+  断言顺序因此是结构在前、提示在后。实测耗时也印证：r4 手改态 ingest **0.186–0.191 s**，
+  而 r3 0.030–0.041 s、r5 0.024–0.040 s（同一 store、同一形状）。
+  注意耗时阈值（`5 × healthy + 0.5` = 0.66 s）**抓不住** r4，判定完全由结构断言承担（§13）。
+* 四形态回归在 r4 上是 **8/8 绿**（`forms3-r4-py314.xml`）：缓存失效那一半在 r4 就修好了，
+  r3 的红只属于 r3。两组回归因此指向两个不同的版本：四形态 → r3 坏、r4 起好；
+  会话库 → r4 坏、r5 好。
+* **Q10 的反序 PRAGMA 臂没有 r3/r5 区分力**：`test_cjk_ranking.py` 在 r3 与 r5 上同为 11 passed
+  （对抗审查独立复跑确认），它是一条面向未来的守卫，不是本轮的区分力证据。
+* 其余改动的区分力：Q10 的反序 PRAGMA 臂（`test_ties_do_not_depend_on_the_order_the_candidates_are_read_in`）
+  在 r5 上通过；Q5 的 `test_the_split_is_meaningful_and_satisfiable` 用两臂金样钉住前提，
+  前提不成立时会响亮失败；三处 skip（Q12/Q15/Q16）的用例体里都留了「若被执行就失败」的断言，
+  skip 标记被移除时会立刻暴露。
+
+### 14.1 r3 轮的变异记录（13 个，全部杀死；保留备查）
+
+在沙箱里把 r3 交付 ref 的源码改坏再跑套件（驱动 `work/mut_r3final2_driver.py`，沙箱
+`work/mut-r3b-yvz2/`，结果 `work/mut_r3final2_results.json`、日志 `work/mut_r3final2_driver.log`）：
+M05（语料统计算进不可见行）、M06（上限按全部节计数）、M07（上限 off-by-one）、M09（代际忽略 ctime）、
+M10（代际忽略 catalog 库 / `-wal` 签名）、M13（空串当成有效值）、M14（`search` 非映射不报错）、
+M16（读不了的记忆仍进准入集合）、M17（Fleet 模式不跑联合打分）、M20（off 态仍跑联合打分）、
+M21（准入忽略 tenant）、M22（跳过码被推导成理由码）、M23（理由码表新增 `cjk_` 码）——
+**13/13 全部被杀死**；M09 / M10 / M16 是补测后杀死的（见 r3 报告 §5.1）。
 
 ### 14.1 上一轮（r2）的变异记录（编号体系不同，保留备查）
 

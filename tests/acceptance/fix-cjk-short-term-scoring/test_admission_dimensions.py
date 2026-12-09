@@ -35,6 +35,7 @@ import _cjk_env as cjk_env
 import _cjk_matrix as cjk_matrix
 import _cjk_surface as surface
 import _cjk_vault as cjk_vault
+import pytest
 
 QUERY = cjk_vault.STATS_QUERY
 #: The order the spec formula gives for the three visible rows alone.
@@ -313,3 +314,34 @@ def test_admission_does_not_change_a_query_that_never_takes_the_joint_path(
     assert cjk_off.text != cjk_on.text, (
         f"同一台 vault 上的 CJK 查询在 bm25 下没有变化（{cjk_on.ids}），开关可能没接上"
     )
+
+
+# --------------------------------------------------------------------------- #
+# Scenario Outline: 事件范围（公开入口构造不出，按裁定标注后跳过）
+# --------------------------------------------------------------------------- #
+@pytest.mark.skip(
+    reason=(
+        "Q16（design「minimax r3 验收 REJECT 的裁定」）：变更事件范围这一维无法从公开入口"
+        "构造（scope / include_change_events 不按事件 id 过滤，search_scope 是枚举），"
+        "由开发单测覆盖。"
+    )
+)
+def test_a_memory_of_another_change_event_does_not_change_the_visible_scores(
+    tmp_path: Path,
+) -> None:
+    """Requirement: 不可见行不影响可见行的分数
+    Scenario Outline: 每个准入维度都不影响可见分数 (事件范围)
+
+    GIVEN 合成 trigram vault，设置为 bm25，限定变更事件范围 E1 调用，记下一条 CJK
+         查询的可见记忆 id、顺序和 score
+    WHEN 加入一条只属于事件 E2 的记忆，正文含相同的 CJK 短词，刷新 notes 索引后以相同条件再调用
+    THEN 可见记忆的 id、顺序和 score 与加入前相同，且新记忆不出现在结果中
+
+    Skipped on purpose: measured on both refs, `memory_search` has no public way
+    to limit the change-event range -- `scope` / `include_change_events` do not
+    filter by event id and `search_scope` is an enum (an event id answers
+    `invalid_scope`), and a `change_event:` frontmatter key does not change
+    visibility.  The other five dimensions (tenant, source, history, as_of,
+    clearance) each have a test with a control arm.
+    """
+    raise AssertionError("此测试按 Q16 标注跳过；若它被执行，说明 skip 标记被移除了")

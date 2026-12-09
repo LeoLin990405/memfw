@@ -5,6 +5,18 @@ The matrix is fixed by the spec scenario "off 态金样":
 memory_search (limit 1/5/10/50), memory_explore, recall (5 intents), over
 queries covering pure English, pure Chinese, mixed, 2-character Chinese and
 quoted phrases, in native and Fleet compatibility mode.
+
+The request set is **asymmetric on purpose**.  `tools/list` on v0.8.0
+(`9f8ecc93`), on the 0.8.1 baseline (`16160df2`) and on the r5 delivery
+(`eebb0684`) exposes `memory_explore` and `recall` on the Fleet
+compatibility surface only: the native surface answers `tools/list` with 15
+tools and neither of them (the Fleet surface with 27, identical on all three
+refs).  The off-state requirement therefore compares the native
+`memory_search` requests against v0.8.0 and every Fleet request against
+0.8.1 (design「minimax r3 验收 REJECT 的裁定」Q5); the spec's wording
+"原生入口（原生模式的 memory_search、memory_explore、recall）" is raised as a
+QUESTION in the r5 acceptance report, because no ref under test has a native
+`memory_explore` or `recall` to compare.
 """
 
 from __future__ import annotations

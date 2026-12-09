@@ -87,6 +87,12 @@ KEEP_VARS = frozenset(
         "MEMFW_PERF_RECORD",
         # The same for the 4k-section latency gate (test_latency_gate.py).
         "MEMFW_LATENCY_GATE_RECORD",
+        # Where test_sessions_meta.py appends its measured ingest seconds (never
+        # a product variable; the runner passes it through).
+        "MEMFW_SESSIONS_META_RECORD",
+        # Where test_catalog_path_forms.py appends its per-cell degradation
+        # pattern (never a product variable; the runner passes it through).
+        "MEMFW_FORMS_RECORD",
         # Applies the baseline strict-xfail marks (see _cjk_baseline.py).
         "MEMFW_BASELINE_XFAIL",
     }
