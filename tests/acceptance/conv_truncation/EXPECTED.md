@@ -3,13 +3,15 @@
 The suite has nine files.  The round-9 file `test_conv_truncation_r9.py` is
 described first, then round 8, 7, 6, 5 and 4.
 
-**Round 9, frozen on r8 `82d2cd43`:** the 104 round-9 nodes that are red on
-r8 carry `xfail(strict=True, raises=AssertionError)` (listed in `R8_RED` in
-the file).  All other nodes carry no marker (round 8 removed every earlier
-marker; planner rulings 「依据复审 #7」 验收口径 (4)).  The historical tables
-below still name the nodes that were marked and the baselines on which they
-failed.  Any run whose counts differ from these tables is a regression or a
-new baseline fact and must be investigated, not papered over.
+**Since test round 9 (r9 `48d2cb64`) no node carries an xfail marker.**
+The 104 round-9 nodes red on r8 `82d2cd43` carried
+`xfail(strict=True, raises=AssertionError)` while the suite was frozen on r8
+(suite commit `33a76ecf`, set `R8_RED`); they are removed now, as round 8
+removed every earlier marker (planner rulings 「依据复审 #7」 验收口径 (4)).
+The historical tables below still name the nodes that were marked and the
+baselines on which they failed; run them today without `--runxfail`.  Any
+run whose counts differ from these tables is a regression or a new baseline
+fact and must be investigated, not papered over.
 
 ## round 9 — `test_conv_truncation_r9.py` (182 nodes)
 
@@ -40,10 +42,14 @@ on `c2dfd5b3`.
 Red on r8: **104** (`R8_RED`), every failure an `AssertionError`
 (preconditions raise `PreconditionError`).
 
-- r8 `82d2cd43`, frozen suite: `78 passed, 104 xfailed`; with `--runxfail`:
-  `104 failed, 78 passed`.
-- r9 `48d2cb64` with the markers still on: `104 failed, 78 passed` (every
-  failure `[XPASS(strict)]`).
+- Frozen suite `33a76ecf` (markers on), r8 `82d2cd43`: round-9 file
+  `78 passed, 104 xfailed`; whole directory `342 passed, 104 xfailed`
+  (3.14 and 3.11).
+- Same frozen suite on r9 `48d2cb64`: round-9 file `104 failed, 78 passed`
+  (every failure `[XPASS(strict)]`).
+- Final suite (no markers), whole directory (446 nodes): r8 `82d2cd43`
+  `104 failed, 342 passed`; r9 `48d2cb64` `446 passed` (3.14 and 3.11, twice
+  each).
 
 ### What the round-9 file deliberately does not cover
 

@@ -29,9 +29,10 @@ The closed state (no change in effect) is compared byte for byte with the
 v0.8.1 release ``c2dfd5b3``: the golden values in ``golden_r9_v081.py`` were
 captured there by ``capture_golden_r9.py``.
 
-Nodes that are red on r8 ``82d2cd43`` carried ``xfail(strict=True)`` while
-the suite was frozen on r8; the markers are removed for r9 (EXPECTED.md lists
-them).  Everything is synthetic; the only sockets go to a loopback stand-in.
+The 104 nodes red on r8 ``82d2cd43`` carried ``xfail(strict=True,
+raises=AssertionError)`` while the suite was frozen on r8 (suite commit
+``33a76ecf``, set ``R8_RED``); the markers are removed for r9 ``48d2cb64``.
+Everything is synthetic; the only sockets go to a loopback stand-in.
 """
 
 from __future__ import annotations
@@ -55,135 +56,6 @@ from test_conv_truncation_r4 import (  # noqa: F401 -- fixtures are used by name
 from test_conv_truncation_r6 import _require, run_from_disk
 from test_conv_truncation_r7 import _assert_refused_bad_option, _read_both, _write
 from test_conv_truncation_r8 import fanout_yaml, read_in_child
-
-#: Node ids (``test[param-id]``) red on r8 ``82d2cd43``.  While the suite was
-#: frozen on r8 each of them carried ``xfail(strict=True, raises=AssertionError)``.
-R8_RED: frozenset[str] = frozenset(
-    {
-        "test_alias_expansion_over_the_cap_names_the_reason",
-        "test_auditor_b_1000_entry_merge_sample_reads",
-        "test_configure_refuses_to_write_the_sentinel",
-        "test_explicit_tag_on_money_is_bad_option[float-max_run_cost_usd]",
-        "test_explicit_tag_on_money_is_bad_option[float-price_in_per_mtok]",
-        "test_explicit_tag_on_money_is_bad_option[float-price_out_per_mtok]",
-        "test_explicit_tag_on_money_is_bad_option[int-max_run_cost_usd]",
-        "test_explicit_tag_on_money_is_bad_option[int-price_in_per_mtok]",
-        "test_explicit_tag_on_money_is_bad_option[int-price_out_per_mtok]",
-        "test_explicit_tag_on_money_is_bad_option[str-max_run_cost_usd]",
-        "test_explicit_tag_on_money_is_bad_option[str-price_in_per_mtok]",
-        "test_explicit_tag_on_money_is_bad_option[str-price_out_per_mtok]",
-        "test_explicit_tag_on_money_is_bad_option[verbatim-float-max_run_cost_usd]",
-        "test_explicit_tag_on_money_is_bad_option[verbatim-float-price_in_per_mtok]",
-        "test_explicit_tag_on_money_is_bad_option[verbatim-float-price_out_per_mtok]",
-        "test_large_plain_config_reads_with_or_without_one_alias[one-alias]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-alias-max_run_cost_usd-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-alias-max_run_cost_usd-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-alias-max_run_cost_usd-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-alias-max_run_cost_usd-quoted-str]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-alias-price_in_per_mtok-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-alias-price_in_per_mtok-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-alias-price_in_per_mtok-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-alias-price_in_per_mtok-quoted-str]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-alias-price_out_per_mtok-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-alias-price_out_per_mtok-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-alias-price_out_per_mtok-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-alias-price_out_per_mtok-quoted-str]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-merge-max_run_cost_usd-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-merge-max_run_cost_usd-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-merge-max_run_cost_usd-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-merge-max_run_cost_usd-quoted-str]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-merge-price_in_per_mtok-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-merge-price_in_per_mtok-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-merge-price_in_per_mtok-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-merge-price_in_per_mtok-quoted-str]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-merge-price_out_per_mtok-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-merge-price_out_per_mtok-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-merge-price_out_per_mtok-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-merge-price_out_per_mtok-quoted-str]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-tagged-merge-max_run_cost_usd-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-tagged-merge-max_run_cost_usd-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-tagged-merge-max_run_cost_usd-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-tagged-merge-max_run_cost_usd-quoted-str]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-tagged-merge-price_in_per_mtok-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-tagged-merge-price_in_per_mtok-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-tagged-merge-price_in_per_mtok-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-tagged-merge-price_in_per_mtok-quoted-str]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-tagged-merge-price_out_per_mtok-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-tagged-merge-price_out_per_mtok-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-tagged-merge-price_out_per_mtok-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[conversations-tagged-merge-price_out_per_mtok-quoted-str]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[options-alias-max_run_cost_usd-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[options-alias-max_run_cost_usd-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[options-alias-max_run_cost_usd-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[options-alias-max_run_cost_usd-quoted-str]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[options-alias-price_in_per_mtok-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[options-alias-price_in_per_mtok-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[options-alias-price_in_per_mtok-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[options-alias-price_in_per_mtok-quoted-str]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[options-alias-price_out_per_mtok-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[options-alias-price_out_per_mtok-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[options-alias-price_out_per_mtok-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[options-alias-price_out_per_mtok-quoted-str]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-merge-max_run_cost_usd-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-merge-max_run_cost_usd-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-merge-max_run_cost_usd-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-merge-max_run_cost_usd-quoted-str]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-merge-price_in_per_mtok-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-merge-price_in_per_mtok-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-merge-price_in_per_mtok-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-merge-price_in_per_mtok-quoted-str]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-merge-price_out_per_mtok-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-merge-price_out_per_mtok-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-merge-price_out_per_mtok-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-merge-price_out_per_mtok-quoted-str]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-tagged-merge-max_run_cost_usd-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-tagged-merge-max_run_cost_usd-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-tagged-merge-max_run_cost_usd-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-tagged-merge-max_run_cost_usd-quoted-str]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-tagged-merge-price_in_per_mtok-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-tagged-merge-price_in_per_mtok-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-tagged-merge-price_in_per_mtok-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-tagged-merge-price_in_per_mtok-quoted-str]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-tagged-merge-price_out_per_mtok-hex-0x10]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-tagged-merge-price_out_per_mtok-int]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-tagged-merge-price_out_per_mtok-octal-017]",
-        "test_money_in_a_brought_in_mapping_is_bad_option[root-tagged-merge-price_out_per_mtok-quoted-str]",
-        "test_nesting_over_64_in_a_file_with_aliases_is_too_deep",
-        "test_read_config_keeps_brought_in_money_like_v081[merge-defaults]",
-        "test_read_config_keeps_brought_in_money_like_v081[shared-anchor]",
-        "test_sentinel_already_on_disk_is_not_written_back[budget]",
-        "test_sentinel_already_on_disk_is_not_written_back[privacy]",
-        "test_sentinel_already_on_disk_is_not_written_back[vault-id]",
-        "test_validator_a_293_byte_4x10_sample_reads",
-        "test_write_back_keeps_original_prices_like_v081[merge-defaults-budget]",
-        "test_write_back_keeps_original_prices_like_v081[merge-defaults-privacy]",
-        "test_write_back_keeps_original_prices_like_v081[merge-defaults-vault-id]",
-        "test_write_back_keeps_original_prices_like_v081[root-merge-budget]",
-        "test_write_back_keeps_original_prices_like_v081[root-merge-privacy]",
-        "test_write_back_keeps_original_prices_like_v081[root-merge-vault-id]",
-        "test_write_back_keeps_original_prices_like_v081[shared-anchor-budget]",
-        "test_write_back_keeps_original_prices_like_v081[shared-anchor-privacy]",
-        "test_write_back_keeps_original_prices_like_v081[shared-anchor-vault-id]",
-    }
-)
-
-_R8_XFAIL = pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="red on r8 82d2cd43; closed by r9 (rulings 依据复审 #8)",
-)
-
-
-def _p(test: str, *values: Any, id: str) -> Any:  # noqa: A002 -- pytest's name
-    """``pytest.param`` carrying the r8 strict xfail when the node is in ``R8_RED``."""
-    marks = [_R8_XFAIL] if f"{test}[{id}]" in R8_RED else []
-    return pytest.param(*values, id=id, marks=marks)
-
-
-def _r8(test: Any) -> Any:
-    """The r8 strict xfail for an unparametrised test in ``R8_RED``."""
-    return _R8_XFAIL(test) if test.__name__ in R8_RED else test
-
 
 MONEY_KEYS = ("price_in_per_mtok", "price_out_per_mtok", "max_run_cost_usd")
 
@@ -305,8 +177,7 @@ def _new_run(
 # ---------------------------------------------------------------------------
 
 I14_CASES = [
-    _p(
-        "test_money_in_a_brought_in_mapping_is_bad_option",
+    pytest.param(
         route,
         key,
         kind,
@@ -433,11 +304,7 @@ TAGS: dict[str, tuple[str, str]] = {
 
 @pytest.mark.parametrize(
     ("tag", "key"),
-    [
-        _p("test_explicit_tag_on_money_is_bad_option", tag, key, id=f"{tag}-{key}")
-        for tag in TAGS
-        for key in MONEY_KEYS
-    ],
+    [pytest.param(tag, key, id=f"{tag}-{key}") for tag in TAGS for key in MONEY_KEYS],
 )
 def test_explicit_tag_on_money_is_bad_option(
     tag: str,
@@ -462,7 +329,6 @@ def test_explicit_tag_on_money_is_bad_option(
         _assert_refused_bad_option(report, endpoint, setup)
 
 
-@_r8
 def test_explicit_tag_on_a_non_money_option_is_sent_control(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -513,7 +379,7 @@ def _write_back(vault: Path, path: str) -> None:
 
 @pytest.mark.parametrize(
     "name",
-    [_p("test_read_config_keeps_brought_in_money_like_v081", n, id=n) for n in golden.I15_INPUTS],
+    [pytest.param(n, id=n) for n in golden.I15_INPUTS],
 )
 def test_read_config_keeps_brought_in_money_like_v081(name: str, tmp_path: Path) -> None:
     """I15 (首选修法): ``Repository.read_config()`` on a vault whose money is
@@ -530,11 +396,7 @@ def test_read_config_keeps_brought_in_money_like_v081(name: str, tmp_path: Path)
 
 @pytest.mark.parametrize(
     ("name", "path"),
-    [
-        _p("test_write_back_keeps_original_prices_like_v081", n, w, id=f"{n}-{w}")
-        for n in golden.I15_INPUTS
-        for w in golden.WRITE_PATHS
-    ],
+    [pytest.param(n, w, id=f"{n}-{w}") for n in golden.I15_INPUTS for w in golden.WRITE_PATHS],
 )
 def test_write_back_keeps_original_prices_like_v081(name: str, path: str, tmp_path: Path) -> None:
     """I15 回归: ``memfw privacy new-default shared``, ``memfw budget configure
@@ -560,7 +422,6 @@ def golden_normalise(text: str) -> str:
     return capture_golden_r9.normalise(text)
 
 
-@_r8
 def test_configure_refuses_to_write_the_sentinel(tmp_path: Path) -> None:
     """I15 另加防线: a write-back of a config whose money holds the sentinel
     raises and leaves ``vault.yaml`` byte-for-byte unchanged."""
@@ -583,7 +444,7 @@ def test_configure_refuses_to_write_the_sentinel(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "path",
-    [_p("test_sentinel_already_on_disk_is_not_written_back", w, id=w) for w in golden.WRITE_PATHS],
+    [pytest.param(w, id=w) for w in golden.WRITE_PATHS],
 )
 def test_sentinel_already_on_disk_is_not_written_back(path: str, tmp_path: Path) -> None:
     """I15 另加防线 through the real commands: a ``vault.yaml`` that already
@@ -619,7 +480,6 @@ def _assert_reads(vault: Path) -> list[Any]:
     return out
 
 
-@_r8
 def test_validator_a_293_byte_4x10_sample_reads(tmp_path: Path) -> None:
     """上限口径: validator A's r8 observation O1 -- the 293-byte, 4-level,
     fan-out-10 alias tree (10^4 leaves at the deepest level) reads in both
@@ -647,7 +507,6 @@ def _merge_1000_text() -> str:
     return "\n".join(lines) + "\n"
 
 
-@_r8
 def test_auditor_b_1000_entry_merge_sample_reads(tmp_path: Path) -> None:
     """上限口径: auditor B's M20 sample -- 1000 entries, each ``<<: *d`` of a
     50-key default mapping -- reads in both readers, each entry with 51
@@ -666,8 +525,8 @@ _BIG = 120_000
 @pytest.mark.parametrize(
     "aliases",
     [
-        _p("test_large_plain_config_reads_with_or_without_one_alias", False, id="no-alias"),
-        _p("test_large_plain_config_reads_with_or_without_one_alias", True, id="one-alias"),
+        pytest.param(False, id="no-alias"),
+        pytest.param(True, id="one-alias"),
     ],
 )
 def test_large_plain_config_reads_with_or_without_one_alias(aliases: bool, tmp_path: Path) -> None:
@@ -696,7 +555,6 @@ def _named_fanout(depth: int, fan: int) -> str:
     return "\n".join(lines) + "\n"
 
 
-@_r8
 def test_alias_expansion_over_the_cap_names_the_reason(tmp_path: Path) -> None:
     """上限口径: the 7-level fan-out-10 tree (audit #7's shape) is refused by
     both readers in under 1 s as ``IntegrityError`` whose message contains
@@ -729,7 +587,6 @@ def _nested_with_alias(depth: int) -> str:
     )
 
 
-@_r8
 def test_nesting_over_64_in_a_file_with_aliases_is_too_deep(tmp_path: Path) -> None:
     """上限口径: nesting depth cap 64.  A file with an anchor and aliases and
     a 100-level nested value around an alias (far below the parser's own
@@ -749,15 +606,12 @@ def test_nesting_over_64_in_a_file_with_aliases_is_too_deep(tmp_path: Path) -> N
         assert row["seconds"] < 1.0, row
 
 
-_CTL = "test_nesting_below_the_cap_or_without_alias_reads_control"
-
-
 @pytest.mark.parametrize(
     "text",
     [
-        _p(_CTL, _alias_chain(40), id="alias-chain-40"),
-        _p(_CTL, _nested_with_alias(40), id="nested-40-with-alias"),
-        _p(_CTL, "schema_version: 1\nx: " + "[" * 100 + "1" + "]" * 100 + "\n", id="plain-100"),
+        pytest.param(_alias_chain(40), id="alias-chain-40"),
+        pytest.param(_nested_with_alias(40), id="nested-40-with-alias"),
+        pytest.param("schema_version: 1\nx: " + "[" * 100 + "1" + "]" * 100 + "\n", id="plain-100"),
     ],
 )
 def test_nesting_below_the_cap_or_without_alias_reads_control(text: str, tmp_path: Path) -> None:
@@ -791,7 +645,6 @@ def test_nesting_below_the_cap_or_without_alias_reads_control(text: str, tmp_pat
 # ---------------------------------------------------------------------------
 
 
-@_r8
 def test_init_vault_yaml_and_read_config_are_v081_bytes(tmp_path: Path) -> None:
     """Closed state: ``Repository.init()`` on an empty directory writes the
     v0.8.1 ``vault.yaml`` bytes, and ``read_config()`` returns the same value
