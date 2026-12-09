@@ -85,11 +85,13 @@ native path keeps that work off the query in two steps:
   default). The generation is the name and file signature (device, inode,
   mode, size, mtime, ctime) of every `memories/*.md` file plus the catalog
   the visibility rule may read (`MEMFW_CATALOG_ADMIT_HYBRID`,
-  `MEMFW_CATALOG_DB` and its `-wal` file; the path is resolved the way the
-  admission opens it: `~` expanded, relative paths and symlinks resolved).
-  With the catalog switched on, a catalog that cannot be signed is never
-  cached. Any memory file written, added,
-  removed or replaced, or any catalog change, makes the next query compute
+  `MEMFW_CATALOG_DB` and its `-wal` file; the cache reads the value the
+  same way the admission does, so it signs the file the admission opens).
+  `MEMFW_CATALOG_DB` is supported only as an absolute path to the catalog
+  file itself: `~`, relative paths and symlinks are not supported. With the
+  catalog switched on, a catalog that cannot be signed is never cached. Any
+  memory file written, added, removed or replaced, or any catalog change,
+  makes the next query compute
   the set again. A query therefore costs one `stat` per memory file plus the
   scoring (about 6 ms of `stat` for 2,000 files); the first query after a
   change pays the full admission once. Files changed in the last two

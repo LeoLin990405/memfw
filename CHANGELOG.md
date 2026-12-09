@@ -35,23 +35,63 @@ projections out of the vault; see the 0.4.0
   gives `cjk_short_scoring_skipped:admission`. `retrieval_health` derives no
   reason (and never `source_error`) from either skip; they stay in `errors`. `search` is now a reserved top-level `vault.yaml` key. See
   [docs/cjk-short-term-scoring.md](docs/cjk-short-term-scoring.md).
+- Memory parse cache (`runtime.memory_parse_cache` in `vault.yaml`, on by
+  default): one process-local cache per vault keeps each memory file's parse
+  result under its path and file signature (device, inode, mode, size, mtime,
+  ctime, taken from the descriptor the content is read from), so one
+  `memory_search` no longer parses every memory's frontmatter two or three
+  times. Symlinks and non-regular files are never cached; results are
+  independent copies; `false` creates no cache object. Output is unchanged.
+- `memfw conversations sessions rebuild|status|drop`: an optional
+  materialised per-session summary (`conversation_sessions`) of
+  `conversation_turns`, so a session list is one index read instead of a
+  grouping of the whole turns table. Only `rebuild` creates it (ingest never
+  does); once built, every memfw write keeps it current, and lists read it
+  only while `status` is `ok` (otherwise they group the turns as before: same
+  rows, order and `next_offset`). A `stale` status also reports `repair`:
+  `sync` (the next memfw write catches up) or `rebuild`. See
+  [docs/history.md](docs/history.md).
+- Session-list deadline: `conversations list`, MCP `conversations_list` and
+  Fleet `conversation_list` stop at `runtime.conversations.list_timeout_ms`
+  (default 20000, accepted 1000 to 120000) with the fixed error
+  `conversation_list_timeout` and no partial list. `recall` passes its
+  remaining cutoff to the conversation query, which is interrupted when the
+  recall stops waiting.
+
+### Changed
+
+- Memory frontmatter is parsed with libyaml first and re-parsed with the
+  pure-Python loader on any error (or for text libyaml is known to treat
+  differently), so the accepted set and the error text stay those of the
+  pure-Python loader.
 
 ### Fixed
 
 - With the catalog switch on (`MEMFW_CATALOG_ADMIT_HYBRID=1`), the CJK joint
-  scoring's admission cache now watches the catalog file the admission
-  actually opens: `~`, relative paths and symlinks resolve through one
-  resolver. Before, a `MEMFW_CATALOG_DB` written as `~/...` (or a symlinked
-  WAL catalog) let a cached search miss a tombstone change. A catalog that
-  cannot be signed makes the search compute without caching.
+  scoring's admission cache and the tombstone reads now read the
+  `MEMFW_CATALOG_DB` value the same way, so the cache watches the file the
+  admission opens. Before, a value the two read differently let a cached
+  search miss a tombstone change. A catalog that cannot be signed makes the
+  search compute without caching. `MEMFW_CATALOG_DB` is supported only as an
+  absolute path to the catalog file itself: `~`, relative paths and symlinks
+  are not supported (an index built with the catalog switched on refuses a
+  symlink with `catalog_database_symlink`, and `~` fails with
+  `projection_accounting_mismatch`, as in 0.8.1).
+- On Python 3.11, a `MEMFW_CATALOG_DB` that is a symlink loop no longer makes
+  `memory_search` (and the FTS search) raise `RuntimeError` with catalog
+  admission on: the search fails closed (nothing admitted), and index or
+  projection rebuilds report the catalog as unreadable.
 - `conversation_sessions` (built by `memfw conversations sessions rebuild`):
   a sync that fails on a row `memfw_ts_key` cannot read (for example a
   non-UTF-8 `ts` written by another tool) no longer fails unchanged sessions
   or the whole ingest; the table stays stale and lists group the turns. The
   table now also reads as stale when one of its three triggers is missing or
   `conversation_turns` was recreated or renamed by hand (`rebuild` restores
-  the triggers), and a sync after a hand-edited generation re-aggregates
-  every session.
+  the triggers). A sync after a hand-edited generation re-aggregates every
+  session only when no dirty session is pending and the meta is current
+  (`sessions_version` is `1` and `sessions_write_gen` exists); with any other
+  meta it re-aggregates nothing, the table stays `stale` and `sessions
+  status` reports `repair: rebuild`.
 
 ### Known issues
 
@@ -80,6 +120,11 @@ projections out of the vault; see the 0.4.0
 - The parse-cache switch takes effect when `Runtime.search`/`recall` runs;
   other entry points keep using an existing cache object until then (output
   is unchanged).
+- `conversation_sessions`: the whole-table re-aggregation after a
+  hand-edited generation runs inside the writer's transaction; on a large
+  store it holds the store's writer lock for seconds (about as long as a
+  `rebuild`). Run `memfw conversations sessions rebuild` instead of waiting
+  for an ingest to do it.
 
 ## [0.8.1] — 2026-12-03
 
