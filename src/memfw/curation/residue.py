@@ -73,7 +73,11 @@ canonical key and the key of the spelling used now
 under any other key that lists it is reported with ``origin: "other_key"``
 (:func:`memfw.storage.cascade.other_key_stores`), and one there that cannot
 be read with ``origin: "other_key"``, ``error: "unverified"`` and its
-``reason`` (never skipped). Explicit options add a conversation worker state
+``reason`` (never skipped); a file another key's registry names that is no
+longer there is no store (as for this vault's key), and that key's
+``.corrupt-*`` registry backups are read too. A ``.tmp-*`` directory under
+another key gets the same remedy as this vault's (check that no build is
+running, then delete it). Explicit options add a conversation worker state
 (``summaries``: reported as ``retained``, never residue), a handoff directory
 (``handoff``) and OKF export directories (``okf_export``); those match the id
 as a whole token. With the switch off the report has the earlier shape and

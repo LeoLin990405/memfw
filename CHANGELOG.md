@@ -105,7 +105,10 @@ projections out of the vault; see the 0.4.0
   not JSON, a corroboration file that lists the memory but whose recorded vault path cannot be
   read, a symlink where a store belongs) fails the step and is reported with
   `origin: "other_key"`, `error: "unverified"`, its `reason` and a remedy; it is never skipped
-  and never changed.
+  and never changed. A related or catalog file another key's registry names that is no longer
+  there (`ENOENT`, `ENOTDIR`) is no store, as for this vault's own key: it is not reported.
+  Registries of another key kept aside as `<key>.json.corrupt-*` are read like that key's
+  registry (`detail: "vault key <key>, registry backup <file name>"` when one cannot be read).
 - A recorded-store registry kept aside as `<registry>.corrupt-*` that cannot be read is named
   in `forget residue` (`detail: "registry backup <file name>"`) with a remedy that says what to
   do with it (repair it and run the check again, or remove it once none of the stores it lists
@@ -212,6 +215,11 @@ projections out of the vault; see the 0.4.0
   named in another letter case that then differs from 0.8.2 builds before this change: the
   registry file name and the extra corroboration and usage checks follow the canonical key.
   The delete itself stops on the configuration error and nothing is deleted.
+- `forget residue` options that name a file or directory (`--related-db`, `--catalog-db`,
+  `--entities-db`, the manifests, `--worker-state`, `--handoff-dir`, `--okf-export`) are checked
+  by Click (`readable=True`) before the command runs: one that exists without read permission
+  exits 2 with Click's multi-line usage error, which echoes the path, and stdout is not JSON.
+  It fails closed (no clean report); unchanged since before this change.
 - In tests, `tests/real_home_guard` refuses reads of the real home: a test that runs
   `forget residue` for a forgotten memory without its own `HOME`, on a machine whose real
   `~/.local/share/memfw` has projection, registry or bm25s directories, now sees those as
