@@ -125,10 +125,8 @@ def _apply_structure_shape(vault: Path, shape: str) -> None:
 def _structure_golden() -> dict[str, dict[str, object]]:
     """The 0.8.1 baseline answers under the malformed `search` shapes."""
     environment = cjk_matrix.env_key()
-    arms = _cjk_structure_golden.ARMS.get(environment)
-    assert arms is not None, (
-        f"本环境 {environment} 没有录制结构金样（已录制: {sorted(_cjk_structure_golden.ARMS)}）；"
-        f"用 record_structure.py 在基线上补录"
+    arms = cjk_matrix.arms_for_this_env(
+        _cjk_structure_golden.ARMS, what="结构金样", recorder="record_structure.py"
     )
     recorded = arms.get("baseline")
     assert recorded is not None, f"本环境 {environment} 缺少 baseline 臂（已有 {sorted(arms)}）"

@@ -658,6 +658,14 @@ On by default (fixes; rollback in brackets, details under Upgrade Notes):
   - CI does not install the optional `memfw-adapter-agent-native` wheel by
     default, so about 50 hook tests that need its declarations are skipped
     there; they run where the wheel is installed.
+- `fix-cjk-short-term-scoring` acceptance suite
+  (`tests/acceptance/fix-cjk-short-term-scoring/`): its byte-identity goldens
+  are recorded per `sqlite<version>+py<major.minor>` environment, and only two
+  are recorded (`sqlite3.53.1+py3.11`, `sqlite3.54.1+py3.14`). In any other
+  environment, CI included, the 14 tests that compare against a golden are
+  skipped, with the missing environment key in the reason. Set
+  `MEMFW_CJK_GOLDEN_STRICT=1` to make them fail there instead (release audit
+  r2 I-5).
 - Graph health (`add-graph-health-report`): an empty main file with committed
   WAL frames is reported unavailable (the r4 code applied the WAL).
   The graph snapshot reader (`graph_health/_sqlite_snapshot.py`) and the

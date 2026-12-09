@@ -21,10 +21,13 @@ pins that scope against `tools/list` of the ref under test.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 import _cjk_env as cjk_env
 import _cjk_surface as surface
@@ -39,6 +42,45 @@ PARITY_LIMITS: tuple[int, ...] = (10, 50)
 def env_key() -> str:
     """The environment the golden was recorded in (sqlite + python version)."""
     return f"sqlite{sqlite3.sqlite_version}+py{sys.version_info.major}.{sys.version_info.minor}"
+
+
+#: Set to ``1`` to make a missing golden environment fail instead of skip.
+GOLDEN_STRICT_ENV = "MEMFW_CJK_GOLDEN_STRICT"
+
+
+def golden_strict() -> bool:
+    """True when ``MEMFW_CJK_GOLDEN_STRICT=1`` (the local acceptance mode)."""
+    return os.environ.get(GOLDEN_STRICT_ENV, "").strip() == "1"
+
+
+def arms_for_this_env(table: dict[str, Any], *, what: str, recorder: str) -> Any:
+    """The recorded arms of ``table`` for :func:`env_key`, or skip / fail.
+
+    Response bytes depend on the sqlite build and the interpreter, so the
+    goldens are recorded per environment key (README A4).  When this
+    environment has no recording the golden comparison cannot run:
+
+    * by default the test is **skipped**, with the missing environment key in
+      the reason (0.8.2 release audit I-5: CI runners have other sqlite builds);
+    * with ``MEMFW_CJK_GOLDEN_STRICT=1`` it **fails** with the original
+      message, so local acceptance in a recorded environment stays loud.
+
+    Only the environment lookup is soft; a recorded environment with a
+    missing arm still fails in the callers.
+    """
+    environment = env_key()
+    arms = table.get(environment)
+    if arms is None:
+        recorded = sorted(table)
+        if golden_strict():
+            raise AssertionError(
+                f"本环境 {environment} 没有录制{what}（已录制: {recorded}）；用 {recorder} 在基线上补录"
+            )
+        pytest.skip(
+            f"缺少环境键 {environment} 的{what}（已录制: {recorded}）；"
+            f"设 {GOLDEN_STRICT_ENV}=1 时改为失败，或用 {recorder} 在基线上补录"
+        )
+    return arms
 
 
 def requests_for(query: str) -> list[tuple[str, str, str, dict[str, Any]]]:

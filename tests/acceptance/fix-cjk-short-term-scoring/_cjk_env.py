@@ -98,6 +98,9 @@ KEEP_VARS = frozenset(
         "MEMFW_ADMCACHE_RECORD",
         # Applies the baseline strict-xfail marks (see _cjk_baseline.py).
         "MEMFW_BASELINE_XFAIL",
+        # MEMFW_CJK_GOLDEN_STRICT=1: a missing golden environment fails instead
+        # of skipping (_cjk_matrix.arms_for_this_env; never a product variable).
+        "MEMFW_CJK_GOLDEN_STRICT",
     }
 )
 

@@ -228,8 +228,16 @@ design「同源审计 #1 裁定」Minor 3 与 docs 写明：shadow 查询失败�
 测试断言注入确实生效。文档只写了「准入无法求值（抛错）时」的整条规则，没有单独写部分失败；
 套件按整条规则断言，并在报告里就部分失败的语义提 QUESTION。
 
-**A4 — 金样的环境键。** 响应字节依赖 sqlite 与解释器版本，所以金样按 `sqlite<版本>+py<主.次>` 分环境录制；
-换环境时测试以「本环境没有录制金样」失败，而不是静默跳过。
+**A4 — 金样的环境键。** 响应字节依赖 sqlite 与解释器版本，所以金样按 `sqlite<版本>+py<主.次>` 分环境录制。
+找不到本环境的键时（0.8.2 发版复审 r2 I-5，规划裁定方案 A）：
+
+* 默认 `pytest.skip`，原因里写明缺的环境键与已录制的键（「缺少环境键 sqlite…+py… 的金样」）；
+  CI（ubuntu + setup-python）与任何没录过的解释器构建都走这条，不会因为环境不同而红。
+* 设 `MEMFW_CJK_GOLDEN_STRICT=1` 时保持原来的**响亮失败**（「本环境 … 没有录制金样」）。本机验收在录过的环境里跑，
+  用这个开关确认金样比对确实执行、没有被悄悄跳过。该变量在 `_cjk_env.KEEP_VARS` 里，不会被每条测试的环境清理删掉。
+* 只有「环境键缺失」会 skip；键在但缺某个臂（baseline / v0.8.0 / parity）仍然失败。
+* 受影响的是 4 个文件里读金样的 14 条：`test_cjk_off_unchanged.py` 5 条、`test_off_v080.py` 6 条、
+  `test_cjk_setting.py` 2 条（结构金样）、`test_non_cjk_unchanged.py` 1 条。逻辑在 `_cjk_matrix.arms_for_this_env`。
 
 **A5 — 14 条非 CJK 题集。** 0.8.1 发布审计自己的 14 条 parity 套件与它的序列化金样（SHA-256 `53c251ec…a79e3`）
 不在本仓库里，本套件自造 14 条替代集并在基线上录自己的金样。见 §8 Q3。
@@ -337,7 +345,8 @@ Q7 已把规格改写为「删除 `.memory-hybrid.sqlite` 与 `.memory-hybrid.ma
 同一 ref 上建两个独立 vault、分别以「未设置」与「显式 off」跑，要求四次运行逐字节一致才写盘。
 唯一归一化是 `recall.elapsed_ms`（同一提交两次运行就不同）；其余字节原样哈希。
 已录：`baseline`（`16160df2`）、`v0.8.0`（tag v0.8.0 → `9f8ecc93`）、`parity`（`16160df2`），
-各在 `sqlite3.54.1+py3.14` 与 `sqlite3.53.1+py3.11` 两个环境。
+各在 `sqlite3.54.1+py3.14` 与 `sqlite3.53.1+py3.11` 两个环境。其他环境里读金样的用例 skip
+（`MEMFW_CJK_GOLDEN_STRICT=1` 时失败），见 A4。
 
 `record_structure.py` 另录一份**结构金样**：`search` 段非映射（两种形状）时，`fts` / `multihop` / `two_stage`
 三个模式在基线 `16160df2` 上的 `memory_search` 回应（同样要求两个独立 vault 一致）。
@@ -364,6 +373,9 @@ cd tests/acceptance/fix-cjk-short-term-scoring && shasum -a 256 -c MANIFEST.sha2
 ```
 
 整合修复（0.8.2 发版审计 I-1）：原 `test_off_unchanged.py`、`test_setting.py` 与 `tests/acceptance/relax_fts/` 下的同名文件在全量收集时撞名（目录无 `__init__.py`，prepend 导入模式），改名为 `test_cjk_off_unchanged.py`、`test_cjk_setting.py`；测试内容不变，`_cjk_baseline.py` 的键、本 README 的引用随之改名，MANIFEST 重算。
+
+修订（0.8.2 发版复审 r2 I-5）：金样环境键缺失时改为 skip、`MEMFW_CJK_GOLDEN_STRICT=1` 时失败（A4）；
+改了 `_cjk_matrix.py`、`_cjk_env.py`（KEEP_VARS）、四个读金样的测试文件与本 README，金样文件本身未改，MANIFEST 重算。
 
 ## 12. 非绝对路径 catalog 的「响亮降级」（r5b：原 2 条已知红按裁定改判据）
 

@@ -148,11 +148,7 @@ def test_non_cjk_parity_set_is_unchanged_under_bm25(golden_vault: Path) -> None:
 def _parity_recorded() -> dict[str, dict[str, object]]:
     """The parity golden recorded on the 0.8.1 baseline for this environment."""
     environment = cjk_matrix.env_key()
-    arms = _cjk_golden.ARMS.get(environment)
-    assert arms is not None, (
-        f"本环境 {environment} 没有录制金样（已录制: {sorted(_cjk_golden.ARMS)}）；"
-        f"用 record_parity.py 在基线上补录"
-    )
+    arms = cjk_matrix.arms_for_this_env(_cjk_golden.ARMS, what="金样", recorder="record_parity.py")
     matrix = arms.get("parity")
     assert matrix is not None, (
         f"本环境 {environment} 没有 parity 臂的金样（已有: {sorted(arms)}）"

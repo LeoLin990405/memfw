@@ -47,11 +47,7 @@ OFF_STATE_TOOLS = ("memory_search", "memory_explore", "recall")
 def _arms() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     """`(baseline, v0.8.0)` golden matrices recorded for this environment."""
     environment = cjk_matrix.env_key()
-    arms = _cjk_golden.ARMS.get(environment)
-    assert arms is not None, (
-        f"本环境 {environment} 没有录制金样（已录制: {sorted(_cjk_golden.ARMS)}）；"
-        f"用 record_golden.py 在基线上补录"
-    )
+    arms = cjk_matrix.arms_for_this_env(_cjk_golden.ARMS, what="金样", recorder="record_golden.py")
     missing = {"baseline", "v0.8.0"} - set(arms)
     assert not missing, f"本环境 {environment} 缺少 {sorted(missing)} 臂的金样（已有: {sorted(arms)}）"
     return arms["baseline"], arms["v0.8.0"]
