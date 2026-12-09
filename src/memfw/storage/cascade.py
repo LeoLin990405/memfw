@@ -1491,6 +1491,8 @@ def _purge_other_keys(root: Path, memory_id: str, kind: str, home: Path | None) 
         if store.kind != kind:
             continue
         if store.claimed:
+            # Only a store read from a file can be claimed (its recorded vault path).
+            assert store.path is not None
             removed += _purge_column(store.path, _NAMING[kind][0], memory_id)
         else:
             unclaimed = True

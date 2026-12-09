@@ -1086,8 +1086,8 @@ def _cascade_checks(
         checks.append(StoreCheck(store="bm25s", present=False, origin="default"))
     for build in survey.builds:
         checks.append(_strict_bm25s_build(build, memory_id, gone, temporary=False))
-    for temporary in survey.temporary:
-        checks.append(_strict_bm25s_build(temporary, memory_id, gone, temporary=True))
+    for temporary_build in survey.temporary:
+        checks.append(_strict_bm25s_build(temporary_build, memory_id, gone, temporary=True))
     for store, manifest in (("qdrant", qdrant_manifest), ("qmd", qmd_manifest)):
         if manifest is not None:
             checks.append(_strict_json(Path(manifest), memory_id, store, gone))
