@@ -37,6 +37,9 @@ class VaultYamlReadError(IntegrityError):
     def __init__(self, code: VaultYamlError, message: str = "config_error") -> None:
         super().__init__(message or "config_error")
         self.code = code
+        # Fixed reason for surfaces that must not echo the message (the MCP
+        # envelope): ``bad_option`` for a reader refusal, else the read code.
+        self.reason = "bad_option" if message and message != "config_error" else code
 
 
 @dataclass(frozen=True, slots=True)

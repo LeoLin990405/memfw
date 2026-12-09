@@ -244,11 +244,79 @@ def test_mcp_gateway_survives_an_alias_bomb_vault(
         {"name": "memory_search", "arguments": {"query": "x"}},
         capsys=capsys,
     )["result"]
-    # The server stays up and answers with the fixed refusal text.
+    # The server stays up and answers with the 0.8.1 envelope.
     assert envelope["isError"] is True
-    assert envelope["content"] == [
-        {"type": "text", "text": "bad_option: yaml_alias_expansion_limit"}
-    ]
+    assert envelope["content"] == [{"type": "text", "text": "config_error"}]
+
+
+_MCP_REFUSED = {
+    # name: (vault.yaml tail, fragments that must not reach the MCP client)
+    "alias-limit": (
+        f"a0: &a0 [{', '.join(['z' * 2000] * 100)}]\na1: [{', '.join(['*a0'] * 50)}]\n",
+        ("yaml_alias_expansion_limit", "bad_option", "zzzz", "a0", "a1"),
+    ),
+    "recursive-anchor": (
+        "x-loop: &r [*r]\n",
+        ("recursive", "YAML anchor", "x-loop", "bad_option"),
+    ),
+    "money-brought-in": (
+        "x-d: &d {price_in_per_mtok: 017}\n"
+        "conversations:\n  backend: extractive\n  options:\n"
+        "    <<: *d\n    price_out_per_mtok: 0\n    max_run_cost_usd: 10\n",
+        ("price_in_per_mtok", "017", "bad-float", "x-d", "sentinel", "bad_option"),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_MCP_REFUSED))
+def test_mcp_never_echoes_a_refused_vault_yaml(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    """Ruling after r10: MCP answers ``config_error`` only, never the refusal text."""
+
+    from memfw.mcp.server import Gateway
+    from tests.test_wire_fleet_notes_gateway import _rpc
+
+    tail, fragments = _MCP_REFUSED[case]
+    root = tmp_path / "vault"
+    Repository(root).init()
+    path = root / "vault.yaml"
+    path.write_text(path.read_text(encoding="utf-8") + tail, encoding="utf-8")
+    gateway = Gateway(root, clearance="public", app="probe")
+    for req_id, (tool, args) in enumerate(
+        (
+            ("memory_search", {"query": "x"}),
+            ("conversations_list", {}),
+            ("memory_get", {"memory_id": "missing"}),
+        ),
+        start=2,
+    ):
+        response = _rpc(
+            gateway,
+            "tools/call",
+            {"name": tool, "arguments": args},
+            capsys=capsys,
+            req_id=req_id,
+        )
+        text = json.dumps(response, ensure_ascii=False)
+        for fragment in fragments:
+            assert fragment not in text, (case, tool, fragment)
+        if case != "money-brought-in" and tool == "memory_search":
+            assert response["result"] == {
+                "content": [{"type": "text", "text": "config_error"}],
+                "isError": True,
+            }
+
+
+def test_cli_and_read_config_keep_the_refusal_text(tmp_path: Path) -> None:
+    from memfw.core.vault_yaml import VaultYamlReadError
+
+    root = _byte_bomb_vault(tmp_path)
+    with pytest.raises(VaultYamlReadError, match="bad_option: yaml_alias_expansion_limit") as e:
+        Repository(root).read_config()
+    assert e.value.reason == "bad_option"
+    with pytest.raises(IntegrityError, match="yaml_alias_expansion_limit"):
+        read_config(root)
 
 
 def test_adapter_reader_reports_config_unreadable_for_a_bomb(tmp_path: Path) -> None:

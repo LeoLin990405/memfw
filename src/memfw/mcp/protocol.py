@@ -11,6 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from memfw.core.vault_yaml import VaultYamlReadError
 from memfw.mcp.base import GatewayBase
 from memfw.mcp.schema import INSTRUCTIONS, PROTOCOL, RESOURCES, SERVER_INFO, TOOLS
 from memfw.mcp.tools_context import ResourceQueryError
@@ -58,6 +59,16 @@ def _client_message(message: str, root: Path) -> str:
 def _exception_message(exc: Exception, root: Path) -> str:
     """Return a client-safe message for an exception caught at the protocol boundary."""
 
+    if isinstance(exc, VaultYamlReadError):
+        # The 0.8.1 envelope: ``config_error`` only. A reader refusal (alias
+        # caps, nesting, recursive anchor) keeps its text for the CLI; here
+        # only its fixed reason ``bad_option`` reaches the server log, never
+        # the text, which can carry key names or value fragments. Other read
+        # codes log nothing new, as in 0.8.1.
+        if exc.reason == "bad_option":
+            sys.stderr.write("memfw MCP config_error: bad_option\n")
+            sys.stderr.flush()
+        return "config_error"
     if isinstance(exc, RecallAdapterError):
         # Load-time codes share one public token. The internal code stays on exc.
         token = public_config_token(exc)
