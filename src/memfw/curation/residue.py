@@ -1069,6 +1069,14 @@ def _cascade_checks(
         # back with its reason (``unverified``), never dropped.
         for other in derived.other_key_stores(root, memory_id, home=home):
             detail = f"vault key {other.key}" if other.key is not None else None
+            if (
+                detail is not None
+                and other.path is not None
+                and derived.REGISTRY_CORRUPT_INFIX in other.path.name
+            ):
+                # A registry of that key kept aside as ``.corrupt-*`` (its
+                # file name only, no host path).
+                detail += f", registry backup {other.path.name}"
             if other.reason is not None:
                 derived_read.note(other.kind, other.reason)
                 checks.append(

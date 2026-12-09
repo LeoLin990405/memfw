@@ -1314,6 +1314,25 @@ def _other_keys(
     return out
 
 
+def _other_key_backups(directory: Path, keys: set[str]) -> list[tuple[str, Path, bool]]:
+    """``(key, path, ok)`` of registries of keys not in ``keys`` kept aside as
+    ``<key>.json.corrupt-*`` (sorted by name).
+
+    As :func:`_corrupt_registries` does for this vault's keys: their stores
+    were never cleaned, so they are read like the live registry. ``ok`` as in
+    :func:`_other_keys`. Raises :class:`derived_read.Unverified` when
+    ``directory`` cannot be listed.
+    """
+
+    out: list[tuple[str, Path, bool]] = []
+    for entry in sorted(derived_read.entries(directory) or [], key=lambda item: item.name):
+        stem, infix, _ = entry.name.partition(".json" + REGISTRY_CORRUPT_INFIX)
+        if not infix or not _KEY_NAME.fullmatch(stem) or stem in keys:
+            continue
+        out.append((stem, directory / entry.name, derived_read.is_file_entry(entry)))
+    return out
+
+
 def _scan_reason(error: BaseException) -> str:
     """The fixed reason code of a failed read in the other-key scan."""
 
@@ -1329,7 +1348,8 @@ def other_key_stores(
 
     Looked at: the corroboration and usage projections, the bm25s builds
     (``idx-*`` and ``.tmp-*``) and the related/catalog files named by the
-    registries of other keys. Every read goes through
+    registries of other keys (and their ``.corrupt-*`` backups). A registered
+    file that is not there is no store (as for this vault's own key). Every read goes through
     :mod:`memfw.storage.derived_read`; anything there that cannot be read
     (a directory that cannot be listed, a store that cannot be opened or
     parsed, a registry that is not a registry, an owner that cannot be read
@@ -1421,7 +1441,12 @@ def other_key_stores(
     if base is not None:
 
         def registries(base: Path = base) -> None:
-            for key, registry, ok in _other_keys(base / REGISTRY_KIND, keys, files=True):
+            directory = base / REGISTRY_KIND
+            found = _other_keys(directory, keys, files=True)
+            # Registries kept aside under another key are read too (audit g3-r5
+            # M-3): what they list was never cleaned.
+            found += _other_key_backups(directory, keys)
+            for key, registry, ok in found:
 
                 def stores(key: str = key, registry: Path = registry, ok: bool = ok) -> None:
                     if not ok:

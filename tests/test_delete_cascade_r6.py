@@ -142,3 +142,77 @@ def test_other_vault_registered_store_still_listing_the_id_is_reported(
     (check,) = _other_key(report)
     assert (check["store"], check["residue"], check.get("error")) == ("related", True, None), check
     assert check["detail"] == f"vault key {'b' * 24}"
+
+
+# --- Audit g3-r5 M-3: registries kept aside under another key ------------------
+
+BACKUP_KEY = "c" * 24
+
+
+def _backup_name() -> str:
+    return f"{BACKUP_KEY}.json{cascade.REGISTRY_CORRUPT_INFIX}20261208T000000Z"
+
+
+def test_other_key_backup_listing_a_store_with_the_id_is_reported(
+    tmp_path: Path, home: Path
+) -> None:
+    """r5: the same content in another key's live registry was reported, in its
+    ``.corrupt-*`` backup it was not read at all (clean)."""
+
+    vault = _vault(tmp_path)
+    related, catalog = _register_outside(tmp_path, home, vault.root, "kept")
+    registry = cascade.registry_path(vault.root)
+    backup = registry.with_name(_backup_name())
+    registry.rename(backup)
+
+    deleted, residue = _delete_and_residue(home, vault.root)
+    assert deleted.returncode == 0, deleted.stderr[-2000:]
+    lines = deleted.stderr.strip().splitlines()
+    assert len(lines) == 1 and "related" in lines[0] and "catalog" in lines[0], deleted.stderr
+    assert residue.returncode == 1, residue.stdout[-2000:]
+    report = json.loads(residue.stdout)
+    other = _other_key(report)
+    assert {c["store"] for c in other} == {"related", "catalog"}, other
+    for check in other:
+        assert check["residue"] is True and check.get("error") is None, check
+        assert check["detail"] == f"vault key {BACKUP_KEY}", check
+    assert str(tmp_path) not in residue.stdout + residue.stderr + deleted.stderr
+    assert backup.is_file() and related.is_file() and catalog.is_file()  # never changed
+
+
+def test_other_key_backup_unreadable_is_unverified(tmp_path: Path, home: Path) -> None:
+    """A backup under another key that is not a registry: what it lists is unknown."""
+
+    vault = _vault(tmp_path)
+    directory = cascade.registry_path(vault.root).parent
+    directory.mkdir(parents=True, exist_ok=True)
+    backup = directory / _backup_name()
+    backup.write_text("{not json")
+
+    deleted, residue = _delete_and_residue(home, vault.root)
+    lines = deleted.stderr.strip().splitlines()
+    assert len(lines) == 1 and "related" in lines[0] and "catalog" in lines[0], deleted.stderr
+    assert residue.returncode == 1
+    report = json.loads(residue.stdout)
+    other = _other_key(report)
+    assert {c["store"] for c in other} == {"related", "catalog"}, other
+    for check in other:
+        assert (check["error"], check["reason"]) == ("unverified", "parse_error"), check
+        assert check["detail"] == f"vault key {BACKUP_KEY}, registry backup {backup.name}"
+    assert backup.read_text() == "{not json"
+    assert str(tmp_path) not in residue.stdout + residue.stderr
+
+
+def test_other_key_backup_whose_stores_are_gone_is_clean(tmp_path: Path, home: Path) -> None:
+    """With I-1: a backup under another key naming only removed files adds nothing."""
+
+    vault = _vault(tmp_path)
+    related, catalog = _register_outside(tmp_path, home, vault.root, "gone")
+    registry = cascade.registry_path(vault.root)
+    registry.rename(registry.with_name(_backup_name()))
+    related.unlink()
+    catalog.unlink()
+
+    deleted, residue = _delete_and_residue(home, vault.root)
+    assert deleted.stderr == "" and residue.returncode == 0, (deleted.stderr, residue.stdout)
+    assert _other_key(json.loads(residue.stdout)) == []
