@@ -801,6 +801,10 @@ stay byte-for-byte those of 0.8.1, except:
   - Removing a `.corrupt-*` registry backup stops the stores it listed from being checked: if one
     of them still holds the memory, `forget residue` then reports clean. Check (or rebuild) the
     stores the backup lists before removing it; the build's stderr line says so.
+  - A registry backup of another vault key that cannot be read (`<key>.json.corrupt-*`, set
+    aside by that vault's build) keeps every deletion in every other vault on the machine
+    `unverified` (`registry backup` in `detail`) until that vault checks the stores it lists
+    and removes it; this vault cannot tell what it lists (audit g3-r6 M-1).
   - A registry that cannot be written (not unreadable: for example a file made immutable with
     `chflags uchg`, or a directory that cannot be locked) makes `memory-related-build --related-db`
     and `catalog build --db` skip recording the store silently (debug log only); later deletes do
@@ -869,10 +873,14 @@ The cascade never changes a store under another key that it cannot prove is this
      `memfw memory-related-build -r <vault> --related-db <file>` or `memfw catalog build --root
      <vault> --db <file>` (this records it under the current key), then remove
      `derived/<key>.json`. If that registry is the one reported `unverified`, open it first:
-     it lists the files to rebuild.
+     it lists the files to rebuild. When `detail` says `listed in registry backup <file>`,
+     the store was listed by `derived/<key>.json.corrupt-<...>` (a registry kept aside
+     because it could not be read); `derived/<key>.json` may not exist.
 3. For `error: "unverified"` the store could not be read: fix the permission (or replace the
    symlink with the file) first, then run the check again; it then reports what the store
-   holds. A `bm25s` check whose `detail` ends in `bm25s temporary directory .tmp-<...>` is a
+   holds. A `detail` ending in `registry backup <key>.json.corrupt-<...>` is a registry kept
+   aside because it could not be read, so it cannot be made readable: in the vault that owns
+   the key, check or rebuild the stores it lists, then remove the backup. A `bm25s` check whose `detail` ends in `bm25s temporary directory .tmp-<...>` is a
    build that was interrupted, whichever vault it belongs to: make sure no bm25s build is
    running on this machine (no `memfw` or `memfw-adapter-bm25s` build or index process), then
    delete `~/.local/share/memfw/adapters/bm25s/<key>/.tmp-<...>/`; nothing reads it.

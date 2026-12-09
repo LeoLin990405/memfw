@@ -157,6 +157,16 @@ REGISTRY_BACKUP_REMEDY: Final = (
     "with their own remedies); or, once you know none of the stores it lists still holds "
     "the memory, remove the backup (they are then no longer checked)"
 )
+#: Remedy of a registry of another vault key kept aside as ``<key>.json.corrupt-*``
+#: that cannot be read (audit g3-r6 M-1): it was set aside because it could not
+#: be read, so "make it readable" is no way out; the way out is in that vault.
+OTHER_KEY_REGISTRY_BACKUP_REMEDY: Final = (
+    "a derived-store registry backup under another vault key (detail; in the derived/ "
+    "directory of the memfw cache) could not be read, so the stores it lists were not "
+    "checked; it was set aside because it could not be read, and it belongs to the vault "
+    "of that key: in that vault, check or rebuild the stores it lists (its builds name "
+    "them), then remove the backup and run forget residue again"
+)
 #: Remedy of a store under another vault key that could not be read.
 OTHER_KEY_UNVERIFIED_REMEDY: Final = (
     "a store under another vault key (detail; none when its directory could not be "
@@ -1087,14 +1097,17 @@ def _cascade_checks(
         # back with its reason (``unverified``), never dropped.
         for other in derived.other_key_stores(root, memory_id, home=home):
             detail = f"vault key {other.key}" if other.key is not None else None
-            if (
-                detail is not None
-                and other.path is not None
-                and derived.REGISTRY_CORRUPT_INFIX in other.path.name
-            ):
+            is_backup = (
+                other.path is not None and derived.REGISTRY_CORRUPT_INFIX in other.path.name
+            )
+            if detail is not None and other.path is not None and is_backup:
                 # A registry of that key kept aside as ``.corrupt-*`` (its
                 # file name only, no host path).
                 detail += f", registry backup {other.path.name}"
+            elif detail is not None and other.backup is not None:
+                # A store listed by such a backup (audit g3-r6 M-2): name the
+                # backup, since ``derived/<key>.json`` may not exist.
+                detail += f", listed in registry backup {other.backup.name}"
             temporary = (
                 other.kind == "bm25s"
                 and other.path is not None
@@ -1115,6 +1128,8 @@ def _cascade_checks(
                         detail=detail,
                         remedy=OTHER_KEY_TEMPORARY_REMEDY
                         if temporary
+                        else OTHER_KEY_REGISTRY_BACKUP_REMEDY
+                        if is_backup
                         else OTHER_KEY_UNVERIFIED_REMEDY,
                     )
                 )
