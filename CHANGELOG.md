@@ -159,6 +159,12 @@ projections out of the vault; see the 0.4.0
   configuration itself loads and saves. Aliases are expanded in the JSON, so
   a file that reuses large nodes can reach the cap without being over any
   read limit.
+- `budget configure --dry-run` reports a refusal in two ways. A `vault.yaml`
+  refused while it is read (alias caps, nesting, a file over 1 MiB) prints a
+  Python traceback on stderr with exit code 1, as v0.8.1 does for a
+  `vault.yaml` it cannot parse; the traceback carries no configuration
+  values. Output over the 8 MiB cap prints one `bad_option` line on stdout
+  with exit code 1.
 
 ## [0.8.1] — 2026-12-03
 
