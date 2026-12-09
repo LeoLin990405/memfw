@@ -135,7 +135,10 @@ projections out of the vault; see the 0.4.0
   parsed. Nesting deeper than 64 in a file that reuses a node is
   `bad_option: yaml_nesting_too_deep`. Nesting deep enough to overflow the
   parser, with no anchor, is still `IntegrityError` with the message
-  `嵌套过深`.
+  `嵌套过深`. These refusals are part of the one bounded snapshot read, not
+  exceptions out of it: the MCP server stays up and answers each tool call
+  with the refusal text, the same way it answers `config_error` for a
+  `vault.yaml` it cannot parse.
 
 ### Known issues
 
