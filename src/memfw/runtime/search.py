@@ -1482,6 +1482,8 @@ def memory_search(
                 _corroborate(
                     repository, two_stage_payload["events"], app=app, vault_yaml=vault_yaml,
                 )
+        if runtime.diagnostic_recall:
+            return two_stage_payload
         return _knowledge_features(runtime, repository, two_stage_payload, query, vault_yaml)
 
     vault_yaml.checked_config()
@@ -1685,7 +1687,7 @@ def _search_two_stage(
     if read_only:
         if not is_search_index_fresh(repository, strict_readonly=True):
             raise SearchIndexUnavailableError("search index missing or stale")
-    else:
+    elif not runtime.diagnostic_recall:
         runtime.ensure_index(repository)
     recall_kwargs: dict[str, Any] = {}
     if _supports_kwarg(runtime.recall, "change_event_mode"):

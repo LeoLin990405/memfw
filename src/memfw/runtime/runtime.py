@@ -203,10 +203,22 @@ def _with_builtin_fts(providers: Sequence[Any], names: frozenset[str]) -> frozen
 class _CatalogTombstones:
     """Active catalog tombstones, read through one ``mode=ro`` connection per recall."""
 
-    def __init__(self, database: str, *, strict_readonly: bool = False) -> None:
+    def __init__(
+        self, database: str, *, strict_readonly: bool = False, diagnostic: bool = False,
+    ) -> None:
+        self._diagnostic_connection: Any = None
         self._connection: sqlite3.Connection | None = None
         connection: sqlite3.Connection | None = None
         try:
+            if diagnostic:
+                # The status overview reads through its own guarded opener
+                # (open_status_database); its errors propagate (below).
+                from memfw.core.status_sqlite import open_status_database
+
+                context = open_status_database(Path(database))
+                self._connection = context.__enter__()
+                self._diagnostic_connection = context
+                return
             raw_path = Path(database).expanduser()
             if strict_readonly:
                 if raw_path.is_symlink() or not raw_path.is_file():
@@ -238,6 +250,8 @@ class _CatalogTombstones:
                     pass
             # The admission callback turns the unavailable reader into a closed verdict.
             self._connection = None
+            if diagnostic:
+                raise
 
     def get(self, memory_id: str) -> dict[str, object] | None:
         """Return the newest active marker for ``mem:<id>``; never create the database."""
@@ -261,7 +275,10 @@ class _CatalogTombstones:
 
     def close(self) -> None:
         connection, self._connection = self._connection, None
-        if connection is not None:
+        if self._diagnostic_connection is not None:
+            context, self._diagnostic_connection = self._diagnostic_connection, None
+            context.__exit__(None, None, None)
+        elif connection is not None:
             try:
                 connection.close()
             except sqlite3.Error:
@@ -650,6 +667,7 @@ class Runtime:
         optional_slot_specs: Mapping[str, OptionalSlotSpec] | None = None,
         slot_providers: Mapping[str, ContextSlotProvider] | None = None,
         writeback_generators: Mapping[str, WritebackGenerator] | None = None,
+        diagnostic_recall: bool = False,
     ) -> None:
         resolved_term_fallback: FtsTermFallback | None = None
         if fts_term_fallback is not None:
@@ -660,6 +678,7 @@ class Runtime:
                 validate_fts_term_fallback(env_term_fallback)
         self._fts_term_fallback = resolved_term_fallback
         self.root = root
+        self.diagnostic_recall = diagnostic_recall
         #: Replaces ``runtime.recall.lifecycle_source`` when set (the C4
         #: evaluation points it at its private copy of the meta-index).
         self._lifecycle_source_override = lifecycle_source
@@ -727,6 +746,7 @@ class Runtime:
         self._recall_adapters: tuple[LoadedAdapter, ...] | None = None
         self._recall_adapters_generation: tuple[Path, VaultYamlGeneration] | None = None
         self._recall_adapters_lock = threading.Lock()
+        self.diagnostic_provider_names: frozenset[str] = frozenset()
         #: ``runtime.recall`` ``lifecycle_source`` and ``notes`` (read once, on first use).
         self._recall_wiring: RecallWiring | None = None
         self._recall_wiring_generation: tuple[Path, VaultYamlGeneration] | None = None
@@ -1337,7 +1357,7 @@ class Runtime:
         import os
 
         catalog_database = os.environ.get("MEMFW_CATALOG_DB")
-        if catalog_database:
+        if catalog_database and not self.diagnostic_recall:
             import sqlite3
 
             from memfw.core.catalog_admit import registered_projection_health
@@ -1475,14 +1495,20 @@ class Runtime:
                 require=self.require_visible,
             )
 
-    def status(self, repository: Repository) -> dict[str, Any]:
+    def status(
+        self, repository: Repository, *, overview_at: datetime | None = None,
+    ) -> dict[str, Any]:
         """``memory_status``: visible memories per layer and tier, and the log head."""
 
         from .memories import vault_status
 
         snapshot = self.vault_yaml_snapshot(repository.root)
         snapshot.checked_config()
-        return vault_status(repository, visible=partial(self._visible, vault_yaml=snapshot))
+        return vault_status(
+            repository,
+            visible=partial(self._visible, vault_yaml=snapshot),
+            overview_at=overview_at,
+        )
 
     # --- conversations and history (A3b) ----------------------------------------
 
@@ -1671,6 +1697,8 @@ class Runtime:
 
         budget = RecallBudget(timeout_seconds=timeout_of("fts"))
         fts_kwargs: dict[str, Any] = {}
+        if self.diagnostic_recall:
+            fts_kwargs["diagnostic"] = True
         fts_scope = scope
         if _supports_kwarg(FtsProvider, "change_event_mode"):
             fts_kwargs["change_event_mode"] = change_event_mode
@@ -1715,6 +1743,8 @@ class Runtime:
                 hybrid_kwargs["legacy_privacy_default"] = legacy_default_from_config(
                     vault_yaml.config,
                 )
+            if self.diagnostic_recall:
+                hybrid_kwargs["diagnostic"] = True
             if cjk_short_admission is not None and _supports_kwarg(
                 HybridProvider, "cjk_short_admission",
             ):
@@ -1791,6 +1821,20 @@ class Runtime:
         except (MemfwError, OSError, ValueError, TypeError, OverflowError):
             raise RecallConfigError("bad_config") from None
         entries = parse_entries(config)
+        if self.diagnostic_recall:
+            from .recall_adapters import load_diagnostic_adapters
+
+            adapters = load_diagnostic_adapters(
+                entries,
+                root=root,
+                embedder=self.embedder,
+                taken=taken,
+                vault_config=adapter_vault_config(snapshot, legacy_default_from_config),
+            )
+            self.diagnostic_provider_names = frozenset(
+                adapter.provider.name for adapter in adapters
+            )
+            return adapters
         loaded = (
             load_adapters(
                 entries,
@@ -1977,6 +2021,8 @@ class Runtime:
         }
         if read_only and self._kwarg_supported(NotesSegmentResolver, "read_only"):
             resolver_kwargs["read_only"] = True
+        if self.diagnostic_recall:
+            resolver_kwargs["diagnostic"] = True
         return {
             "kh": NotesSegmentResolver(
                 notes.root,
@@ -2204,6 +2250,7 @@ class Runtime:
                 candidate_admit=candidate_admit,
                 candidate_admit_providers=candidate_admit_providers,
                 candidate_admit_optional=candidate_admit_optional,
+                log_resolver_errors=not self.diagnostic_recall,
             )
 
         def recheck_catalog(
@@ -2242,7 +2289,11 @@ class Runtime:
             timeout: float, result_limit: int,
         ) -> RecallResult:
             tombstones = (
-                _CatalogTombstones(catalog_database, strict_readonly=read_only)
+                _CatalogTombstones(
+                    catalog_database,
+                    strict_readonly=read_only,
+                    diagnostic=self.diagnostic_recall,
+                )
                 if catalog_database
                 else None
             )
@@ -2257,6 +2308,13 @@ class Runtime:
                     tombstones.close()
 
         result = search_providers(providers, configs, self.recall_inflight, total_timeout, limit)
+        errors: tuple[str, ...] = ()
+        if self.diagnostic_recall:
+            answered = set(result.labels.providers)
+            seen = {name: captured[name] for name in list(captured) if name in answered}
+            if lifecycle is not None and lifecycle.unreadable:
+                errors = ("meta_index_stale",)
+            return RecallOutcome(result=result, observed=seen, errors=errors)
         result = _with_open_question_labels(
             repository,
             result,
@@ -2266,7 +2324,6 @@ class Runtime:
             lifecycle=lifecycle,
             strict_readonly=read_only,
         )
-        errors: tuple[str, ...] = ()
         if not read_only and self.record_access(vault_yaml=vault_yaml):
             # The rows are cleared later (``_cleared_rows``); a hit the
             # clearance withholds must not feed access or tier signals either.
@@ -4358,6 +4415,7 @@ def build_runtime(
     optional_slot_specs: Mapping[str, OptionalSlotSpec] | None = None,
     slot_providers: Mapping[str, ContextSlotProvider] | None = None,
     writeback_generators: Mapping[str, WritebackGenerator] | None = None,
+    diagnostic_recall: bool = False,
 ) -> Runtime:
     """The default assembly: today's behaviour unless a switch is set.
 
@@ -4396,6 +4454,7 @@ def build_runtime(
         optional_slot_specs=optional_slot_specs,
         slot_providers=slot_providers,
         writeback_generators=writeback_generators,
+        diagnostic_recall=diagnostic_recall,
     )
 
 

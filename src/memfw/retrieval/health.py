@@ -767,6 +767,7 @@ _ERROR_CODES: Final[Mapping[str, str]] = {
     "rerank_withheld": "semantic_off",
     "rewrite_withheld": "semantic_off",
     "access_not_recorded": "access_not_recorded",
+    "meta_index_stale": "meta_index_stale",
     # The shared FTS reader: its index needs a rebuild, so it returned nothing.
     "index_stale": "source_unavailable:fts",
 }

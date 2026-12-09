@@ -10,8 +10,8 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Callable
-from datetime import UTC, datetime
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,7 @@ from memfw.capture.staging import (
 )
 from memfw.capture.suggestions import suggest_related
 from memfw.core.errors import NotFoundError
-from memfw.core.models import Layer, MemoryDocument, Tier
+from memfw.core.models import Event, EventKind, Layer, MemoryDocument, Tier
 from memfw.core.repository import Repository
 from memfw.index.readonly import vault_legacy_privacy
 from memfw.meta import (
@@ -315,7 +315,30 @@ def related_clearance_enabled(config: object) -> bool:
     return value
 
 
-def vault_status(repository: Repository, *, visible: Any) -> dict[str, Any]:
+def _recent_memory_changes(events: Iterable[Event], now: datetime) -> dict[str, int]:
+    cutoff = now - timedelta(days=7)
+    counts = {"added": 0, "updated": 0, "retired": 0}
+    lifecycles: dict[str, str] = {}
+    for event in events:
+        stamp = event.timestamp
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=UTC)
+        if stamp > now:
+            continue
+        lifecycle = event.details.get("lifecycle")
+        retired = lifecycle == "retired" and lifecycles.get(event.memory_id) != "retired"
+        if isinstance(lifecycle, str):
+            lifecycles[event.memory_id] = lifecycle
+        if stamp >= cutoff:
+            counts["added"] += int(event.kind == EventKind.CREATE)
+            counts["updated"] += int(event.kind == EventKind.UPDATE)
+            counts["retired"] += int(retired)
+    return counts
+
+
+def vault_status(
+    repository: Repository, *, visible: Any, overview_at: datetime | None = None,
+) -> dict[str, Any]:
     """``memory_status``: counts of the visible memories and the log head."""
 
     documents: list[MemoryDocument] = [
@@ -328,7 +351,7 @@ def vault_status(repository: Repository, *, visible: Any) -> dict[str, Any]:
         layers[document.layer.value] += 1
         tiers[document.tier.value] += 1
     events = repository.events()
-    return {
+    status = {
         "memories": len(documents),
         "memory_documents": accounting["memory_documents"],
         "change_event_documents": accounting["change_event_documents"],
@@ -341,6 +364,15 @@ def vault_status(repository: Repository, *, visible: Any) -> dict[str, Any]:
             "head": events[-1].event_hash if events else "0" * 64,
         },
     }
+    if overview_at is not None:
+        status["changed_7d"] = _recent_memory_changes(events, overview_at)
+        status["conflicts_open"] = sum(
+            1 for document in documents
+            if document.open_question is not None
+            and document.open_question.conflicts
+            and document.open_question.resolved_by is None
+        )
+    return status
 
 
 __all__ = [

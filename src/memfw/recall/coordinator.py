@@ -375,6 +375,7 @@ class Coordinator:
         fanout_limit: int | None = None,
         deadline_monotonic: float | None = None,
         source_deadlines: Mapping[str, float] | None = None,
+        log_resolver_errors: bool = True,
     ) -> None:
         names: list[str] = []
         for provider in providers:
@@ -410,6 +411,7 @@ class Coordinator:
         self.clock = clock
         self.timer = timer
         self.metrics_sink = metrics_sink
+        self.log_resolver_errors = log_resolver_errors
         self.admission = admission
         self.candidate_admit = candidate_admit
         self.candidate_admit_providers = candidate_admit_providers
@@ -989,7 +991,8 @@ class Coordinator:
                 continue
             if slot.error is not None:
                 degraded[kind] = "error"
-                _log.warning("recall resolver for %s failed", kind)
+                if self.log_resolver_errors:
+                    _log.warning("recall resolver for %s failed", kind)
                 continue
             try:
                 found = slot.value

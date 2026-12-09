@@ -187,6 +187,18 @@ def measure_runtime(
     )
 
 
+def tier_status_metrics(repository: Repository) -> dict[str, int]:
+    """Report the counts and byte measurements shared by both status commands."""
+    stats = measure_runtime(repository)
+    return {
+        "hot_count": stats.hot_count,
+        "cold_count": stats.cold_count,
+        "hot_body_bytes": stats.hot_body_bytes,
+        "cold_body_bytes": stats.cold_body_bytes,
+        "physical_disk_bytes": stats.physical_disk_bytes,
+    }
+
+
 def measure_physical_disk_bytes(root: Path) -> int:
     """Count allocated vault bytes without parsing Markdown, logs, or archives.
 
@@ -223,4 +235,5 @@ __all__ = [
     "measure_logical_breakdown",
     "measure_vault",
     "proposal_stats",
+    "tier_status_metrics",
 ]

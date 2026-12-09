@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Mapping
+from contextlib import AbstractContextManager, closing
 from datetime import datetime
 from importlib import import_module
 from pathlib import Path
@@ -164,7 +165,7 @@ def _has_active_sqlite_sidecar(path: Path) -> bool:
 
 
 def active_tombstones(
-    database: str | Path, *, strict_readonly: bool = False
+    database: str | Path, *, strict_readonly: bool = False, diagnostic: bool = False,
 ) -> dict[str, Tombstone]:
     """Read the catalog's active tombstones without opening a writable database.
 
@@ -174,30 +175,37 @@ def active_tombstones(
     """
 
     raw_path = Path(database).expanduser()
-    if strict_readonly:
-        try:
-            if (
-                raw_path.is_symlink()
-                or not raw_path.is_file()
-                or _has_active_sqlite_sidecar(raw_path)
-            ):
-                raise sqlite3.OperationalError("strict_readonly_refused_catalog")
-            db_path = raw_path.resolve()
-            if _has_active_sqlite_sidecar(db_path):
-                raise sqlite3.OperationalError("strict_readonly_refused_catalog")
-        except OSError as exc:
-            raise sqlite3.OperationalError("strict_readonly_refused_catalog") from exc
-        uri = f"{db_path.as_uri()}?mode=ro&immutable=1"
+    reader: AbstractContextManager[sqlite3.Connection]
+    if diagnostic:
+        # The status overview's guarded opener (status add-status-overview).
+        from memfw.core.status_sqlite import open_status_database
+
+        reader = open_status_database(raw_path)
     else:
-        db_path = raw_path.resolve()
-        suffix = "?mode=ro&immutable=1" if not _has_active_sqlite_sidecar(db_path) else "?mode=ro"
-        uri = f"{db_path.as_uri()}{suffix}"
-    connection = sqlite3.connect(uri, uri=True, timeout=5)
-    try:
+        if strict_readonly:
+            try:
+                if (
+                    raw_path.is_symlink()
+                    or not raw_path.is_file()
+                    or _has_active_sqlite_sidecar(raw_path)
+                ):
+                    raise sqlite3.OperationalError("strict_readonly_refused_catalog")
+                db_path = raw_path.resolve()
+                if _has_active_sqlite_sidecar(db_path):
+                    raise sqlite3.OperationalError("strict_readonly_refused_catalog")
+            except OSError as exc:
+                raise sqlite3.OperationalError("strict_readonly_refused_catalog") from exc
+            uri = f"{db_path.as_uri()}?mode=ro&immutable=1"
+        else:
+            db_path = raw_path.resolve()
+            suffix = (
+                "?mode=ro&immutable=1" if not _has_active_sqlite_sidecar(db_path) else "?mode=ro"
+            )
+            uri = f"{db_path.as_uri()}{suffix}"
+        reader = closing(sqlite3.connect(uri, uri=True, timeout=5))
+    with reader as connection:
         connection.execute("PRAGMA query_only=ON")
         rows = connection.execute("SELECT ref, reason, time FROM tombstones").fetchall()
-    finally:
-        connection.close()
     latest: dict[str, Tombstone] = {}
     for ref, reason, stamp in rows:
         marker = Tombstone(ref=ref, reason=reason, time=stamp)

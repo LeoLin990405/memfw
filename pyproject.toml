@@ -47,6 +47,7 @@ artifacts = ["src/memfw/agents/prompts/*.txt", "src/memfw/eval_data/**/*.json"]
 [tool.hatch.build.targets.wheel.force-include]
 "scripts/memfw_readonly_service.py" = "memfw/memfw_readonly_service.py"
 "licenses/gitleaks-LICENSE" = "memfw/licenses/gitleaks-LICENSE"
+"packages/memfw-catalog/src/memfw_catalog/status_reader.py" = "memfw/core/_catalog_status_reader.py"
 # The core CLI uses catalog admission without installing the standalone wheel.
 "packages/memfw-catalog-contract/src/memfw_catalog_contract/__init__.py" = "memfw/_catalog_contract/__init__.py"
 "packages/memfw-catalog-contract/src/memfw_catalog_contract/admission.py" = "memfw/_catalog_contract/admission.py"

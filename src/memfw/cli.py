@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -14,8 +15,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn
 
 import typer
+from typer.core import TyperCommand
+
+try:
+    from typer._click.exceptions import UsageError
+except ImportError:  # Typer versions that still use external Click.
+    from click.exceptions import UsageError  # type: ignore[import-not-found, no-redef]
 
 if TYPE_CHECKING:
+    from typer._click import Context as _StatusParseContext
+
     from .runtime import Runtime
 
 from . import __version__
@@ -1881,6 +1890,7 @@ def _show_version(value: bool) -> None:
 
 @app.callback()
 def main(
+    ctx: typer.Context,
     now: Annotated[str | None, typer.Option("--now", help="Inject an ISO-8601 UTC time")] = None,
     id_seed: Annotated[
         str | None, typer.Option("--id-seed", help="Inject a deterministic id seed")
@@ -1896,7 +1906,17 @@ def main(
     ] = False,
 ) -> None:
     """Manage a Markdown memory vault."""
-    invocation.set_invocation(now=_parse_now(now), id_seed=id_seed)
+    try:
+        moment = _parse_now(now)
+    except typer.BadParameter as exc:
+        if ctx.invoked_subcommand != "status":
+            raise
+        # The status handler knows whether it is using the overview's
+        # single-line diagnostic contract or its legacy error formatting.
+        exc.ctx = ctx
+        ctx.meta["status_now_error"] = exc
+        moment = None
+    invocation.set_invocation(now=moment, id_seed=id_seed)
 
 
 def _repo(root: Path, *, allow_pending: bool = False) -> Repository:
@@ -3182,22 +3202,10 @@ def forget_requests(root: Annotated[Path, typer.Option("--root", "-r")] = Path("
 @tier_app.command("status")
 def tier_status(root: Annotated[Path, typer.Option("--root", "-r")] = Path(".")) -> None:
     """Report hot/cold memory counts and bytes."""
+    from .stats import tier_status_metrics
+
     repository = _repo(root)
-    docs = repository.list()
-    stats = measure_runtime(repository, now=repository._now()).as_dict()
-    typer.echo(
-        json.dumps(
-            {
-                "hot_count": sum(d.tier == Tier.HOT for d in docs),
-                "cold_count": sum(d.tier == Tier.COLD for d in docs),
-                "hot_body_bytes": stats["hot_body_bytes"],
-                "cold_body_bytes": stats["cold_body_bytes"],
-                "physical_disk_bytes": stats["physical_disk_bytes"],
-            },
-            sort_keys=True,
-            indent=2,
-        )
-    )
+    typer.echo(json.dumps(tier_status_metrics(repository), sort_keys=True, indent=2))
 
 
 tier_alias_app.command("status")(tier_status)
@@ -4687,12 +4695,175 @@ def recall_command(
     _echo_recall_response(runtime, payload, as_json)
 
 
-@app.command("status")
+def _status_argument_error(code: str) -> NoReturn:
+    typer.echo(f"error: {code}", err=True)
+    raise typer.Exit(2)
+
+
+#: Options that only exist for ``status --full``. Their presence (or
+#: ``--full`` itself) selects the overview's one-line error contract; without
+#: them a usage error keeps the v0.8.0 Click rendering byte for byte.
+_STATUS_FULL_OPTIONS = ("--full", "--probe", "--watch", "--deadline-ms", "--runs")
+_STATUS_NUMERIC_OPTIONS = {
+    "--deadline-ms": "invalid_deadline_ms", "--runs": "invalid_runs", "--watch": "invalid_watch",
+}
+
+
+def _is_status_full_token(token: str) -> bool:
+    return any(token == name or token.startswith(f"{name}=") for name in _STATUS_FULL_OPTIONS)
+
+
+class _StatusCommand(TyperCommand):
+    def parse_args(self, ctx: _StatusParseContext, args: list[str]) -> list[str]:
+        # A bare --watch takes the default interval. Typer's valued options
+        # normally require a token even when the option itself is optional.
+        values = {"--root", "-r", "--deadline-ms", "--runs"}
+        args = args.copy()
+        full_contract = False
+        index = 0
+        while index < len(args):
+            token = args[index]
+            if token == "--":
+                break
+            if _is_status_full_token(token):
+                full_contract = True
+            option, has_value, value = token.partition("=")
+            if option in _STATUS_NUMERIC_OPTIONS and has_value:
+                _check_status_number(option, value)
+            if token in values:
+                if token in _STATUS_NUMERIC_OPTIONS and index + 1 < len(args):
+                    _check_status_number(token, args[index + 1])
+                index += 2
+                continue
+            if token == "--watch":
+                following = args[index + 1] if index + 1 < len(args) else None
+                if following is None or following.startswith(("--", "-r")) or following == "-h":
+                    args[index] = "--watch=30"
+                else:
+                    _check_status_number(token, following)
+                    index += 1
+            index += 1
+        try:
+            return super().parse_args(ctx, args)
+        except UsageError as exc:
+            if not full_contract:
+                # Not an overview invocation: Click renders it as in v0.8.0,
+                # whose "Possible options" hint could not name overview-only
+                # options. Click keeps its three closest long options, so the
+                # hint is recomputed over the long options without them
+                # (filtering Click's three would drop ``--help`` for ``--po``).
+                option_name = getattr(exc, "option_name", None)
+                if isinstance(option_name, str) and getattr(exc, "possibilities", None):
+                    exc.possibilities = difflib.get_close_matches(  # type: ignore[attr-defined]
+                        option_name, _status_v080_long_options(self.get_params(ctx))
+                    )
+                raise
+            name = exc.param.name if isinstance(exc, typer.BadParameter) and exc.param else None
+            codes = {
+                "deadline_ms": "invalid_deadline_ms", "runs": "invalid_runs",
+                "watch": "invalid_watch",
+            }
+            code = codes.get(name or "", "invalid_status_arguments")
+            _status_argument_error(code)
+
+
+def _status_v080_long_options(params: list[Any]) -> list[str]:
+    """Long option names Click would match, minus the overview-only ones."""
+
+    names: list[str] = []
+    for param in params:
+        if getattr(param, "param_type_name", None) != "option":
+            continue
+        for name in (*param.opts, *param.secondary_opts):
+            # Click's parser: a one-character prefix with a one-character
+            # name is a short option; everything else is long.
+            prefix = name[:2] if name[1:2] == name[:1] else name[:1]
+            if (len(prefix) == 1 and len(name) - len(prefix) == 1) or name in _STATUS_FULL_OPTIONS:
+                continue
+            names.append(name)
+    return names
+
+
+def _check_status_number(option: str, value: str) -> None:
+    # ``int()`` would also take "1_000", full-width digits and padding.
+    if not (value.isascii() and value.isdigit()):
+        _status_argument_error(_STATUS_NUMERIC_OPTIONS[option])
+
+
+@app.command("status", cls=_StatusCommand)
 def status_command(
+    ctx: typer.Context,
     root: Annotated[Path, typer.Option("--root", "-r", help="memfw vault root")] = Path("."),
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON output")] = False,
+    full: Annotated[
+        bool, typer.Option("--full", help="Collect a read-only status overview")
+    ] = False,
+    probe: Annotated[bool, typer.Option("--probe", help="Probe recall health with --full")] = False,
+    deadline_ms: Annotated[
+        int | None, typer.Option("--deadline-ms", min=1, max=60_000, help="Budget in ms (5000)")
+    ] = None,
+    runs: Annotated[
+        int | None, typer.Option("--runs", min=1, max=100, help="Recent worker runs (20)")
+    ] = None,
+    watch: Annotated[
+        int | None, typer.Option("--watch", min=5, help="Refresh every N seconds (default 30)")
+    ] = None,
 ) -> None:
     """Report visible memory and change-event counts and log status."""
+    if (now_error := ctx.meta.get("status_now_error")) is not None:
+        if full:
+            _status_argument_error("invalid_now")
+        raise now_error
+    if not full and (probe or deadline_ms is not None or runs is not None or watch is not None):
+        _status_argument_error("requires_full")
+    if full:
+        signals = None
+        if watch is not None:
+            # Take SIGINT/SIGTERM before the overview modules are imported, so
+            # a signal at any point from here on ends the watch with exit 0.
+            from .runtime.status_overview_watch import WatchSignals
+
+            signals = WatchSignals()
+            signals.install()
+            signals.hold_for_tests()
+        try:
+            from .runtime.status_overview import ProbeGuard, collect_overview
+
+            # One guard per watch loop: a frame never starts a probe while the
+            # previous frame's probe is still running.
+            guarded = {"probe_guard": ProbeGuard()} if watch is not None and probe else {}
+
+            def draw() -> int:
+                overview, code = collect_overview(
+                    root, probe=probe, deadline_ms=deadline_ms or 5_000, runs=runs or 20,
+                    now=invocation.injected_now(), **guarded,
+                )
+                if as_json:
+                    separators = (",", ":") if watch is not None else None
+                    typer.echo(json.dumps(overview, ensure_ascii=False, separators=separators))
+                else:
+                    from .runtime.status_overview_view import render_overview
+
+                    stream = typer.get_text_stream("stdout")
+                    custom_root = os.path.realpath(os.path.expanduser(root)) != os.path.realpath(
+                        os.getcwd()
+                    )
+                    render_overview(
+                        overview, stream=stream, custom_root=custom_root, watch=watch is not None,
+                    )
+                    stream.flush()
+                return code
+
+            if watch is not None and signals is not None:
+                from .runtime.status_overview_watch import watch_overview
+
+                watch_overview(watch, draw, signals)
+            elif (code := draw()):
+                raise typer.Exit(code)
+        finally:
+            if signals is not None:
+                signals.restore()
+        return
     repository, runtime, _caller_app = _cli_runtime(root)
     try:
         payload = runtime.status(repository)

@@ -3295,8 +3295,9 @@ class FleetCompatEngine:
 
     # --- (4) & (14) candidates_stats + memory_status ------------------------
 
+    @staticmethod
     def _candidates_stats_with_age(
-        self, repository: Repository
+        repository: Repository, *, strict: bool = False
     ) -> tuple[dict[str, Any], float | None]:
         """Metadata-only scan of ``_candidates/`` and proposal decision events.
 
@@ -3316,6 +3317,8 @@ class FleetCompatEngine:
             try:
                 top_entries = sorted(os.scandir(candidates_root), key=lambda e: e.name)
             except OSError:
+                if strict:
+                    raise
                 top_entries = []
             visited_dirs = 0
             for top_entry in top_entries:
@@ -3337,6 +3340,8 @@ class FleetCompatEngine:
                     try:
                         entries = list(os.scandir(cur_dir))
                     except OSError:
+                        if strict:
+                            raise
                         continue
                     for entry in entries:
                         if entry.name.startswith(".") or entry.is_symlink():
@@ -3352,6 +3357,8 @@ class FleetCompatEngine:
                             try:
                                 st = entry.stat(follow_symlinks=False)
                             except OSError:
+                                if strict:
+                                    raise
                                 continue
                             sub_count += 1
                             if oldest_mtime is None or st.st_mtime < oldest_mtime:
@@ -3391,7 +3398,8 @@ class FleetCompatEngine:
                 elif dec == "reject":
                     rejected += 1
         except (MemfwError, OSError, ValueError):
-            pass
+            if strict:
+                raise
 
         return (
             {

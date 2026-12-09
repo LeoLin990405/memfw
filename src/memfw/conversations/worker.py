@@ -41,9 +41,10 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -51,7 +52,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from ..core.status_privacy import status_location_marker, status_secret_prefix
 from ..history.injected import has_content, strip_structural
+from ..history.redact import has_secret
 from ..ports.claims import ClaimEvidence, ClaimStager, ClaimVerifier, StagedClaim
 from ..ports.models import (
     TAG_PROMPT_VERSION,
@@ -64,6 +67,7 @@ from .adapter import Ingestor, checked_location, data_dir
 from .backends import (
     OUTPUT_ISSUE_CODES,
     PROMPT_VERSION,
+    PROMPT_VERSIONS,
     ExtractiveBackend,
     ModelBackend,
     accepts,
@@ -104,6 +108,13 @@ KIND_ORDER = {"chunk_summary": 0, "session_summary": 1, "memory_claims": 2, "epi
 #: Backend codes that stop the run and leave the job queued (``max_tokens`` is the
 #: worker's own budget): the backend's budget is spent, or it became unusable.
 BACKEND_STOPS = ("backend_budget", "backend_unavailable", "backend_deadline")
+_HEALTH_CODES = frozenset(
+    (*BACKEND_STOPS, "backend_not_in_use", "backend_refused", "worker_starved")
+)
+_STATUS_REASON_CODES = _HEALTH_CODES | OUTPUT_ISSUE_CODES
+_JOB_STATUSES = frozenset({"pending", "running", "done", "failed", "skipped", "superseded"})
+_EPISODE_STATUSES = frozenset({"pending", "claimed", "done", "superseded"})
+_RUN_STATUSES = frozenset({"running", "ok", "degraded", "refused", "locked"})
 DEFAULT_LOOKBACK_DAYS = 30.0
 """Under a new prompt version, unchanged sessions older than this are not re-planned
 (a backfill needs ``conversations.backfill_days`` or ``--backfill-days``)."""
@@ -227,6 +238,95 @@ def _parse_ts(value: str) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
+def _overview_label(value: object, known: Mapping[str, Any] | frozenset[str]) -> str:
+    return value if isinstance(value, str) and value in known else "other"
+
+
+def _status_run_report(raw: str, *, strict: bool) -> dict[str, Any]:
+    try:
+        payload = json.loads(raw or "{}")
+    except ValueError:
+        if strict:
+            raise
+        payload = {}
+    if isinstance(payload, dict):
+        return payload
+    if strict:
+        raise ValueError("run report must be an object")
+    return {}
+
+
+def _overview_last_run(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    safe: dict[str, Any] = {"status": _overview_label(row["status"], _RUN_STATUSES)}
+    run_id = row["run_id"]
+    if isinstance(run_id, str) and re.fullmatch(r"run-[0-9a-f]{12}", run_id):
+        safe["run_id"] = run_id
+    for key in ("started_at", "finished_at"):
+        value = row[key]
+        stamp = _parse_ts(value) if isinstance(value, str) else None
+        safe[key] = stamp.astimezone(UTC).isoformat() if stamp else None
+    return safe
+
+
+_BACKEND_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
+_REPORT_BACKEND = (
+    "CASE WHEN json_valid(report) THEN CASE WHEN json_type(report, '$.backend') = 'text'"
+    " THEN json_extract(report, '$.backend') END END"
+)
+_OVERVIEW_RUN_ORDER = "julianday(started_at) DESC, started_at DESC, run_id DESC"
+
+
+def _overview_backend_id(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    location = status_location_marker(value)
+    if location is not None:
+        return location
+    if not _BACKEND_ID.fullmatch(value) or status_secret_prefix(value) or has_secret(value):
+        return "other"
+    return value
+
+
+def _overview_backends(connection: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    backends: dict[str, dict[str, Any]] = {}
+    for row in connection.execute(
+        f"SELECT finished_at, status, {_REPORT_BACKEND} AS backend"
+        f" FROM runs ORDER BY {_OVERVIEW_RUN_ORDER}"
+    ):
+        backend = _overview_backend_id(row["backend"])
+        if backend is None or backend in backends:
+            continue
+        finished = _parse_ts(row["finished_at"])
+        backends[backend] = {
+            "id": backend,
+            "queue": {"pending": 0, "running": 0, "failed": 0},
+            "runs": {"n": 0, "done": 0, "issues": 0, "success_rate": 0.0},
+            "last_run": {
+                "finished_at": finished.astimezone(UTC).isoformat() if finished else None,
+                "state": _overview_label(row["status"], _RUN_STATUSES),
+            },
+        }
+    default_backend = next(iter(backends), None)
+    if default_backend is None:
+        return backends
+    # Older state files can predate tried_run. Jobs without a recorded
+    # association belong to the shared queue shown under the latest backend.
+    has_tried_run = any(
+        row["name"] == "tried_run" for row in connection.execute("PRAGMA table_info(jobs)")
+    )
+    joined = "LEFT JOIN runs ON runs.run_id = jobs.tried_run" if has_tried_run else ""
+    backend_column = _REPORT_BACKEND if has_tried_run else "NULL"
+    for row in connection.execute(
+        f"SELECT jobs.status, {backend_column} AS backend, COUNT(*) AS n FROM jobs {joined}"
+        " WHERE jobs.status IN ('pending', 'running', 'failed') GROUP BY jobs.status, backend"
+    ):
+        backend = _overview_backend_id(row["backend"]) or default_backend
+        backends[backend]["queue"][row["status"]] += int(row["n"])
+    return backends
+
+
 class WorkState:
     """The worker's local SQLite state: jobs, summaries, episodes, runs."""
 
@@ -243,7 +343,18 @@ class WorkState:
             yield connection
 
     @contextmanager
-    def open_readonly(self) -> Iterator[sqlite3.Connection | None]:
+    def open_readonly(self, *, overview: bool = False) -> Iterator[sqlite3.Connection | None]:
+        if overview:
+            from ..core.status_sqlite import open_status_database
+
+            try:
+                self.path.lstat()
+            except FileNotFoundError:
+                yield None
+                return
+            with open_status_database(self.path) as connection:
+                yield connection
+            return
         if not self.path.is_file() or self.path.is_symlink():
             yield None
             return
@@ -419,7 +530,15 @@ class WorkState:
                 return []  # an old or damaged state file matches nothing
         return [dict(row) for row in rows]
 
-    def status(self, *, now: datetime | None = None, runs: int = 20) -> dict[str, Any]:
+    def status(
+        self,
+        *,
+        now: datetime | None = None,
+        runs: int = 20,
+        overview: bool = False,
+        expected_backend: str | None = None,
+        backend_spec: str = "extractive",
+    ) -> dict[str, Any]:
         """Job counts plus recent run codes. No summary text.
 
         ``summaries_24h`` counts rows written in the 24 hours before ``now``,
@@ -427,6 +546,7 @@ class WorkState:
         how many were degraded or refused, and which reason codes they stored.
         ``bad_output_share`` is output-issue codes divided by those codes plus
         chunk and session summaries stored in that same window of runs.
+        ``overview`` opts into a stable read and fixed public labels.
         """
 
         moment = now or datetime.now(UTC)
@@ -437,25 +557,41 @@ class WorkState:
             "recent_runs": {"n": limit, "degraded_or_refused": 0, "reasons": {}},
             "bad_output_share": 0.0,
         }
-        with self.open_readonly() as connection:
+        if overview:
+            activity["issue_rates"] = {
+                code: {"count": 0, "share": 0.0} for code in sorted(OUTPUT_ISSUE_CODES)
+            }
+        failed_jobs: dict[str, dict[str, int]] = {}
+        backend_not_in_use = False
+        backends: dict[str, dict[str, Any]] = {}
+        run_order = _OVERVIEW_RUN_ORDER if overview else "started_at DESC"
+        with self.open_readonly(overview=overview) as connection:
             if connection is None:
+                if overview:
+                    activity["backends"] = []
                 return {"state": "absent", **activity}
             try:
-                jobs = {
-                    f"{row['kind']}:{row['status']}": int(row["n"])
-                    for row in connection.execute(
-                        "SELECT kind, status, COUNT(*) AS n FROM jobs GROUP BY kind, status"
-                    )
-                }
-                episodes = {
-                    str(row["status"]): int(row["n"])
-                    for row in connection.execute(
-                        "SELECT status, COUNT(*) AS n FROM episodes GROUP BY status"
-                    )
-                }
+                jobs: dict[str, int] = {}
+                for row in connection.execute(
+                    "SELECT kind, status, COUNT(*) AS n FROM jobs GROUP BY kind, status"
+                ):
+                    kind, status = row["kind"], row["status"]
+                    if overview:
+                        kind = _overview_label(kind, KIND_ORDER)
+                        status = _overview_label(status, _JOB_STATUSES)
+                    label = f"{kind}:{status}"
+                    jobs[label] = (jobs.get(label, 0) if overview else 0) + int(row["n"])
+                episodes: dict[str, int] = {}
+                for row in connection.execute(
+                    "SELECT status, COUNT(*) AS n FROM episodes GROUP BY status"
+                ):
+                    label = str(row["status"])
+                    if overview:
+                        label = _overview_label(label, _EPISODE_STATUSES)
+                    episodes[label] = (episodes.get(label, 0) if overview else 0) + int(row["n"])
                 last = connection.execute(
                     "SELECT run_id, started_at, finished_at, status FROM runs"
-                    " ORDER BY started_at DESC LIMIT 1"
+                    f" ORDER BY {run_order} LIMIT 1"
                 ).fetchone()
                 written = connection.execute(
                     "SELECT prompt_version, COUNT(*) AS n FROM summaries"
@@ -463,14 +599,33 @@ class WorkState:
                     (cutoff,),
                 ).fetchall()
                 recent = connection.execute(
-                    "SELECT status, report FROM runs ORDER BY started_at DESC LIMIT ?",
+                    f"SELECT status, report FROM runs ORDER BY {run_order} LIMIT ?",
                     (limit,),
                 ).fetchall()
                 starvation_recent = connection.execute(
                     "SELECT report FROM runs ORDER BY started_at DESC LIMIT ?",
                     (STARVATION_RUNS,),
                 ).fetchall()
+                if overview:
+                    backends = _overview_backends(connection)
+                    for row in connection.execute(
+                        "SELECT kind, error, COUNT(*) AS n FROM jobs"
+                        " WHERE status = 'failed' GROUP BY kind, error"
+                    ):
+                        kind = _overview_label(row["kind"], KIND_ORDER)
+                        code = _overview_label(row["error"], _STATUS_REASON_CODES)
+                        counts = failed_jobs.setdefault(kind, {})
+                        counts[code] = counts.get(code, 0) + int(row["n"])
+                    if expected_backend is not None:
+                        backend_not_in_use = not _overview_backend_active(
+                            connection,
+                            expected_backend,
+                            backend_spec,
+                            cutoff,
+                        )
             except sqlite3.Error:
+                if overview:
+                    raise
                 return {
                     "state": "present",
                     "jobs": {},
@@ -482,45 +637,71 @@ class WorkState:
             str(row["prompt_version"]): int(row["n"])
             for row in written
             if row["prompt_version"]
+            and (not overview or row["prompt_version"] in (PROMPT_VERSION, TAG_PROMPT_VERSION))
         }
         degraded = 0
         reasons: dict[str, int] = {}
+        issues = dict.fromkeys(sorted(OUTPUT_ISSUE_CODES), 0)
         bad = 0
         good = 0
         for row in recent:
-            try:
-                payload = json.loads(row["report"] or "{}")
-            except ValueError:
-                payload = {}
-            if not isinstance(payload, dict):
-                payload = {}
+            payload = _status_run_report(row["report"], strict=overview)
             raw_errors = payload.get("errors")
             errors: dict[Any, Any] = raw_errors if isinstance(raw_errors, dict) else {}
             stopped = str(payload.get("stopped") or "")
-            if row["status"] == "degraded" or stopped in {"backend_refused", "backend_unavailable"}:
+            run_bad, run_good = 0, 0
+            if (
+                row["status"] == "degraded"
+                or (overview and row["status"] == "refused")
+                or stopped in {"backend_refused", "backend_unavailable"}
+            ):
                 degraded += 1
             for key, count in errors.items():
                 if (
                     not isinstance(key, str)
                     or not isinstance(count, int)
                     or isinstance(count, bool)
+                    or (overview and count <= 0)
                 ):
                     continue
-                code = key[:64]
-                if code in OUTPUT_ISSUE_CODES or code.startswith("unavailable:") or code.startswith(
-                    "backend_"
-                ):
+                code = key if overview else key[:64]
+                if overview:
+                    label = _overview_label(code, _STATUS_REASON_CODES)
+                    reasons[label] = reasons.get(label, 0) + count
+                elif code in OUTPUT_ISSUE_CODES or code.startswith(("unavailable:", "backend_")):
                     reasons[code] = reasons.get(code, 0) + count
                 if code in OUTPUT_ISSUE_CODES:
-                    bad += count
-            if stopped in {"backend_refused", "backend_unavailable"} and stopped not in reasons:
+                    run_bad += count
+                    if overview:
+                        issues[code] += count
+            if overview and stopped and stopped not in errors:
+                label = _overview_label(stopped, _HEALTH_CODES)
+                reasons[label] = reasons.get(label, 0) + 1
+            elif (
+                not overview
+                and stopped in {"backend_refused", "backend_unavailable"}
+                and stopped not in reasons
+            ):
                 reasons[stopped] = reasons.get(stopped, 0) + 1
             raw_jobs = payload.get("jobs")
             job_counts: dict[Any, Any] = raw_jobs if isinstance(raw_jobs, dict) else {}
             for name in ("chunk_summary:done", "session_summary:done"):
                 value = job_counts.get(name, 0)
-                if isinstance(value, int) and not isinstance(value, bool):
-                    good += value
+                if (
+                    isinstance(value, int)
+                    and not isinstance(value, bool)
+                    and (not overview or value >= 0)
+                ):
+                    run_good += value
+            bad += run_bad
+            good += run_good
+            if overview:
+                backend = _overview_backend_id(payload.get("backend"))
+                if backend is not None and backend in backends:
+                    metrics = backends[backend]["runs"]
+                    metrics["n"] += 1
+                    metrics["done"] += run_good
+                    metrics["issues"] += run_bad
         backlog = any(
             name.endswith(":pending") or name.endswith(":running")
             for name, count in jobs.items()
@@ -528,16 +709,14 @@ class WorkState:
         )
         starved = backlog and len(starvation_recent) >= STARVATION_RUNS
         for row in starvation_recent:
-            try:
-                payload = json.loads(row["report"] or "{}")
-            except ValueError:
-                payload = {}
-            raw_jobs = payload.get("jobs") if isinstance(payload, dict) else None
+            payload = _status_run_report(row["report"], strict=overview)
+            raw_jobs = payload.get("jobs")
             job_counts = raw_jobs if isinstance(raw_jobs, dict) else {}
             completed = sum(
                 value
                 for name, value in job_counts.items()
                 if name.endswith(":done")
+                and (not overview or name.removesuffix(":done") in KIND_ORDER)
                 and isinstance(value, int)
                 and not isinstance(value, bool)
                 and value > 0
@@ -547,17 +726,118 @@ class WorkState:
                 break
         if starved:
             reasons["worker_starved"] = reasons.get("worker_starved", 0) + 1
-        share = round(bad / (bad + good), 4) if bad + good else 0.0
+        outcomes = bad + good
+        share = round(bad / outcomes, 4) if outcomes else 0.0
+        detail: dict[str, Any] = {}
+        if overview:
+            for backend_status in backends.values():
+                metrics = backend_status["runs"]
+                total = metrics["done"] + metrics["issues"]
+                if total:
+                    metrics["success_rate"] = metrics["done"] / total
+            detail = {
+                "backend_not_in_use": backend_not_in_use,
+                "failed_jobs": failed_jobs,
+                "summary_failed": sum(
+                    sum(failed_jobs.get(kind, {}).values())
+                    for kind in ("chunk_summary", "session_summary")
+                ),
+                "backends": [backends[name] for name in sorted(backends)],
+                "issue_rates": {
+                    code: {"count": count, "share": round(count / outcomes, 4) if outcomes else 0.0}
+                    for code, count in issues.items()
+                },
+            }
         return {
             "state": "present",
             "jobs": jobs,
             "episodes": episodes,
-            "last_run": dict(last) if last else None,
+            "last_run": _overview_last_run(last) if overview else (dict(last) if last else None),
             "summaries_24h": summaries_24h,
             "recent_runs": {"n": limit, "degraded_or_refused": degraded, "reasons": reasons},
             "bad_output_share": share,
             **({"worker_starved": True} if starved else {}),
+            **detail,
         }
+
+
+def backend_in_use(expected: str, names: Iterable[str], recent_summaries: int) -> bool:
+    """The ``conversations.expect_backend`` rule shared by both status commands.
+
+    The expected backend is in use when it is one of the names the configured
+    backend goes by (its spec or its logical model name) and the last 24 hours
+    stored at least one summary for it. ``conversations status`` and
+    ``memfw status --full`` both decide ``backend_not_in_use`` here.
+    """
+    return expected in set(names) and recent_summaries > 0
+
+
+#: Runs the overview searches for the configured spec's latest run.
+_OVERVIEW_BACKEND_RUNS = 200
+
+
+def _overview_backend_active(
+    connection: sqlite3.Connection,
+    expected: str,
+    spec: str,
+    cutoff: str,
+) -> bool:
+    """Feed :func:`backend_in_use` the inputs ``conversations status`` uses.
+
+    ``conversations status`` builds the configured backend to learn its model
+    name and prompt version, then counts the last 24 hours of summaries of
+    that prompt version (any model). The overview must not load a factory, so
+    it takes both values from the configured spec's latest run: the newest
+    report whose ``backend_spec`` is the configured spec (finished runs first;
+    a ``running`` row counts only when none has finished), or an older report
+    without ``backend_spec`` whose recorded name is the expected one. A run the
+    worker recorded with the backend refused (``refused:<spec>``, no
+    ``backend_spec``) is that spec's latest run too: ``conversations status``
+    then names the backend ``refused:<spec>`` and counts the default prompt
+    version, and so does the overview. The prompt version is the one the
+    report stored; without it, the version of that model's newest summary;
+    else the default. Summaries are then counted exactly as ``conversations
+    status`` counts them.
+    """
+    version = PROMPT_VERSION
+    names = {spec}
+    refused_name = "refused:" + spec[:200]
+    if spec == "extractive":
+        names = {"extractive"}
+    else:
+        for row in connection.execute(
+            "SELECT report FROM runs"
+            f" ORDER BY status IS 'running', {_OVERVIEW_RUN_ORDER} LIMIT ?",
+            (_OVERVIEW_BACKEND_RUNS,),
+        ):
+            report = _status_run_report(row["report"], strict=False)
+            recorded = report.get("backend")
+            factory = report.get("backend_spec")
+            if not isinstance(recorded, str) or not recorded:
+                continue
+            if factory is None and recorded == refused_name:
+                names.add(recorded)
+                break
+            if factory != spec and not (factory is None and recorded == expected):
+                continue
+            names.add(recorded)
+            stored = report.get("prompt_version")
+            if stored in PROMPT_VERSIONS:
+                version = str(stored)
+            else:
+                newest = connection.execute(
+                    "SELECT prompt_version FROM summaries WHERE model = ?"
+                    " ORDER BY created_at DESC LIMIT 1",
+                    (recorded,),
+                ).fetchone()
+                if newest is not None and newest["prompt_version"] in PROMPT_VERSIONS:
+                    version = str(newest["prompt_version"])
+            break
+    count = connection.execute(
+        "SELECT COUNT(*) FROM summaries WHERE prompt_version = ? AND created_at >= ?",
+        (version, cutoff),
+    ).fetchone()
+    return backend_in_use(expected, names, int(count[0]))
 
 
 class EpisodeQueue:
@@ -730,6 +1010,7 @@ class ConversationWorker:
         state: WorkState,
         *,
         backend: ModelBackend,
+        backend_spec: str | None = None,
         policy: SharePolicy,
         budgets: Budgets | None = None,
         ingestor: Ingestor | None = None,
@@ -755,6 +1036,7 @@ class ConversationWorker:
         self.source = source
         self.state = state
         self.backend = backend
+        self.backend_spec = backend_spec
         self.prompt_version = prompt_version_of(backend)
         # memory_claims stays conv-v1 (U4 corroboration reads its claims): a backend
         # that does not take the task, or speaks another version, hands it to the
@@ -835,10 +1117,17 @@ class ConversationWorker:
             refused = str(getattr(self.backend, "refused", "") or "")
             if refused:
                 return self._degraded(report, stamp, refused)
+            provisional: dict[str, str] = {"backend": report.backend}
+            if self.backend_spec and self.backend_spec != "extractive":
+                # Lets status tie a run still in progress to the configured
+                # spec and the prompt version it speaks.
+                provisional["backend_spec"] = self.backend_spec
+                provisional["prompt_version"] = self.prompt_version
             with self.state.open() as connection:
                 connection.execute(
-                    "INSERT INTO runs (run_id, started_at, status) VALUES (?, ?, 'running')",
-                    (report.run_id, stamp),
+                    "INSERT INTO runs (run_id, started_at, status, report)"
+                    " VALUES (?, ?, 'running', ?)",
+                    (report.run_id, stamp, json.dumps(provisional)),
                 )
                 # A run that died mid-job left it running: retry it, unless it keeps dying.
                 connection.execute(
@@ -861,13 +1150,17 @@ class ConversationWorker:
                 self._execute(report, started)
             else:
                 report.stopped = "store_unavailable"
+            payload = report.as_dict()
+            if self.backend_spec and self.backend_spec != "extractive":
+                payload["backend_spec"] = self.backend_spec
+                payload["prompt_version"] = self.prompt_version
             with self.state.open() as connection:
                 connection.execute(
                     "UPDATE runs SET finished_at = ?, status = ?, report = ? WHERE run_id = ?",
                     (
                         self.now().isoformat(),
                         report.status,
-                        json.dumps(report.as_dict(), sort_keys=True),
+                        json.dumps(payload, sort_keys=True),
                         report.run_id,
                     ),
                 )
@@ -1575,9 +1868,10 @@ class ConversationWorker:
         kind = str(job["kind"])
         with self.state.open() as connection:
             connection.execute(
-                "UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = ?"
+                "UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = ?,"
+                " tried_run = ?"
                 " WHERE job_id = ?",
-                (self.now().isoformat(), job["job_id"]),
+                (self.now().isoformat(), report.run_id, job["job_id"]),
             )
         try:
             if kind == "chunk_summary":
@@ -1595,9 +1889,11 @@ class ConversationWorker:
         status, code = result
         with self.state.open() as connection:
             if status == "budget":
+                # Budget deferral leaves the job eligible for another attempt.
                 connection.execute(
-                    "UPDATE jobs SET status = 'pending', attempts = attempts - 1 WHERE job_id = ?",
-                    (job["job_id"],),
+                    "UPDATE jobs SET status = 'pending', attempts = attempts - 1, tried_run = ?"
+                    " WHERE job_id = ?",
+                    (job["tried_run"], job["job_id"]),
                 )
                 return code if code in BACKEND_STOPS else "budget"
             if status == "too_large":
@@ -1607,9 +1903,6 @@ class ConversationWorker:
                 attempts = int(job["attempts"]) + 1
                 status = "failed" if attempts >= MAX_ATTEMPTS else "pending"
                 report.bump(report.errors, code)
-                connection.execute(
-                    "UPDATE jobs SET tried_run = ? WHERE job_id = ?", (report.run_id, job["job_id"])
-                )
             self._finish(connection, job, status, code)
         report.bump(report.jobs, f"{kind}:{status}")
         if kind == "session_summary" and status == "done":

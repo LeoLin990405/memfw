@@ -89,6 +89,10 @@ stay byte-for-byte those of 0.8.1, except:
   label worker, so it frees its slot when the request stops waiting. A read
   refused mid-write reports `source_error:memory_labels` instead of fewer
   labels.
+- `memfw status --full` reports memory, worker, notes, tiers, catalog, candidates,
+  retrieval and recorded usage in one read-only overview. `--probe` opts in to
+  a single synthetic recall. See the [status overview guide](docs/status-overview.md)
+  for the JSON fields, reason codes, deadline and exit codes.
 
 ### Changed
 
@@ -282,6 +286,43 @@ stay byte-for-byte those of 0.8.1, except:
   - The related projection read has no `ORDER BY`, so the order of a row's
     `evidence` list follows SQLite's scan order: stable for one database file,
     not promised across rebuilds. Planned in the same follow-up.
+- Status overview (`add-status-overview`, `memfw status --full`, opt-in):
+  - `memfw status --full`: in a log compacted by 0.8.0 or earlier, archived
+    events lost their `lifecycle` detail. Retiring an already retired memory
+    again can then count one extra `memories.data.changed_7d.retired`. Archives
+    written by the current compactor are not affected.
+  - `memfw conversations worker` links a job to its run (`tried_run`) when the
+    run starts. If the worker crashes, that run keeps its start-time report,
+    which names only the backend, and `memfw status --full` groups the job's
+    failure under that backend. The effect is limited to such crashed runs.
+  - `memfw status --full --probe`: a bundled adapter that the probe holds back
+    (it could write) is not imported, so only its provider name is checked. A
+    missing or non-callable factory, options that only the adapter validates,
+    PageIndex without options, and QMD or Qdrant with an incomplete catalog
+    configuration read `source_degraded:<name>` where `memfw search --mode
+    two_stage` reports `config_error`; state and exit code are the same.
+  - `memfw status --full`: the conversations segment reads the expected
+    backend's model name and prompt version from the configured spec's latest
+    worker run instead of building the backend. If the backend's configuration
+    or version changed after that run (a new model name, a new prompt version),
+    or no run of the spec exists yet, it can differ from `memfw conversations
+    status` until the next worker run. A run recorded with the backend refused
+    counts as that latest run, so a refused backend is reported as
+    `backend_not_in_use` by both commands.
+  - `memfw status --full --watch`: a SIGINT or SIGTERM that arrives during
+    interpreter start-up or CLI import, before the command has parsed its
+    arguments, still gets Python's default handling. The window grows with
+    machine load (several seconds under heavy load).
+  - `memfw status --full`: backend ids show single-label host names (`nas`,
+    `nas:22`) as written, because a general rule cannot tell them from model
+    names; a context-length tag such as `llama3:8192` reads as `<host>`.
+  - `memfw status --full --probe`: output a configured adapter itself writes to
+    stdout or stderr while it is built or queried is not captured and can mix
+    into the command's output.
+  - `memfw status --full --probe` with PageIndex in `mode: titles`: the
+    adapter tightens an existing `index_dir` that others can read to `0700`
+    when it opens it, as it does for `memfw search --mode two_stage`. Contents
+    are not changed; the directory is outside the vault.
 
 ## [0.8.1] — 2026-12-03
 
