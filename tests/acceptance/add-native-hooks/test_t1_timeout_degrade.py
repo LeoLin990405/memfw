@@ -179,7 +179,18 @@ def test_timeout_value_out_of_range(harness: Any, value: object) -> None:
     assert_no_usage_text(proc)
 
 
-@pytest.mark.parametrize("seconds", ["0.2", "5.0", "2", "2.0"], ids=["0.2", "5.0", "2", "2.0"])
+@pytest.mark.parametrize(
+    "seconds",
+    [
+        # 0.2 s is a real budget for a whole session-start: on a heavily loaded host
+        # (load1 ~39, 0.8.2 release audit) one run took 0.76 s and degraded with
+        # `timeout`; alone it passed 3/3 on both Pythons.  The assertion is unchanged.
+        pytest.param("0.2", id="0.2", marks=pytest.mark.load_sensitive),
+        "5.0",
+        "2",
+        "2.0",
+    ],
+)
 def test_boundary_values_are_valid(harness: Any, seconds: str) -> None:
     """
     Requirement: 硬超时
