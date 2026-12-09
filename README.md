@@ -864,7 +864,7 @@ only as staged candidates or an explicit `attach proxy import`.
 | Adapter (wheel version) | Port | What it does | Status |
 |---|---|---|---|
 | `memfw-adapter-deepseek` (0.1.5) | `ModelBackend` | `conv-v2` summary and tags for the conversations worker; needs `conversations.cloud: true` and `DEEPSEEK_API_KEY` | merged |
-| `memfw-adapter-bm25s` (0.1.2) | `RecallProvider` | in-process bm25s 0.3.16 ranking with jieba; indexes only its `clearance` (default `public,shared`), hashed tokens outside the vault; `memfw-adapter-bm25s build` | merged |
+| `memfw-adapter-bm25s` (0.1.3) | `RecallProvider` | in-process bm25s 0.3.16 ranking with jieba; indexes only its `clearance` (default `public,shared`), hashed tokens outside the vault; `memfw-adapter-bm25s build` | merged |
 | `memfw-adapter-qdrant` (0.1.3) | `RecallProvider` | semantic recall over a Qdrant v1.20.x service (REST, stdlib); loopback unless `allow_remote: true`; `memfw-adapter-qdrant sync` sends only `public` / `shared` memories and stores no text | merged |
 | `memfw-adapter-qmd` (0.1.2) | `RecallProvider` ×2 | `qmd` (memory projections → memory ids) and `qmd-notes` (notes → `kh:` refs) over a running QMD 2.5.3 MCP server; never returns `local-private` or `unknown` | merged |
 | `memfw-adapter-pageindex` (0.1.2) | `RecallProvider` | PageIndex-style tree search over long documents (`kh:` and `att:…#page=` refs); `mode: titles` needs no model; `memfw-pageindex build-md \| import-tree \| list` | merged |

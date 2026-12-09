@@ -1,6 +1,6 @@
 # bm25s recall adapter
 
-`packages/adapters/memfw-adapter-bm25s` (import `memfw_adapter_bm25s`, version 0.1.2) is a
+`packages/adapters/memfw-adapter-bm25s` (import `memfw_adapter_bm25s`, version 0.1.3) is a
 `RecallProvider` (see [Ports and the recall coordinator](ports-and-recall.md)) that ranks a
 vault's memories with [bm25s](https://github.com/xhluca/bm25s) inside the memfw process. It is
 a second lexical provider next to the built-in FTS: it returns `memory_id` refs, scores and

@@ -321,6 +321,14 @@ On by default (fixes; rollback in brackets, details under Upgrade Notes):
   more of `max_run_tokens` per call; recompute the reservation budget before
   deploying, or set `max_output_tokens` to 1024 or lower to keep the 0.8.1
   request size.
+- **`memfw-adapter-bm25s` is 0.1.3.** Its store now normalizes the vault key
+  to its stored spelling when the delete cascade is on (it reads `vault.yaml`
+  through `memfw-ports` `read_document` to see the switch); this code changed
+  while the version still read 0.1.2. Deploy the 0.1.3
+  wheel together with memfw 0.8.2: a same-version `pip install` of a wheel
+  still named 0.1.2 leaves the old files in place. The other adapters only
+  moved their pin to `memfw-ports==0.5.0`; install their rebuilt wheels with
+  the 0.5.0 `memfw-ports` wheel in the same step.
 - The cascade is on by default. `delete: {cascade_derived: false}` in `vault.yaml` restores
   the 0.8.1 delete and residue behaviour (derived stores then keep deleted memories until
   rebuilt); only the boolean `false` turns it off. It does not undo earlier cascades: stores
