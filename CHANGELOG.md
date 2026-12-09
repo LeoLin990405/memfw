@@ -694,6 +694,12 @@ stay byte-for-byte those of 0.8.1, except:
     written as its first 200 characters, makes the two commands disagree for
     good: `conversations status` names the truncated spec, the overview the
     full one (M-3).
+  - `memfw --now <invalid> status --probe` (or another `--full`-only option
+    without `--full`) renders the `--now` error as Click's multi-line usage box
+    with exit 2, not a one-line fixed code, and does not report
+    `requires_full`. The path without `--full` must stay byte-for-byte the
+    v0.8.0 output, so it keeps Click's rendering (spec known limitation 11,
+    accepted by the planner).
   - `--watch`: the probe guard recognises its own recall threads by name, so
     another `memfw-recall-*` thread started in the same process while a probe
     runs is counted as the probe still running, and later frames report
