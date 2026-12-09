@@ -54,4 +54,6 @@
 - r3 复审 N-d：标记里写超大整数（例如 5000 位的 `ledger_count_before`）时，解析报 `internal_error` 而不是 `publish_conflict`；不写任何东西。
 - r3 复审 N-e 与信任边界：legacy（r2 之前格式）标记，或把 `ledger_count_before` 写成 0，会回到 r2「扫整个账本」的提交判定；只能靠伪造候选根做到，与 M-a、M-b 同属信任边界。r3 复审维持 M-a 的定性：如果有 agent 能写候选根并伪造一份 public 的旧 sidecar 备份，catalog 可能长期把 local-private 笔记列成 public，`list` 也不会告警。缓解办法是候选根只给受信 agent 写权限；0.8.3 评估是否给备份加核对。
 - 验收覆盖缺口（minimax OCR 验收 Q2）：恢复分支、停下即不写、候选根不可信、路径安全、权限，以及公开钩子 `rollback_after_interim` 的一批规格场景还没有黑盒覆盖，由补卡 `minimax-ocr-accept-r3b` 补齐；kill 矩阵由审计覆盖。
+- 整合审计 int082b-2a F2：伪造标记（连同伪造的 approved 账本记录）把路径和哈希指向一份已发布的笔记时，「已提交」分支核对磁盘通过，approve 报 `approved` 并收尾；输出里的 `privacy` 取自标记（例如 `public`），而磁盘上那份笔记的 sidecar 不变（例如仍是 `local-private`），catalog 按 sidecar 列出。也就是说，这时输出的 privacy 不代表实际生效的 privacy。只能靠伪造候选根做到，与 M-a、M-b 同属信任边界。
+- 整合审计 int082b-2a F3：合法发布已经提交（账本里有这次的 approved），但在收尾前中断；之后人改了那份笔记。重试 approve 会核对磁盘不符而一直报 `publish_conflict`，reject 一直报 `publish_in_progress`，list 一直告警 `publish_incomplete`。privacy 是安全的（失败即关闭）。按 README「发布中断后卡住时的人工处理」解开：第 4 步选「留磁盘上现在的内容」，第 5 步移走标记和备份，第 7 步再决定该候选 `approve` 还是 `reject`。
 - r2 审计 M-k：r2 开发报告「22/27 条 base 红」里有 7 条的红只是因为钩子在 base 上不存在，不是行为缺陷。r3 的 M-c、M-j 用例里也有这种情况（`rollback_after_meta_removed` 是 r3 新增的钩子），r3 开发报告已分开计数。
