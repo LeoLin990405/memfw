@@ -1612,8 +1612,29 @@ def memory_related(
     memory_id: Annotated[str, typer.Argument()],
     related_db: Annotated[Path, typer.Option("--related-db")] = Path(".memfw-related.sqlite"),
     limit: Annotated[int, typer.Option("--limit", "-n")] = 10,
+    root: Annotated[
+        Path,
+        typer.Option(
+            "--root",
+            "-r",
+            help="memfw vault judged under MEMFW_MCP_CLEARANCE (unused without it)",
+        ),
+    ] = Path("."),
 ) -> None:
     """Read related current memories from the derived edge projection."""
+    # With MEMFW_MCP_CLEARANCE set, the memory and every neighbour are judged
+    # against the vault at --root by the same rule as MCP memory_related
+    # (tenant, allowed sources, clearance); a withheld memory reads as not
+    # found. Kept out of the docstring so --help differs from the baseline
+    # only by the --root option.
+    from .ports.privacy import parse_clearance
+    from .runtime.settings import CLEARANCE_ENV
+
+    if parse_clearance(os.environ.get(CLEARANCE_ENV)) is not None:
+        cleared = _cleared_memory_related(root, related_db, memory_id, limit)
+        if cleared is not None:
+            typer.echo(cleared)
+            return
     typer.echo(
         json.dumps(
             {
@@ -1624,6 +1645,80 @@ def memory_related(
             indent=2,
         )
     )
+
+
+def _cleared_memory_related(
+    root: Path, related_db: Path, memory_id: str, limit: int
+) -> str | None:
+    """``memory-related`` under a clearance, serialized; fail closed, no path in any error.
+
+    Returns ``None`` when the switch ``privacy.related_clearance: false`` (a
+    boolean as loaded; any other present value is ``config_error``) in the
+    vault's ``vault.yaml`` restores the unfiltered baseline read. The switch
+    is read with the vault opener and ``vault.yaml`` alone, before any
+    ``Runtime`` is built, so an unrelated setting the ``Runtime`` would reject
+    cannot block the rollback.
+    """
+    from .ports.types import MEMORY_ID_RE
+    from .runtime.memories import (
+        RelatedSwitchError,
+        related_clearance_enabled,
+        visible_related_rows,
+    )
+
+    def fail(message: str) -> NoReturn:
+        typer.echo(f"error: {message}", err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        enabled = related_clearance_enabled(_repo(root).read_config())
+    except RelatedSwitchError:
+        # The switch is present but does not load as a boolean.
+        fail("config_error")
+    except Exception:  # noqa: BLE001 - an unreadable vault or vault.yaml fails closed
+        fail("vault_unavailable")
+    if not enabled:
+        return None
+    try:
+        repository, runtime, _caller_app = _cli_runtime(root)
+    except Exception:  # noqa: BLE001 - also a Runtime setting it rejects; fails closed
+        fail("vault_unavailable")
+    if not MEMORY_ID_RE.fullmatch(memory_id):
+        # Not a memory id the vault could hold: the vault has no such memory.
+        # Echoed escaped (as MCP does) so stderr stays one line.
+        fail(f"Memory not found: {memory_id!r}")
+    try:
+        try:
+            document = repository.get(memory_id)
+        except IntegrityError as exc:
+            # A file found under another spelling of the id (a case-insensitive
+            # file system) is not this memory; a file under this exact name
+            # whose frontmatter names another id is a damaged vault.
+            if str(exc) != "Frontmatter id does not match filename" or (
+                f"{memory_id}.md" in {path.name for path in repository.memories_dir.iterdir()}
+            ):
+                raise
+            raise NotFoundError(f"Memory not found: {memory_id}") from exc
+        runtime.require_visible(document)
+        rows = RelatedIndex(related_db).related(
+            "memory", memory_id, limit=sys.maxsize, tenant=runtime.tenant
+        )
+        for row in rows:
+            for field in ("title", "path"):
+                if not isinstance(row.get(field), str | None):
+                    raise TypeError("related row field is not text")
+        found = visible_related_rows(repository, rows, runtime.visible)
+        return json.dumps(
+            {"memory_id": memory_id, "related": found[: max(0, limit)]},
+            ensure_ascii=False,
+            indent=2,
+        )
+    except NotFoundError:
+        fail(f"Memory not found: {memory_id}")
+    except Exception as exc:  # noqa: BLE001 - any unjudgeable state fails closed
+        if isinstance(exc, ValueError) and str(exc) == "memory is not visible in this tenant":
+            fail(str(exc))
+        fail("related_unavailable")
 
 
 @app.command("review")

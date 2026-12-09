@@ -394,10 +394,30 @@ memfw notes related-build --notes-db /tmp/notes.sqlite --related-db /tmp/related
 memfw notes related "Week 02/...md" --related-db /tmp/related.sqlite
 memfw memory-related-build --root ./vault --related-db /tmp/related.sqlite
 memfw memory-related memory-id --related-db /tmp/related.sqlite
+# under a clearance the memory and its neighbours are judged against the vault
+MEMFW_MCP_CLEARANCE=public,shared \
+  memfw memory-related memory-id --root ./vault --related-db /tmp/related.sqlite
 
 memfw notes related-sections-build --notes-db /tmp/notes.sqlite \
   --related-db /tmp/related.sqlite --max-sections 2000
 ```
+
+With `MEMFW_MCP_CLEARANCE` set, `memfw memory-related` applies the same rule as
+MCP `memory_related` (tenant, allowed sources, clearance) against the vault at
+`--root` (default `.`): a neighbour the clearance withholds is left out, and a
+withheld memory (or an id the vault cannot hold, echoed escaped as
+`'<id>'` so stderr stays one line) reads as `error: Memory not found: <id>` (exit 2). An unopenable vault or `vault.yaml`
+(or a runtime setting the CLI rejects) prints `error: vault_unavailable`, a
+memory of another tenant or source `error: memory is not visible in this
+tenant`, an unreadable projection or a row that cannot be judged or printed
+`error: related_unavailable` (exit 2, no path, no traceback).
+`privacy.related_clearance: false` in `vault.yaml` (the value must load as a
+YAML boolean, so `no`/`off` count; any other value there, such as `"false"`,
+`0` or `null`, prints `error: config_error`; read before any runtime setting;
+an invalid `vault.yaml` still fails closed)
+restores the unfiltered read. Without
+a clearance the output is unchanged. Limit and prefetch boundaries against
+MCP are listed in `docs/cli-mcp-parity.md`.
 
 Section/item edges carry tenant/scope filters. A 100-pair human annotation CSV
 can be generated with `memfw.related_annotation.generate_pairs` and calibrated

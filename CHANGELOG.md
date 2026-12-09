@@ -140,6 +140,29 @@ stay byte-for-byte those of 0.8.1, except:
   and does not report it. CLI `two_stage` and `fts` search do not emit
   notebooks rows. The package is not a root workspace member; build it with
   `uv build --wheel --out-dir <dir> packages/adapters/memfw-adapter-notebook-catalog`.
+- `memfw memory-related` honours `MEMFW_MCP_CLEARANCE`: with a clearance set,
+  the memory and each neighbour are judged against the vault at the new
+  `--root` option (default `.`) by the same rule as MCP `memory_related`
+  (tenant, allowed sources, clearance). A withheld memory reads as
+  `error: Memory not found: <id>` (also an id the vault cannot hold, echoed
+  escaped on one line, such as `'a/b'`); a memory of another tenant or a source the caller may not read reads
+  as `error: memory is not visible in this tenant`. An unopenable vault or
+  invalid `vault.yaml`, or a runtime setting the CLI rejects (such as a bad
+  `MEMFW_RECALL_FTS_TERM_FALLBACK`), fails closed with `vault_unavailable`; an
+  unreadable projection or any row that cannot be judged or printed with
+  `related_unavailable` (exit 2, no path, no traceback). Without a clearance
+  the output is unchanged. Rollback: `privacy.related_clearance: false` in
+  `vault.yaml` (the value must load as a YAML boolean, so `no`/`off` count;
+  any other value there, such as `"false"`, `0` or `null`, is `config_error`
+  under a clearance), read before any runtime setting so those
+  cannot block it; an invalid `vault.yaml` still reports `vault_unavailable`
+  (known gap G6).
+- Known boundaries (`docs/cli-mcp-parity.md`): MCP `memory_related` reads
+  `limit` 0 as the default 10 and a negative one as 1, and keeps its 50-row
+  prefetch, while the CLI prints
+  nothing for `--limit 0` and counts `--limit` over visible rows only; the
+  three entries name the same ids for `limit >= 1` when the visible
+  neighbours fall inside the 50-row MCP window.
 
 ### Not included
 
@@ -247,6 +270,18 @@ stay byte-for-byte those of 0.8.1, except:
     never produces this form;
   - Fleet is stricter than native for questions with anchors/aliases, over
     2 MB, or flow-map frontmatter (no Fleet label, native labels) (M7).
+- `memfw memory-related` clearance (`fix-memory-related-clearance`, known gap G6):
+  - Related rows print the title and path stored in the derived projection; after
+    a memory changes privacy and title without a `memory-related-build`, every
+    entry (CLI, MCP, Fleet) can still show the old text. Planned as one
+    cross-entry fix (`fix-related-projection-staleness`, 0.8.4).
+  - Reading a related projection built before the `tenant`/`scope` columns adds
+    those columns (`ALTER TABLE`) on every entry; the vault Markdown is never
+    written. Planned in the same follow-up (read-only connection, missing
+    columns read as defaults).
+  - The related projection read has no `ORDER BY`, so the order of a row's
+    `evidence` list follows SQLite's scan order: stable for one database file,
+    not promised across rebuilds. Planned in the same follow-up.
 
 ## [0.8.1] — 2026-12-03
 
