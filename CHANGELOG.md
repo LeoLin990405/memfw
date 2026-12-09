@@ -654,7 +654,10 @@ On by default (fixes; rollback in brackets, details under Upgrade Notes):
   - after `degraded.jsonl` grows past 1 MiB (only by outside appends or
     damage) no further degradation is recorded;
   - the gemini-cli declaration says `stdout_injects_context: true`, but its
-    SessionStart needs JSON output; the declaration is `verified: false`.
+    SessionStart needs JSON output; the declaration is `verified: false`;
+  - CI does not install the optional `memfw-adapter-agent-native` wheel by
+    default, so about 50 hook tests that need its declarations are skipped
+    there; they run where the wheel is installed.
 - Graph health (`add-graph-health-report`): an empty main file with committed
   WAL frames is reported unavailable (the r4 code applied the WAL).
   The graph snapshot reader (`graph_health/_sqlite_snapshot.py`) and the
@@ -796,6 +799,13 @@ On by default (fixes; rollback in brackets, details under Upgrade Notes):
     are not counted as `source_error`.
   - CJK joint scoring latency is gated at 4,000 sections. At 10,000 sections
     (the default cap) it was measured only, at about +177 ms p95 on native MCP.
+  - With the setting `off` (or a query that does not take the joint path),
+    native MCP with a clearance still ranks long terms with FTS5 `bm25()` over
+    the whole index and reports `score` as the rank before the clearance
+    removes rows (unchanged from 0.8.1; Fleet compatibility does not have this
+    issue for CJK queries). See `docs/cjk-short-term-scoring.md`.
+  - `memfw index rebuild` recreates only the FTS5 index; it does not refresh
+    the notes index `.memory-hybrid.sqlite` that the joint scoring reads.
   - In a process that only serves `memory_search`, the parse cache keeps its
     default 4,096 entries. With more memories than that, the first query after
     any memory change re-parses every memory for the joint admission (no cache
