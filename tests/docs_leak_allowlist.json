@@ -3,7 +3,7 @@
   "entries": [
     {
       "path": "CHANGELOG.md",
-      "line": 1587,
+      "line": 1597,
       "rule": "tailnet_domain",
       "sha256_prefix": "34945e50e15c",
       "reason": "Release notes describing Tailscale MagicDNS domain redaction behavior"
@@ -668,28 +668,28 @@
     },
     {
       "path": "tests/acceptance/add-native-hooks/test_t6_device_selfcheck.py",
-      "line": 815,
+      "line": 824,
       "rule": "home_path",
       "sha256_prefix": "2019db1a9144",
       "reason": "Acceptance test asserting no home path appears in output (literal pattern)"
     },
     {
       "path": "tests/acceptance/delete_cascade/README.md",
-      "line": 438,
+      "line": 457,
       "rule": "private_tmp",
       "sha256_prefix": "60528490f946",
       "reason": "Acceptance README naming the synthetic fixed sandbox path of a key-comparison probe"
     },
     {
       "path": "tests/acceptance/delete_cascade/delete_cascade_support.py",
-      "line": 514,
+      "line": 633,
       "rule": "private_ipv4",
       "sha256_prefix": "f63e208e63a6",
       "reason": "Docstring naming the reserved CGNAT range used by the synthetic status export"
     },
     {
       "path": "tests/acceptance/delete_cascade/delete_cascade_support.py",
-      "line": 532,
+      "line": 651,
       "rule": "private_ipv4",
       "sha256_prefix": "f2338a9c4cb1",
       "reason": "Synthetic Tailscale status export fixture address in the reserved CGNAT range"

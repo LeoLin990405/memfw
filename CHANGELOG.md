@@ -666,6 +666,16 @@ On by default (fixes; rollback in brackets, details under Upgrade Notes):
   skipped, with the missing environment key in the reason. Set
   `MEMFW_CJK_GOLDEN_STRICT=1` to make them fail there instead (release audit
   r2 I-5).
+- Tests on a CI-style install (Linux, `pip install -e '.[dev]'` without the
+  adapter packages, unpinned Typer 0.29 without Click, `GITHUB_ACTIONS=true`)
+  no longer depend on the lock: help and error text is compared without ANSI
+  styles and without Typer's own option-row layout, the `delete_cascade` suite
+  runs the bm25s/tailnet adapters from their source trees when their console
+  scripts are not installed, and the status probe test registers its source-tree
+  adapters itself. Two precondition skips remain there: 7 `delete_cascade`
+  scenarios need a case-insensitive volume (`MEMFW_DELETE_CASCADE_STRICT=1`
+  makes them fail), and the standalone notebook-catalog wheel build needs `uv`
+  on `PATH` (`MEMFW_REQUIRE_UV=1` makes it fail) (release CI simulation C-2).
 - Graph health (`add-graph-health-report`): an empty main file with committed
   WAL frames is reported unavailable (the r4 code applied the WAL).
   The graph snapshot reader (`graph_health/_sqlite_snapshot.py`) and the
