@@ -899,8 +899,8 @@ On by default (fixes; rollback in brackets, details under Upgrade Notes):
     `other_key` `unverified` (the scan used to skip what it could not read). The repository's own
     tests of `forget residue` set their own `HOME`; the acceptance case
     `catalog/test_admit_everywhere.py::test_forget_residue_reports_the_documented_exit_codes`
-    does not, so run the acceptance suites with an isolated `HOME`, as `inbox/bin/full-run.py`
-    and CI do.
+    does not, so run the acceptance suites with an isolated `HOME` (a fresh temporary
+    directory, as CI does).
   - Only the CLI entry points print the stderr line; deletes through MCP, HTTP or budget
     enforcement outside the CLI cascade the same way but report a failed step only in the
     debug log (run `memfw forget residue <id>` to check).
