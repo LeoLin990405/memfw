@@ -667,6 +667,14 @@ On by default (fixes; rollback in brackets, details under Upgrade Notes):
   pointing at a FIFO blocks; `tiers plan` reads the table and the budget limits
   from two `vault.yaml` reads, so a replacement between them mixes two
   generations in one preview.
+- Tier decay table (`tiers plan --table`): the table file is read under the
+  same alias and nesting caps as `vault.yaml` (alias expansion at most
+  1,000,000 extra nodes, unfolded scalars at most 8 MiB, nesting at most 64
+  when the file uses an alias). A table over a cap is refused with the generic
+  `config_error` and a Python traceback that names only source paths (not the
+  table path), where `vault.yaml` over the same cap reports
+  `bad_option: yaml_alias_expansion_limit`. Ordinary tables (hundreds of rows,
+  dozens of aliases, `<<` merges) are not affected (release audit M-7).
 - Context metering (opt-in) can drop a write (`context_metering_dropped`) on a
   heavily loaded host (seen at load 100+); the 0.8.1 usage-path checks also run
   inside the 50 ms metering budget. Answers are unchanged; only the metering
