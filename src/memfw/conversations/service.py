@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
 from memfw.core.repository import Repository
-from memfw.core.vault_yaml import VaultYamlSnapshot
+from memfw.core.vault_yaml import VaultYamlSnapshot, read_vault_yaml
 from memfw.ports.claims import ClaimStager, ClaimVerifier
 
 from .adapter import SqliteStoreSource, checked_location, store_ingestor, store_path
@@ -23,6 +24,64 @@ from .share import ConversationShare
 from .store import ConversationError, ConversationSource
 from .worker import Budgets, ConversationWorker, Judge, WorkState, state_path
 
+_MONEY_OPTION_KEYS = ("price_in_per_mtok", "price_out_per_mtok", "max_run_cost_usd")
+
+
+# Not a decimal spelling. The adapter rejects it with bad_option.
+_DISK_FLOAT_MONEY = "bad-float"
+
+
+def _pass_conversation_money(
+    config: dict[str, Any], overrides: dict[str, str] | None = None
+) -> dict[str, Any]:
+    """Copy conversation prices and the cost cap without calling ``float``.
+
+    ``overrides`` comes from the YAML graph, not from the constructed dict.
+    A directly written implicit number is the scalar's original text. A value
+    brought in by a merge or an alias, a value that is also used elsewhere, an
+    explicit YAML tag (including ``!``), or a price written inside an
+    ``options`` or ``conversations`` anchor that something else references, is
+    the token ``bad-float``. A ``float``
+    that still arrives, with no override, is that same refusal. An in-process
+    ``int`` is exact, so it is passed as its decimal spelling. ``bool`` is not
+    an integer amount.
+    """
+
+    section = config.get("conversations")
+    if not isinstance(section, dict):
+        return config
+    options = section.get("options")
+    if not isinstance(options, dict):
+        return config
+    passed = dict(options)
+    for key in _MONEY_OPTION_KEYS:
+        if key not in passed:
+            continue
+        if overrides is not None and key in overrides:
+            passed[key] = overrides[key]
+            continue
+        value = passed[key]
+        if isinstance(value, str):
+            passed[key] = value.strip()
+        elif isinstance(value, bool):
+            passed[key] = value
+        elif isinstance(value, int):
+            passed[key] = str(value)
+        elif isinstance(value, Decimal):
+            passed[key] = value
+        elif isinstance(value, float):
+            passed[key] = _DISK_FLOAT_MONEY
+    copied = dict(config)
+    copied["conversations"] = {**section, "options": passed}
+    return copied
+
+
+def _config_from_snapshot(snapshot: VaultYamlSnapshot) -> dict[str, Any]:
+    """Validate one snapshot and apply the money spellings parsed with it."""
+
+    config = Repository._validate_config_mapping(snapshot.checked_config())
+    return _pass_conversation_money(config, snapshot.money_overrides)
+
 
 def read_config(root: Path | None) -> tuple[dict[str, Any], Path | None]:
     """``(config, vault_root)``; an absent root means an empty config."""
@@ -32,7 +91,9 @@ def read_config(root: Path | None) -> tuple[dict[str, Any], Path | None]:
     repository = Repository(Path(root))
     if not repository.config_path.exists():
         raise ConversationError("vault root has no vault.yaml")
-    return repository.read_config(), repository.root
+    # One snapshot: the bytes, the constructed mapping, and the money
+    # spellings. A second read of vault.yaml would race a concurrent write.
+    return _config_from_snapshot(read_vault_yaml(repository.root)), repository.root
 
 
 def open_share(
@@ -57,7 +118,7 @@ def open_share(
     if vault_yaml is None:
         config, vault = read_config(root)
     else:
-        config = Repository._validate_config_mapping(vault_yaml.checked_config())
+        config = _config_from_snapshot(vault_yaml)
         vault = root
     policy = SharePolicy.from_config(config)
     if source is None:

@@ -165,7 +165,7 @@ Standard library only plus `memfw-ports` 0.4.0. Build with
 
 ## DeepSeek tagging adapter
 
-`packages/adapters/memfw-adapter-deepseek` (wheel `memfw_adapter_deepseek`, version 0.1.2)
+`packages/adapters/memfw-adapter-deepseek` (wheel `memfw_adapter_deepseek`, version 0.1.5)
 implements the `ModelBackend` port with the standard library only. It gives the conversation
 worker a `conv-v2` summary plus tags (project, task type, components, intent, outcome) per
 chunk and session; it extracts no facts or claims. It is **off by default**: the worker uses it

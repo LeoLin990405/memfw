@@ -448,7 +448,7 @@ memfw 分成若干层，只允许向下依赖，并由 CI 强制检查：
 
 | 适配器（wheel 版本） | 端口 | 作用 | 状态 |
 |---|---|---|---|
-| `memfw-adapter-deepseek`（0.1.2） | `ModelBackend` | 给会话 worker 生成 `conv-v2` 摘要和标签；需要 `conversations.cloud: true` 和 `DEEPSEEK_API_KEY` | 已合并 |
+| `memfw-adapter-deepseek`（0.1.5） | `ModelBackend` | 给会话 worker 生成 `conv-v2` 摘要和标签；需要 `conversations.cloud: true` 和 `DEEPSEEK_API_KEY` | 已合并 |
 | `memfw-adapter-bm25s`（0.1.2） | `RecallProvider` | 进程内的 bm25s 0.3.16 排序，jieba 切词；只索引 `clearance` 内的记忆（默认 `public,shared`），在 vault 之外存哈希后的词元；`memfw-adapter-bm25s build` | 已合并 |
 | `memfw-adapter-qdrant`（0.1.3） | `RecallProvider` | 基于 Qdrant v1.20.x 服务的语义召回（REST，只用标准库）；除非 `allow_remote: true`，只连 loopback；`memfw-adapter-qdrant sync` 只发送 `public` / `shared` 记忆，不存正文 | 已合并 |
 | `memfw-adapter-qmd`（0.1.2） | `RecallProvider` ×2 | 基于运行中的 QMD 2.5.3 MCP 服务：`qmd`（记忆投影 → 记忆 id）和 `qmd-notes`（笔记 → `kh:` 引用）；从不返回 `local-private` 或 `unknown` | 已合并 |

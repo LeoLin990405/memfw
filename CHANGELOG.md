@@ -15,6 +15,135 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
+## [Unreleased]
+
+### Added
+
+- `memfw-adapter-deepseek` is 0.1.5. Response integers are judged by a local
+  parse callback, and the process integer-digit limit is not changed. Prices,
+  the cost ledger and `max_run_cost_usd` are `Decimal`: a cost equal to the
+  limit is sent, and only a greater cost is refused. A price above 1000 USD
+  per million tokens is `bad_option` at load, for both an integer and a float
+  spelling.
+- `memfw-adapter-deepseek` is 0.1.4. The conversations doc installs that wheel
+  by filename. A same-version `pip install` leaves 0.1.2 on disk, and the
+  recommended `reasoning: disabled` with `max_output_tokens: 1024` then stays
+  `bad_option`. A default `uv venv` has no pip; the doc also gives
+  `uv pip install --python <venv>/bin/python --no-deps <wheel>`.
+- Every received DeepSeek HTTP 200 is settled once before the body is checked.
+  Trusted `usage` is two JSON integers from 0 through 2^53-1 and is charged as
+  reported, including an explicit 0. Any other usage, a body over 1 MiB, or a
+  decode failure (including `RecursionError` on Python 3.11) is charged that
+  attempt's reservation (input estimate plus the body's `max_tokens`). A usable
+  body still stores the summary, using those charged counts. `stop` with null
+  content and an empty `choices` array stay task errors and store nothing.
+- A DeepSeek HTTP 200 whose body is over the 1 MiB read cap, is not a JSON
+  object, or whose `usage` is missing or not an in-range JSON integer, is charged
+  that attempt's reservation (input estimate plus the body's `max_tokens`).
+  The read cap stays 1 MiB. The attempt does not stop the run; the next
+  attempt stops only when the reservation no longer fits.
+- An integer `price_in_per_mtok` or `price_out_per_mtok` that cannot be a
+  finite float, including values around `10^309`, is `bad_option` at load.
+  `memfw conversations status` reports `unavailable:bad_option` instead of
+  raising.
+- The conversation worker passes a backend's `max_output_tokens` into
+  `backend.run` as `max_tokens`. A backend that does not declare the
+  attribute still receives 1024. The DeepSeek tagging adapter still puts the
+  smaller of that passed value and `max_output_tokens` on the request body;
+  the adapter default stays 512. Operator docs recommend `reasoning: disabled`
+  and `max_output_tokens: 1024` (1024/off) on a deployment. A live `vault.yaml`
+  is left for the operator to edit. Prices in that note are placeholders.
+  E1: 512/on truncated 11/50; 1024/off truncated 0/50, mean output about 135
+  tokens. At those placeholder prices, 1024/off costs 21.76% less per
+  successful item than 1024/on, and 36.33% less than 512/on. A 4000 cap cuts
+  worst-case items under the 200000 budget from 50 to 34. E2 blind-reviewed
+  4000/off (29 wins / 16 losses vs 1024/on; 26 wins / 20 losses vs 4000/on).
+  Limits: 50 chunks, one reviewer model, deepseek-flash only.
+  The code default for `reasoning` stays `default`.
+- DeepSeek tagging accepts `reasoning: default` or `reasoning: disabled`.
+  `default` adds no request field. `disabled` adds
+  `"thinking": {"type": "disabled"}` (DeepSeek Chat Completions, API
+  reference dated 2026-12-04). Any other value is a `config_error` at load
+  time, and no request is sent.
+- The DeepSeek adapter still reserves, per attempt, the input estimate plus
+  the request body's `max_tokens` against `max_run_tokens` (default 400000),
+  so raising that reserved cap from 1024 to 4000 leaves room for fewer
+  calls. `conversation_worker.max_tokens` (default 200000) compares the
+  input estimate before the call and does not reserve the output cap.
+  Truncated completions show up as `recent_runs.reasons.truncated` on
+  `memfw conversations status` and count toward `bad_output_share`.
+  `bad_output_share` is not the truncation rate: over `status --runs N`,
+  that rate is T / (B + S), with T the truncated count, B every output-issue
+  count, and S the completed chunk and session summaries in that window.
+- `max_output_tokens` must be an integer from 1 to 393216. A value outside
+  that range is `bad_option` at load (`load_backend` reports
+  `unavailable:bad_option`), and no request is sent.
+- A length finish with a null or empty content is `truncated`, the same as a
+  string body. It is not `DeepSeekError` or `bad_response`.
+- `price_in_per_mtok` and `price_out_per_mtok` must be finite and
+  non-negative. NaN and infinities are `bad_option` at load.
+- `reasoning: disabled` was synthetically measured by the planner on
+  2026-12-04 with 2+2 short synthetic inputs: the server accepts it and
+  the reasoning output disappears. The effect on long inputs is unmeasured.
+  The example config sets `reasoning: disabled` and `max_output_tokens: 1024`.
+- A configured `max_output_tokens` above 1024 starts taking effect
+  immediately after upgrade. Recompute the reservation budget before deploy.
+- `conversation_worker.max_tokens` is a pre-call input gate, not a whole-run
+  hard cap on actual tokens.
+
+### Changed
+
+- Unquoted `price_in_per_mtok`, `price_out_per_mtok`, and `max_run_cost_usd`
+  keep the YAML scalar text when the value is written on that key. YAML 1.1
+  integer spellings therefore change for a direct value: `017` is decimal 17,
+  not octal 15; `0x10` and a sexagesimal time `1:30` are `bad_option` instead
+  of 16 and 90. `1_000` is still 1000. Write these three keys as plain decimal
+  text. A value is `bad_option` when a merge (`<<:` / `!!merge`) or an alias
+  brings it in, including when that alias or merge brings in the whole
+  `options`, `conversations`, or root mapping. A money value that is also
+  used from somewhere else is `bad_option`. So is a price written directly
+  inside an `options` or `conversations` mapping that is anchored in place
+  and referenced from anywhere else. An anchor that nothing references is
+  still the direct spelling. Any explicit YAML tag on the value, including
+  the non-specific tag `!`, is `bad_option` too (`!!float`, `!!str`, `!!int`,
+  or another tag). `Repository.read_config` keeps the constructed value and
+  reads `vault.yaml` once, through the 1 MiB snapshot reader. The `bad-float`
+  token is added only on the conversation read path. A write that still
+  carries that token on one of the three money keys is refused and does not
+  change `vault.yaml`. The same string on any other key is left alone.
+
+### Fixed
+
+- A conversation money key brought in by a YAML merge or by an anchor or
+  alias is `bad_option`, whatever type YAML gave it. That includes a key
+  inside an `options`, `conversations`, or root mapping that was itself
+  brought in. No request is sent. Another key that shares that anchor keeps
+  its original type. An explicit YAML tag on a directly written money value
+  is refused as well.
+- DeepSeek cost arithmetic uses `ROUND_CEILING` and `Emin = MIN_EMIN`. A
+  positive price cannot underflow to 0 and pass a zero cap, and a product
+  past 1000 significant digits cannot round down onto the cap. Six-digit
+  `usage()` display stays half-even.
+- An empty or comment-only `vault.yaml` is `IntegrityError` again, not
+  `AttributeError`. A recursive YAML anchor is `IntegrityError`, not
+  `RecursionError`. Alias expansion is the unfolded node count minus the
+  unique nodes, capped at 1000000, and the error is
+  `bad_option: yaml_alias_expansion_limit`. Unfolded scalar bytes are capped
+  at 8 MiB with the same error, and `budget configure --dry-run` stops at
+  that size instead of expanding aliases into the output. A file with no
+  alias is not capped. A file over 1 MiB is `config_error` before it is
+  parsed. Nesting deeper than 64 in a file that reuses a node is
+  `bad_option: yaml_nesting_too_deep`. Nesting deep enough to overflow the
+  parser, with no anchor, is still `IntegrityError` with the message
+  `嵌套过深`.
+
+### Known issues
+
+- A vault.yaml with no alias and several hundred nested collections can hit
+  `嵌套过深` sooner than v0.8.1 (about 300 levels, where v0.8.1 still read
+  about 400). The alias recorder adds a stack frame per level. Real
+  configuration is not that deep. Alias depth stays capped at 64.
+
 ## [0.8.1] — 2026-12-03
 
 ### Fixed

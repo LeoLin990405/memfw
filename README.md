@@ -129,6 +129,10 @@ uv venv .venv && uv sync --frozen --extra dev   # or: python -m venv .venv && pi
 . .venv/bin/activate
 ```
 
+A default `uv venv` does not include pip. Where a doc installs a wheel with
+`--no-deps`, that environment uses
+`uv pip install --python <venv>/bin/python --no-deps <wheel>`.
+
 This installs two commands: `memfw` (CLI) and `memfw-mcp` (stdio MCP server).
 `memfw --version` prints the installed version (`memfw 0.8.1` on this branch); the release smoke test checks it.
 `memfw --help` groups the commands into Daily, Approval, Ops and Export panels.
@@ -820,7 +824,7 @@ only as staged candidates or an explicit `attach proxy import`.
 
 | Adapter (wheel version) | Port | What it does | Status |
 |---|---|---|---|
-| `memfw-adapter-deepseek` (0.1.2) | `ModelBackend` | `conv-v2` summary and tags for the conversations worker; needs `conversations.cloud: true` and `DEEPSEEK_API_KEY` | merged |
+| `memfw-adapter-deepseek` (0.1.5) | `ModelBackend` | `conv-v2` summary and tags for the conversations worker; needs `conversations.cloud: true` and `DEEPSEEK_API_KEY` | merged |
 | `memfw-adapter-bm25s` (0.1.2) | `RecallProvider` | in-process bm25s 0.3.16 ranking with jieba; indexes only its `clearance` (default `public,shared`), hashed tokens outside the vault; `memfw-adapter-bm25s build` | merged |
 | `memfw-adapter-qdrant` (0.1.3) | `RecallProvider` | semantic recall over a Qdrant v1.20.x service (REST, stdlib); loopback unless `allow_remote: true`; `memfw-adapter-qdrant sync` sends only `public` / `shared` memories and stores no text | merged |
 | `memfw-adapter-qmd` (0.1.2) | `RecallProvider` ×2 | `qmd` (memory projections → memory ids) and `qmd-notes` (notes → `kh:` refs) over a running QMD 2.5.3 MCP server; never returns `local-private` or `unknown` | merged |

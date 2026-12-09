@@ -103,7 +103,7 @@ do not contain `memfw/__init__.py`, so this does not affect them.
 | `memfw-ports` | 0.4.0 | `EntailmentChecker` | 1 |
 | `memfw-recall` | 0.4.0 | `RecallProvider` | 1 |
 | `memfw-pipeline` | 0.1.0 | `Clock` | 1 |
-| `memfw-adapter-deepseek` | 0.1.2 | `ModelBackend` | 1 |
+| `memfw-adapter-deepseek` | 0.1.5 | `ModelBackend` | 1 |
 | `memfw-adapter-bm25s` | 0.1.2 | `RecallProvider` | 1 |
 | `memfw-adapter-qdrant` | 0.1.3 | `RecallProvider` | 1 |
 | `memfw-adapter-qmd` | 0.1.2 | `RecallProvider` | 1 |

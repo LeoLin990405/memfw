@@ -14,6 +14,7 @@ from memfw.ports.vault_yaml_io import (
     ParsedVaultYaml,
     VaultYamlError,
     VaultYamlGeneration,
+    VaultYamlLimit,
     inspect_generation,
     read_config_bytes,
     read_document,
@@ -71,8 +72,19 @@ def read_vault_yaml(root: Path) -> VaultYamlSnapshot:
         vault_root = root.expanduser().resolve()
     except (OSError, RuntimeError, ValueError):
         return VaultYamlSnapshot(error_code="config_unreadable")
-    parsed = read_document(vault_root, yaml)
-    return VaultYamlSnapshot(parsed.config, parsed.error_code, parsed.generation, vault_root)
+    try:
+        parsed = read_document(vault_root, yaml)
+    except VaultYamlLimit as exc:
+        raise IntegrityError(str(exc)) from exc
+    except RecursionError as exc:
+        raise IntegrityError("嵌套过深") from exc
+    return VaultYamlSnapshot(
+        config=parsed.config,
+        error_code=parsed.error_code,
+        generation=parsed.generation,
+        money_overrides=dict(parsed.money_overrides),
+        vault_root=vault_root,
+    )
 
 
 __all__ = [

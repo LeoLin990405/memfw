@@ -296,7 +296,7 @@ def test_wheels_install_and_pass_the_contract_kit_without_memfw(tmp_path: Path) 
 
     assert wheels == [
         "memfw_adapter_bm25s-0.1.2-py3-none-any.whl",
-        "memfw_adapter_deepseek-0.1.2-py3-none-any.whl",
+        "memfw_adapter_deepseek-0.1.5-py3-none-any.whl",
         "memfw_adapter_graphrag-0.1.1-py3-none-any.whl",
         "memfw_adapter_langextract-0.1.1-py3-none-any.whl",
         "memfw_adapter_lightrag-0.1.1-py3-none-any.whl",

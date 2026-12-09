@@ -1,0 +1,192 @@
+"""R10 / I16, I17, M23, M24, M25. Loopback only.
+
+On ``48d2cb64`` an options or conversations anchor that is also referenced
+elsewhere still sends the price written inside it, and an alias expansion
+past 8 MiB of scalar bytes still loads.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from memfw.cli import _bounded_budget_json
+from memfw.conversations.service import read_config
+from memfw.core.errors import IntegrityError
+from memfw.core.repository import Repository
+from memfw.ports.vault_yaml_io import ALIAS_EXPANSION_BYTE_CAP
+from tests.conversation_fixtures import isolated_home  # noqa: F401
+from tests.test_conv_trunc_r7 import _assert_refused, _run
+
+_MONEY = "    price_in_per_mtok: {pin}\n    price_out_per_mtok: 0\n    max_run_cost_usd: 10\n"
+
+
+@pytest.fixture(autouse=True)
+def _home(isolated_home: Path) -> Path:  # noqa: F811
+    return isolated_home
+
+
+def _options_copied(pin: str) -> str:
+    return (
+        "conversation_share:\n"
+        "  enabled: true\n"
+        "conversations:\n"
+        "  backend: memfw_adapter_deepseek:factory\n"
+        "  cloud: true\n"
+        "  options: &o\n"
+        "    base_url: {{URL}}\n"
+        "    max_output_tokens: 1\n"
+        "    max_run_tokens: 1000000\n" + _MONEY.format(pin=pin) + "x-copy: *o\n"
+    )
+
+
+def _conversations_copied(pin: str) -> str:
+    return (
+        "conversation_share:\n"
+        "  enabled: true\n"
+        "conversations: &c\n"
+        "  backend: memfw_adapter_deepseek:factory\n"
+        "  cloud: true\n"
+        "  options:\n"
+        "    base_url: {{URL}}\n"
+        "    max_output_tokens: 1\n"
+        "    max_run_tokens: 1000000\n" + _MONEY.format(pin=pin) + "x-copy: *c\n"
+    )
+
+
+@pytest.mark.parametrize("pin", ["017", "0.28", '"0.28"'])
+def test_i16_copied_options_anchor_is_bad_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin: str
+) -> None:
+    report, jobs, sent, status, root = _run(tmp_path, monkeypatch, _options_copied(pin))
+    _assert_refused(report, jobs, sent, status)
+    text = (root / "vault.yaml").read_text(encoding="utf-8")
+    assert "bad-float" not in text
+
+
+@pytest.mark.parametrize("pin", ["017", "0.28", '"0.28"'])
+def test_i16_copied_conversations_anchor_is_bad_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin: str
+) -> None:
+    report, jobs, sent, status, root = _run(tmp_path, monkeypatch, _conversations_copied(pin))
+    _assert_refused(report, jobs, sent, status)
+    assert "bad-float" not in (root / "vault.yaml").read_text(encoding="utf-8")
+
+
+def test_i16_unused_options_anchor_still_passes_the_spelling(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    Repository(root).init()
+    path = root / "vault.yaml"
+    path.write_text(
+        path.read_text(encoding="utf-8")
+        + "conversations:\n"
+        + "  backend: extractive\n"
+        + "  options: &o\n"
+        + "    price_in_per_mtok: 0.28\n"
+        + "    price_out_per_mtok: 0\n"
+        + "    max_run_cost_usd: 10\n",
+        encoding="utf-8",
+    )
+    config, _vault = read_config(root)
+    assert config["conversations"]["options"]["price_in_per_mtok"] == "0.28"
+    raw = Repository(root).read_config()
+    assert raw["conversations"]["options"]["price_in_per_mtok"] == 0.28
+
+
+def test_m23_nonspecific_tag_is_bad_option(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    Repository(root).init()
+    path = root / "vault.yaml"
+    path.write_text(
+        path.read_text(encoding="utf-8")
+        + "conversations:\n"
+        + "  backend: extractive\n"
+        + "  options:\n"
+        + "    price_in_per_mtok: ! 0.28\n"
+        + "    price_out_per_mtok: 0\n"
+        + "    max_run_cost_usd: 10\n",
+        encoding="utf-8",
+    )
+    config, _vault = read_config(root)
+    assert config["conversations"]["options"]["price_in_per_mtok"] == "bad-float"
+
+
+def test_m24_configure_ignores_sentinel_outside_money_keys(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    repository = Repository(root)
+    repository.init()
+    path = root / "vault.yaml"
+    raw = repository.read_config()
+    raw["x-note"] = "bad-float"
+    repository.configure(raw)
+    assert "bad-float" in path.read_text(encoding="utf-8")
+    stored = repository.read_config()
+    stored["conversations"] = {"options": {"price_in_per_mtok": "bad-float"}}
+    before = path.read_bytes()
+    with pytest.raises(IntegrityError, match="sentinel_value"):
+        repository.configure(stored)
+    assert path.read_bytes() == before
+
+
+def test_i17_expanded_bytes_over_8_mib_are_bad_option(tmp_path: Path) -> None:
+    leaf = "z" * 2000
+    body = (
+        f"schema_version: 1\na0: &a0 [{', '.join([leaf] * 100)}]\na1: [{', '.join(['*a0'] * 50)}]\n"
+    )
+    assert len(body.encode("utf-8")) < 1_048_576
+    assert 2000 * 100 * 50 > ALIAS_EXPANSION_BYTE_CAP
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "vault.yaml").write_text(body, encoding="utf-8")
+    with pytest.raises(IntegrityError, match="yaml_alias_expansion_limit"):
+        Repository(root).read_config()
+
+
+def test_i17_file_over_1_mib_is_config_error(tmp_path: Path) -> None:
+    leaf = "y" * 4000
+    body = (
+        "schema_version: 1\n"
+        f"a0: &a0 [{', '.join([leaf] * 1000)}]\n"
+        f"a1: [{', '.join(['*a0'] * 998)}]\n"
+    )
+    assert len(body.encode("utf-8")) > 1_048_576
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "vault.yaml").write_text(body, encoding="utf-8")
+    with pytest.raises(IntegrityError, match="config_error"):
+        Repository(root).read_config()
+
+
+def test_service_read_uses_the_snapshot_not_a_second_text_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "vault"
+    Repository(root).init()
+    path = root / "vault.yaml"
+    path.write_text(
+        path.read_text(encoding="utf-8") + "conversations:\n  backend: extractive\n",
+        encoding="utf-8",
+    )
+    reads = {"n": 0}
+    real = Path.read_text
+
+    def wrapped(self: Path, *args: object, **kwargs: object) -> str:
+        if self == path:
+            reads["n"] += 1
+        return real(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", wrapped)
+    config, vault = read_config(root)
+    assert vault == root.resolve()
+    assert config["conversations"]["backend"] == "extractive"
+    assert reads["n"] == 0
+
+
+def test_dry_run_json_stops_at_the_byte_cap() -> None:
+    small = _bounded_budget_json({"budget_level": "10MB"})
+    assert json.loads(small)["budget_level"] == "10MB"
+    huge = {"k": ["x" * 1000] * 9000}
+    with pytest.raises(IntegrityError, match="yaml_alias_expansion_limit"):
+        _bounded_budget_json(huge)

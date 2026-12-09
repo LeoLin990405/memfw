@@ -1629,7 +1629,7 @@ requires-dist = [
 
 [[package]]
 name = "memfw-adapter-deepseek"
-version = "0.1.2"
+version = "0.1.5"
 source = { editable = "packages/adapters/memfw-adapter-deepseek" }
 dependencies = [
     { name = "memfw-ports" },

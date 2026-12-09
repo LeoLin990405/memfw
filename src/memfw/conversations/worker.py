@@ -723,6 +723,19 @@ def _shares_verbatim(claim: str, text: str, length: int = VERBATIM_CHARS) -> boo
     )
 
 
+def output_token_limit(backend: object) -> int:
+    """The backend's declared completion cap, or 1024 when it declares none.
+
+    ``bool`` is an ``int`` subclass and is not a declaration. A non-positive
+    value is not a declaration either.
+    """
+
+    declared = getattr(backend, "max_output_tokens", None)
+    if isinstance(declared, bool) or not isinstance(declared, int) or declared < 1:
+        return 1024
+    return declared
+
+
 class ConversationWorker:
     def __init__(
         self,
@@ -1642,7 +1655,7 @@ class ConversationWorker:
             # what is left of this run's max_seconds.
             limit(max(0.0, self.budgets.max_seconds - (self.monotonic() - self._started)))
         try:
-            reply = backend.run(task, data, max_tokens=1024)
+            reply = backend.run(task, data, max_tokens=output_token_limit(backend))
         except BackendBudgetExhausted:
             # The backend's own per-run token/cost budget: stop; the job waits.
             return None, 0, 0, "backend_budget"
@@ -1653,8 +1666,16 @@ class ConversationWorker:
                 return None, 0, 0, "backend_deadline"
             report.bump(report.errors, f"backend_{exc.code}"[:64])
             return None, 0, 0, "backend_unavailable"
-        tokens_in = reply.tokens_in or estimate
-        tokens_out = reply.tokens_out or estimate_tokens(reply.text)
+        # Backends that do not report usage leave both counts at 0. That 0 means
+        # "not counted", and the input estimate still feeds the worker budget.
+        # A backend that sets ``reports_usage`` measured the call: 0 stays 0,
+        # including on the summary row.
+        if getattr(backend, "reports_usage", False):
+            tokens_in = reply.tokens_in
+            tokens_out = reply.tokens_out
+        else:
+            tokens_in = reply.tokens_in or estimate
+            tokens_out = reply.tokens_out or estimate_tokens(reply.text)
         report.tokens += tokens_in + tokens_out
         finish = str(getattr(reply, "finish_reason", "") or "")
         issue = reply_issue(task, reply.text, prompt_version=version, finish_reason=finish)

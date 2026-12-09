@@ -15,6 +15,7 @@ import socket
 import sqlite3
 import sys
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -262,7 +263,7 @@ def test_factory_reads_the_key_from_the_environment_only(
     backend = factory({"model": "deepseek-reasoner", "max_run_cost_usd": 0.1})
     assert backend.name == "deepseek:deepseek-reasoner" and backend.local is False
     assert backend.prompt_version == TAG_PROMPT_VERSION
-    assert backend.settings.max_run_cost_usd == 0.1
+    assert backend.settings.max_run_cost_usd == Decimal("0.1")
 
 
 @pytest.mark.parametrize(
@@ -333,12 +334,24 @@ def test_retries_give_up_and_other_4xx_are_not_retried(fake: FakeDeepSeek) -> No
     assert exhausted.value.code == "transient"
     assert len(fake.requests) == 4 and backend.sleeps == [1.0, 2.0, 3.0]  # type: ignore[attr-defined]
     fake.script = [(400, {})]
-    with pytest.raises(DeepSeekError, match="http_400"):
+    with pytest.raises(DeepSeekError, match="http_400") as rejected:
         backend.run("chunk_summary", {"turns": []}, max_tokens=64)
+    assert not isinstance(rejected.value, BackendUnavailable)
     assert len(fake.requests) == 5
+    # 502 retries and HTTP 400 are not reservation charges.
+    assert backend.usage()["tokens_in"] == 0
+    assert backend.usage()["tokens_out"] == 0
+    assert backend.usage()["cost_usd"] == 0.0
+    assert backend.usage()["stopped"] == ""
     fake.script = [(200, b"not json")]
-    with pytest.raises(DeepSeekError, match="bad_response"):
+    with pytest.raises(DeepSeekError, match="bad_response") as unreadable:
         backend.run("chunk_summary", {"turns": []}, max_tokens=64)
+    assert not isinstance(unreadable.value, BackendUnavailable)
+    system, user = render_tag_prompt("chunk_summary", {"turns": []})
+    reserve = estimate_tokens(system + user) + 64
+    charged = backend.usage()
+    assert charged["tokens_in"] + charged["tokens_out"] == reserve
+    assert charged["stopped"] == ""
 
 
 def test_token_and_cost_budgets_stop_before_sending(fake: FakeDeepSeek) -> None:
@@ -682,9 +695,7 @@ def test_backend_budget_stops_the_run_and_is_recorded(tmp_path: Path, fake: Fake
     # stopped run, so its counter here was 3.
     report = _worker(tmp_path, _backend(fake)).run()
     assert report.stopped == "" and report.jobs["session_summary:done"] == 2
-    done = _rows_of(
-        tmp_path, "SELECT status FROM jobs WHERE kind = 'session_summary'"
-    )
+    done = _rows_of(tmp_path, "SELECT status FROM jobs WHERE kind = 'session_summary'")
     assert len(done) == 3 and {row["status"] for row in done} == {"done"}
 
 
@@ -938,8 +949,13 @@ def test_http_exceptions_and_overflowing_usage_are_mapped() -> None:
                 ).encode(),
             )
         ]
-        with pytest.raises(DeepSeekError, match="bad_response"):
-            _backend(fake).run("chunk_summary", {"turns": []}, max_tokens=64)
+        backend = _backend(fake)
+        reply = backend.run("chunk_summary", {"turns": []}, max_tokens=64)
+        # Unparseable usage is billed as the reservation, not dropped as bad_response.
+        assert "s" in reply.text
+        system, user = render_tag_prompt("chunk_summary", {"turns": []})
+        assert backend.tokens_in + backend.tokens_out == estimate_tokens(system + user) + 64
+        assert backend.usage()["stopped"] == ""
 
 
 # -- migration -----------------------------------------------------------------------------
@@ -1290,9 +1306,7 @@ def test_fake_backend_records_one_reason_code(
     assert shown["bad_output_share"] == 1.0
 
 
-def test_omitted_tag_key_is_stored_and_counted_by_name(
-    tmp_path: Path, fake: FakeDeepSeek
-) -> None:
+def test_omitted_tag_key_is_stored_and_counted_by_name(tmp_path: Path, fake: FakeDeepSeek) -> None:
     """A legal summary with intent omitted is kept. The report names the key only."""
 
     tags = _valid_tags()

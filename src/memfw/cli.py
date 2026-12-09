@@ -1815,6 +1815,27 @@ def _config(repository: Repository) -> dict[str, Any]:
     return repository.read_config()
 
 
+def _bounded_budget_json(config: dict[str, Any]) -> str:
+    """JSON for ``budget configure --dry-run``, stopping at the alias byte cap.
+
+    ``json.dumps`` expands shared YAML nodes. The counter stops before the
+    encoded output passes 8 MiB, so a file that slipped past the reader cannot
+    print gigabytes.
+    """
+
+    from memfw.ports.vault_yaml_io import ALIAS_EXPANSION_BYTE_CAP
+
+    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True)
+    parts: list[str] = []
+    total = 0
+    for chunk in encoder.iterencode(config):
+        total += len(chunk.encode("utf-8"))
+        if total > ALIAS_EXPANSION_BYTE_CAP:
+            raise IntegrityError("bad_option: yaml_alias_expansion_limit")
+        parts.append(chunk)
+    return "".join(parts)
+
+
 def _limits(repository: Repository) -> BudgetLimits:
     config = _config(repository)
     try:
@@ -2880,7 +2901,11 @@ def budget_configure(
             raise typer.BadParameter("--max-count must be >= 0")
         config["max_count"] = max_count
     if dry_run:
-        typer.echo(json.dumps(config, ensure_ascii=False, sort_keys=True))
+        try:
+            typer.echo(_bounded_budget_json(config))
+        except IntegrityError as exc:
+            typer.echo(str(exc))
+            raise typer.Exit(1) from exc
         return
     repository.configure(config)
     typer.echo("Updated budget configuration")
