@@ -4,6 +4,12 @@
 
 ## [0.1.0] — 未发布
 
+### Fixed（0.8.2 整合修复 int082b，r3 复审 N-a / N-b / N-c）
+
+- N-a：中断恢复的「已提交」分支先核对磁盘：目标笔记和 sidecar 都存在，且 sha256 分别等于标记里的 `note_sha256`、`sidecar_sha256`，才只做收尾；否则以 `publish_conflict` 停下、不写任何东西。以前只看账本，伪造标记加伪造 approved 记录，再让合法待审候选读不了，approve 会报 approved、什么都没写、还把候选目录 rmtree 掉。已提交时候选读不了（例如提交后删除候选目录时被杀），候选目录改为移进 `_trash/<id>-<UTC>`，不再直接删除。
+- N-b：`test_mj_in_process_undo_itself_fails` 增加断言：发布未完成时 catalog 列出的 privacy 不比新旧两版中更严的那个松。回滚跳过过渡 sidecar 的变异下，它在 `rollback_after_interim` 组也会变红。
+- N-c：README「发布中断后卡住时的人工处理」改写：恢复旧版时不再原样复制 `.old-meta`，改为核对后按笔记 frontmatter 设置 sidecar，privacy 只能更严不能更松；移走的备份含私有正文，存放位置设为 0700，不要同步或共享。
+
 ### Fixed（r3 修复轮，审计 claude-082-audit-ocr-r2）
 
 - I-A：中断恢复判断「已提交」时，只看发布标记写入之后追加的账本记录（标记记下的 `ledger_count_before` 之后）。以前扫整个账本：同一文件 `add --force` 得到逐字节相同的笔记，重审批被杀后，账本里上一次的 approved 记录会被当成这次的提交，重试谎报成功、不追加账本、附带文件停在过渡的 `local-private`、跳过 Q-A10。v2 标记缺这个条数，或账本条数比它少（账本被改写过），以 `publish_conflict` 停下、不写任何东西。
@@ -45,4 +51,7 @@
 - r2 审计 M-g：读备份时没有大小上限，异常大的备份文件会被整个读进内存后才报 `publish_conflict`。
 - r2 审计 M-h：`memfw-mcp-stdio` 的 `parsing.py` 把超过 64 位数字的 JSON 整数统一解码为 null，这是库级的行为变化；`_try_parse_json_container` 那条路径没有这个上限，两条路径口径不一致。目前唯一的使用方是本适配器，它读到的字段超限时会失败即关闭。这个变化只记在本文件里，`memfw-mcp-stdio` 自己的文档没写。
 - r2 审计 M-i：spec 新增的 16 个场景（`publish_in_progress`、恢复流程、信任边界）验收套件 c6c2e23b 还没覆盖，等验收方补；r3 改动的提交判定、新建发布的顺序也需要规格维护方同步（见 r3 开发报告）。
+- r3 复审 N-d：标记里写超大整数（例如 5000 位的 `ledger_count_before`）时，解析报 `internal_error` 而不是 `publish_conflict`；不写任何东西。
+- r3 复审 N-e 与信任边界：legacy（r2 之前格式）标记，或把 `ledger_count_before` 写成 0，会回到 r2「扫整个账本」的提交判定；只能靠伪造候选根做到，与 M-a、M-b 同属信任边界。r3 复审维持 M-a 的定性：如果有 agent 能写候选根并伪造一份 public 的旧 sidecar 备份，catalog 可能长期把 local-private 笔记列成 public，`list` 也不会告警。缓解办法是候选根只给受信 agent 写权限；0.8.3 评估是否给备份加核对。
+- 验收覆盖缺口（minimax OCR 验收 Q2）：恢复分支、停下即不写、候选根不可信、路径安全、权限，以及公开钩子 `rollback_after_interim` 的一批规格场景还没有黑盒覆盖，由补卡 `minimax-ocr-accept-r3b` 补齐；kill 矩阵由审计覆盖。
 - r2 审计 M-k：r2 开发报告「22/27 条 base 红」里有 7 条的红只是因为钩子在 base 上不存在，不是行为缺陷。r3 的 M-c、M-j 用例里也有这种情况（`rollback_after_meta_removed` 是 r3 新增的钩子），r3 开发报告已分开计数。
