@@ -38,6 +38,7 @@ import importlib
 import math
 import os
 import re
+import threading
 from collections.abc import Callable, Collection, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -355,6 +356,10 @@ def import_factory(spec: str) -> Callable[..., Any]:
     return result
 
 
+def _on_main_thread() -> bool:
+    return threading.current_thread() is threading.main_thread()
+
+
 def load_adapters(
     entries: Sequence[AdapterEntry],
     *,
@@ -371,8 +376,14 @@ def load_adapters(
     for entry in entries:
         try:
             factory = import_factory(entry.factory)
-        except (RecallAdapterError, KeyboardInterrupt):
+        except RecallAdapterError:
             raise
+        except KeyboardInterrupt:
+            # Off the main thread it cannot be the operator's Ctrl-C; for the
+            # status probe it is adapter code, like SystemExit (int082b M-5).
+            if not diagnostic or _on_main_thread():
+                raise
+            raise RecallAdapterError("not_importable") from None
         except BaseException:
             # The status probe: a module that exits while importing is a
             # configuration fault, never the end of the diagnostic thread.
@@ -389,7 +400,9 @@ def load_adapters(
         except Exception:  # noqa: BLE001 - an adapter's message never reaches the caller
             raise RecallAdapterError("factory_error") from None
         except KeyboardInterrupt:
-            raise
+            if not diagnostic or _on_main_thread():
+                raise
+            raise RecallAdapterError("factory_error") from None
         except BaseException:
             # SystemExit and the like from a factory (``memfw.cli:app``): the
             # status probe reports it as ``factory_error``; two_stage keeps

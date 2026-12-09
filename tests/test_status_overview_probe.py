@@ -881,3 +881,63 @@ def test_watch_probe_does_not_pile_up_hung_adapter_searches(vault, tmp_path, mon
     )
     assert len(sys.modules[module].CALLS) == 2
     assert again["segments"]["retrieval"]["reasons"] != ["deadline"]
+
+
+@pytest.mark.parametrize(
+    "module_text",
+    [
+        "def factory(options):\n    raise KeyboardInterrupt\n",
+        "raise KeyboardInterrupt\n\ndef factory(options):\n    return None\n",
+    ],
+    ids=["factory_call", "module_import"],
+)
+def test_adapter_keyboard_interrupt_is_a_config_error_without_traceback(
+    vault, isolated_home, tmp_path, module_text,
+):
+    """int082b status M-5: KeyboardInterrupt raised by adapter code in the probe
+    thread is not the operator's Ctrl-C. It reads as a configuration error and
+    no traceback (with source paths) reaches stderr."""
+
+    import os
+    import subprocess
+
+    adapters = tmp_path / "adapters"
+    adapters.mkdir()
+    (adapters / "status_probe_kbi_int082b.py").write_text(module_text, encoding="utf-8")
+    _adapters_yaml(vault, [{"factory": "status_probe_kbi_int082b:factory"}])
+    MemoryIndex(vault.index_path).rebuild(vault)
+    env = {
+        key: value for key, value in os.environ.items()
+        if "proxy" not in key.lower() and not key.startswith("MEMFW_")
+    }
+    env.update(
+        HOME=str(isolated_home), TMPDIR=str(tmp_path), PYTHONWARNINGS="ignore",
+        PYTHONPATH=str(adapters),
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", "from memfw.cli import app; app(prog_name='memfw')",
+         "status", "--full", "--probe", "--json", "--root", str(vault.root)],
+        env=env, capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert result.returncode == 1, result.stderr
+    assert result.stderr == ""
+    retrieval = json.loads(result.stdout)["segments"]["retrieval"]
+    assert retrieval["reasons"] == ["probe_failed"]
+    assert retrieval["data"]["error"] == "config_error"
+
+
+def test_keyboard_interrupt_on_the_main_thread_still_propagates(tmp_path, monkeypatch):
+    """The conversion is only for non-main threads: two_stage and a real Ctrl-C keep it."""
+
+    from memfw.runtime.recall_adapters import AdapterEntry, load_adapters
+
+    adapters = tmp_path / "adapters"
+    adapters.mkdir()
+    (adapters / "status_probe_kbi_main_int082b.py").write_text(
+        "def factory(options):\n    raise KeyboardInterrupt\n", encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(adapters))
+    entry = AdapterEntry(factory="status_probe_kbi_main_int082b:factory")
+    for diagnostic in (False, True):
+        with pytest.raises(KeyboardInterrupt):
+            load_adapters([entry], root=tmp_path, embedder=None, diagnostic=diagnostic)

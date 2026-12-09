@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -209,7 +210,14 @@ def collect_retrieval(root: Path) -> dict[str, Any]:
         by_provider = {}
         source_reasons = []
     except KeyboardInterrupt:
-        raise
+        # The probe runs in a collector thread, so this is adapter code, not the
+        # operator's Ctrl-C: report it like SystemExit instead of letting the
+        # thread die with a traceback that names source paths (int082b M-5).
+        if threading.current_thread() is threading.main_thread():
+            raise
+        mode, reasons, by_source, unhealthy = "empty", ["probe_failed"], {}, True
+        by_provider = {}
+        source_reasons = []
     except BaseException:  # A diagnostic never publishes backend or config errors.
         # Includes SystemExit from adapter code, which would otherwise end the
         # collection thread silently and read as a deadline.
