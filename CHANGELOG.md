@@ -36,6 +36,12 @@ those of 0.8.1, except:
   clearance is unchanged;
 - the new console script `memfw-ocr-ingest` of the separate
   `memfw-adapter-ocr-ingest` package (`add-ocr-note-ingest`);
+- the new `memfw conversations sessions` group (`rebuild`, `status`, `drop`;
+  `improve-memory-retrieval-perf`) and its row in `memfw conversations
+  --help`; nothing creates the summary until `rebuild` is run;
+- `memfw forget residue --help` lists `--worker-state`, `--handoff-dir` and
+  `--okf-export` (`fix-delete-derived-cascade`), also with the cascade rolled
+  back (they are then refused with exit 2);
 - Core Change (b) below, which has no switch: in a vault whose
   `runtime.recall.adapters` names an external adapter that fails to load, only
   that adapter is degraded and memory rows are returned (0.8.1 degraded
