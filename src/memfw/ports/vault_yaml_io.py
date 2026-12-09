@@ -464,20 +464,27 @@ def parse_vault_text(text: str, yaml: Any) -> tuple[Any, dict[str, str]]:
 
     Money overrides come from that same composed graph. ``VaultYamlLimit`` and
     ``RecursionError`` propagate. Other parser failures propagate too; the
-    file reader decides which of them become ``config_unreadable``.
+    file reader decides which of them become ``config_unreadable``. The
+    document still goes through ``yaml.load``, as in v0.8.1, so any failure
+    of the YAML entry point stays confined to parsing.
     """
 
     loader_cls = _guarded_loader(yaml.SafeLoader, yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG)
-    loader = loader_cls(text)
-    try:
-        node = loader.get_single_node()
+    captured: dict[str, dict[str, str]] = {"overrides": {}}
+
+    def get_single_data(self: Any) -> Any:
+        node = self.get_single_node()
         if node is None:
-            return None, {}
+            return None
         _guard_alias_expansion(node)
-        overrides = _money_overrides(node, loader)
-        return loader.construct_document(node), overrides
-    finally:
-        loader.dispose()
+        captured["overrides"] = _money_overrides(node, self)
+        return self.construct_document(node)
+
+    call_loader = type(
+        "GuardedVaultLoaderCall", (loader_cls,), {"get_single_data": get_single_data}
+    )
+    parsed = yaml.load(text, Loader=call_loader)
+    return parsed, captured["overrides"]
 
 
 def read_document(root: Path, yaml: Any) -> ParsedVaultYaml:
