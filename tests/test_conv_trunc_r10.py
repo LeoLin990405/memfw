@@ -256,3 +256,50 @@ def test_adapter_reader_reports_config_unreadable_for_a_bomb(tmp_path: Path) -> 
     with pytest.raises(VaultConfigReadError) as caught:
         read_adapter_vault_config(root, yaml, lambda _config: "private")
     assert caught.value.code == "config_unreadable"
+
+
+def test_m25_an_edit_after_the_single_read_does_not_change_the_money(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bytes, the mapping and the money spellings come from one read.
+
+    On ``48d2cb64`` the service read vault.yaml a second time for the money
+    spellings; an edit between the two reads turned a merged ``017`` into 15.
+    """
+
+    from memfw.conversations import service
+    from memfw.ports import vault_yaml_io
+
+    root = tmp_path / "vault"
+    Repository(root).init()
+    path = root / "vault.yaml"
+    base = path.read_text(encoding="utf-8")
+    merged = base + (
+        "x-d: &d {price_in_per_mtok: 017}\n"
+        "conversations:\n  backend: extractive\n  options:\n"
+        "    <<: *d\n    price_out_per_mtok: 0\n    max_run_cost_usd: 10\n"
+    )
+    direct = base + (
+        "conversations:\n  backend: extractive\n  options:\n"
+        "    price_in_per_mtok: 017\n    price_out_per_mtok: 0\n    max_run_cost_usd: 10\n"
+    )
+    real_parse = vault_yaml_io.parse_vault_text
+    real_pass = service._pass_conversation_money
+
+    def edit_then_parse(text: str, yaml_module: object) -> object:
+        path.write_text(direct, encoding="utf-8")
+        return real_parse(text, yaml_module)
+
+    def edit_then_pass(config: dict, overrides: dict | None = None) -> dict:
+        path.write_text(direct, encoding="utf-8")
+        return real_pass(config, overrides)
+
+    for name, target, replacement in (
+        ("parse_vault_text", vault_yaml_io, edit_then_parse),
+        ("_pass_conversation_money", service, edit_then_pass),
+    ):
+        path.write_text(merged, encoding="utf-8")
+        with monkeypatch.context() as patch:
+            patch.setattr(target, name, replacement)
+            config, _vault = read_config(root)
+        assert config["conversations"]["options"]["price_in_per_mtok"] == "bad-float", name
