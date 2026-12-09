@@ -3,11 +3,13 @@
 The suite has ten files.  The round-10 file `test_conv_truncation_r10.py` is
 described first, then round 9, 8, 7, 6, 5 and 4.
 
-**Since test round 9 (r9 `48d2cb64`) no node carries an xfail marker.**
-The 104 round-9 nodes red on r8 `82d2cd43` carried
-`xfail(strict=True, raises=AssertionError)` while the suite was frozen on r8
-(suite commit `33a76ecf`, set `R8_RED`); they are removed now, as round 8
-removed every earlier marker (planner rulings 「依据复审 #7」 验收口径 (4)).
+**Since test round 10 (r10 `c163c2df`) no node carries an xfail marker.**
+The 86 round-10 nodes red on r9 `48d2cb64` carried
+`xfail(strict=True, raises=AssertionError)` while the suite was frozen on r9
+(suite commit `0f8b8586`, set `R9_RED`); the 104 round-9 nodes red on r8
+`82d2cd43` carried the same marker while frozen on r8 (suite commit
+`33a76ecf`, set `R8_RED`).  Both sets are removed now, as round 8 removed
+every earlier marker (planner rulings 「依据复审 #7」 验收口径 (4)).
 The historical tables below still name the nodes that were marked and the
 baselines on which they failed; run them today without `--runxfail`.  Any
 run whose counts differ from these tables is a regression or a new baseline
@@ -40,8 +42,10 @@ captured twice, identical).
 
 Red on r9: **86** (`R9_RED`), every failure an `AssertionError`.
 
-- Frozen suite (markers on), r9 `48d2cb64`: round-10 file
+- Frozen suite `0f8b8586` (markers on), r9 `48d2cb64`: round-10 file
   `5 passed, 86 xfailed` (3.14 and 3.11, twice each).
+- Same frozen suite on r10 `c163c2df`: round-10 file `86 failed, 5 passed`
+  (every failure `[XPASS(strict)]`).
 - Final suite (no markers), whole directory (537 nodes) on r10 `c163c2df`:
   see the r10 acceptance report for the counts (3.14 and 3.11, twice each).
 

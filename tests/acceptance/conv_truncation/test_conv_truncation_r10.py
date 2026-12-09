@@ -29,10 +29,10 @@ the triggers / outward behaviour of audit #9
    product code patched): every logical access to ``vault.yaml`` after the
    first one first swaps the file for a version without money keys.
 
-While frozen on r9 ``48d2cb64`` the nodes red there carry
-``xfail(strict=True, raises=AssertionError)`` (set ``R9_RED``); the markers
-are removed for r10 ``c163c2df``.  Everything is synthetic; the only sockets
-go to a loopback stand-in.
+The 86 nodes red on r9 ``48d2cb64`` carried ``xfail(strict=True,
+raises=AssertionError)`` while the suite was frozen on r9 (suite commit
+``0f8b8586``, set ``R9_RED``); the markers are removed for r10 ``c163c2df``.
+Everything is synthetic; the only sockets go to a loopback stand-in.
 """
 
 from __future__ import annotations
@@ -768,107 +768,3 @@ def test_no_replacement_merged_017_is_refused_control(tmp_path: Path) -> None:
     result = read_config(vault)
     config = result[0] if isinstance(result, tuple) else result
     assert config["conversations"]["options"].get("price_in_per_mtok") == SENTINEL
-
-
-# ---------------------------------------------------------------------------
-# Frozen on r9 48d2cb64: the nodes red there are strict xfail
-# ---------------------------------------------------------------------------
-
-#: Node names red on r9 ``48d2cb64`` (both Python versions); while the suite
-#: is frozen on r9 each carries ``xfail(strict=True, raises=AssertionError)``.
-R9_RED: frozenset[str] = frozenset(
-    {
-        "test_4mb_worst_case_is_refused_before_parsing",
-        "test_bad_float_text_on_another_key_is_written_back[nested-list-budget]",
-        "test_bad_float_text_on_another_key_is_written_back[nested-list-privacy]",
-        "test_bad_float_text_on_another_key_is_written_back[nested-list-vault-id]",
-        "test_bad_float_text_on_another_key_is_written_back[root-key-budget]",
-        "test_bad_float_text_on_another_key_is_written_back[root-key-privacy]",
-        "test_bad_float_text_on_another_key_is_written_back[root-key-vault-id]",
-        "test_budget_dry_run_on_a_worst_case_is_bounded[1mib-worst]",
-        "test_budget_dry_run_on_a_worst_case_is_bounded[4mb-worst]",
-        "test_budget_dry_run_on_a_worst_case_is_bounded[9mib-unfolded]",
-        "test_budget_dry_run_output_over_8_mib_is_refused",
-        "test_mcp_refused_vault_yaml_answers_the_v081_config_error_envelope[byte-cap-1mib-worst]",
-        "test_mcp_refused_vault_yaml_answers_the_v081_config_error_envelope[byte-cap-9mib-unfolded]",
-        "test_mcp_refused_vault_yaml_answers_the_v081_config_error_envelope[nesting-100-with-alias]",
-        "test_mcp_refused_vault_yaml_answers_the_v081_config_error_envelope[node-cap]",
-        "test_mcp_refused_vault_yaml_answers_the_v081_config_error_envelope[over-1mib-4mb-worst]",
-        "test_mcp_unparseable_vault_yaml_matches_the_same_envelope_control",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-alias-max_run_cost_usd-float]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-alias-max_run_cost_usd-int]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-alias-max_run_cost_usd-octal-017]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-alias-max_run_cost_usd-quoted]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-alias-max_run_cost_usd-underscore-1_000]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-alias-price_in_per_mtok-float]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-alias-price_in_per_mtok-int]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-alias-price_in_per_mtok-octal-017]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-alias-price_in_per_mtok-quoted]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-alias-price_in_per_mtok-underscore-1_000]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-alias-price_out_per_mtok-float]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-alias-price_out_per_mtok-int]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-alias-price_out_per_mtok-octal-017]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-alias-price_out_per_mtok-quoted]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-alias-price_out_per_mtok-underscore-1_000]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-merge-max_run_cost_usd-float]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-merge-max_run_cost_usd-int]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-merge-max_run_cost_usd-octal-017]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-merge-max_run_cost_usd-quoted]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-merge-max_run_cost_usd-underscore-1_000]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-merge-price_in_per_mtok-float]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-merge-price_in_per_mtok-int]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-merge-price_in_per_mtok-octal-017]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-merge-price_in_per_mtok-quoted]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-merge-price_in_per_mtok-underscore-1_000]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-merge-price_out_per_mtok-float]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-merge-price_out_per_mtok-int]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-merge-price_out_per_mtok-octal-017]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-merge-price_out_per_mtok-quoted]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[conversations-merge-price_out_per_mtok-underscore-1_000]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-alias-max_run_cost_usd-float]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-alias-max_run_cost_usd-int]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-alias-max_run_cost_usd-octal-017]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-alias-max_run_cost_usd-quoted]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-alias-max_run_cost_usd-underscore-1_000]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-alias-price_in_per_mtok-float]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-alias-price_in_per_mtok-int]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-alias-price_in_per_mtok-octal-017]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-alias-price_in_per_mtok-quoted]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-alias-price_in_per_mtok-underscore-1_000]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-alias-price_out_per_mtok-float]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-alias-price_out_per_mtok-int]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-alias-price_out_per_mtok-octal-017]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-alias-price_out_per_mtok-quoted]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-alias-price_out_per_mtok-underscore-1_000]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-merge-max_run_cost_usd-float]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-merge-max_run_cost_usd-int]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-merge-max_run_cost_usd-octal-017]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-merge-max_run_cost_usd-quoted]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-merge-max_run_cost_usd-underscore-1_000]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-merge-price_in_per_mtok-float]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-merge-price_in_per_mtok-int]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-merge-price_in_per_mtok-octal-017]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-merge-price_in_per_mtok-quoted]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-merge-price_in_per_mtok-underscore-1_000]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-merge-price_out_per_mtok-float]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-merge-price_out_per_mtok-int]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-merge-price_out_per_mtok-octal-017]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-merge-price_out_per_mtok-quoted]",
-        "test_money_in_an_anchored_and_referenced_container_is_bad_option[options-merge-price_out_per_mtok-underscore-1_000]",
-        "test_non_specific_tag_on_money_is_bad_option[max_run_cost_usd-plain]",
-        "test_non_specific_tag_on_money_is_bad_option[max_run_cost_usd-quoted]",
-        "test_non_specific_tag_on_money_is_bad_option[price_in_per_mtok-plain]",
-        "test_non_specific_tag_on_money_is_bad_option[price_in_per_mtok-quoted]",
-        "test_non_specific_tag_on_money_is_bad_option[price_out_per_mtok-plain]",
-        "test_non_specific_tag_on_money_is_bad_option[price_out_per_mtok-quoted]",
-        "test_replacement_between_reads_does_not_let_merged_017_through_as_15",
-        "test_unfolded_bytes_over_the_cap_are_bad_option[1mib-worst]",
-        "test_unfolded_bytes_over_the_cap_are_bad_option[9mib-unfolded]",
-    }
-)
-
-
-@pytest.fixture(autouse=True)
-def _r9_strict_xfail(request: pytest.FixtureRequest) -> None:
-    if request.node.name in R9_RED:
-        request.applymarker(pytest.mark.xfail(strict=True, raises=AssertionError))
