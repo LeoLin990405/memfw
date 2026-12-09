@@ -1,0 +1,69 @@
+{
+  "bm25s_build": {
+    "change_event_documents": 0,
+    "documents": 2,
+    "index_dir_named_by_the_key": true,
+    "memory_documents": 2,
+    "provider": "bm25s",
+    "rc": 0,
+    "skipped": {
+      "privacy": 0,
+      "unreadable": 0
+    },
+    "stdout_is_json": true,
+    "vault_documents_considered": 2
+  },
+  "corroboration_meta": {
+    "records_vault_path": true,
+    "vault_path_is_the_spelled_one": true
+  },
+  "derived_dir_exists": false,
+  "key_rules": {
+    "equals_sha256_of_real_vault": false,
+    "equals_sha256_of_real_vault_realpath": false,
+    "equals_sha256_of_spelled": true,
+    "equals_sha256_of_spelled_absolute": true,
+    "equals_sha256_of_spelled_realpath": true
+  },
+  "key_shape": {
+    "length": 24,
+    "lowercase_hex": true
+  },
+  "one_key_names_every_store": {
+    "bm25s_key_dirs": true,
+    "corroboration_files": true,
+    "usage_files": true
+  },
+  "steps": [
+    {
+      "err": "",
+      "out": "{\n  \"edges\": 4,\n  \"related_db\": \"<ROOT>/MemVault/.memfw-related.sqlite\",\n  \"semantic_edges\": 0\n}",
+      "rc": 0,
+      "step": "memory-related-build"
+    },
+    {
+      "err": "",
+      "out": "{\n  \"authority_head\": \"<MASKED>\",\n  \"database\": \"<ROOT>/MEMVAULT/catalog.sqlite3\",\n  \"elapsed_seconds\": \"<MASKED>\",\n  \"generation\": 1,\n  \"inserted\": 2,\n  \"links\": 0,\n  \"objects\": 2\n}",
+      "rc": 0,
+      "step": "catalog-build"
+    },
+    {
+      "err": "",
+      "out": "{\n  \"memories\": 0,\n  \"mentions\": 0,\n  \"path\": \"<VOLATILE>\"\n}",
+      "rc": 0,
+      "step": "corroboration-rebuild"
+    },
+    {
+      "err": "",
+      "out": "Deleted m-target0000001; rollback is unavailable\n",
+      "rc": 0,
+      "step": "delete"
+    },
+    {
+      "err": "",
+      "out": "{\n  \"checks\": [\n    {\n      \"present\": false,\n      \"residue\": false,\n      \"retained\": false,\n      \"rows\": {},\n      \"store\": \"index\"\n    },\n    {\n      \"present\": true,\n      \"remedy\": \"memfw memory-related-build\",\n      \"residue\": true,\n      \"retained\": false,\n      \"rows\": {\n        \"related_edges\": 4,\n        \"related_items\": 1\n      },\n      \"store\": \"related\"\n    },\n    {\n      \"present\": true,\n      \"residue\": false,\n      \"retained\": false,\n      \"rows\": {\n        \"mentions\": 0\n      },\n      \"store\": \"corroboration\"\n    },\n    {\n      \"present\": true,\n      \"residue\": false,\n      \"retained\": false,\n      \"rows\": {\n        \"used\": 0\n      },\n      \"store\": \"usage\"\n    },\n    {\n      \"present\": true,\n      \"remedy\": \"memfw catalog build\",\n      \"residue\": true,\n      \"retained\": false,\n      \"rows\": {\n        \"links\": 0,\n        \"objects\": 1,\n        \"tombstones\": 0\n      },\n      \"store\": \"catalog\"\n    },\n    {\n      \"present\": true,\n      \"remedy\": \"rebuild the bm25s projection\",\n      \"residue\": true,\n      \"retained\": false,\n      \"rows\": {\n        \"memory_id\": 1\n      },\n      \"store\": \"bm25s\"\n    },\n    {\n      \"present\": true,\n      \"residue\": false,\n      \"retained\": false,\n      \"rows\": {\n        \"history\": 0\n      },\n      \"store\": \"vault\"\n    }\n  ],\n  \"clean\": false,\n  \"memory_id\": \"m-target0000001\",\n  \"residue\": [\n    \"related\",\n    \"catalog\",\n    \"bm25s\"\n  ],\n  \"state\": \"deleted\"\n}",
+      "rc": 1,
+      "step": "forget-residue"
+    }
+  ]
+}
