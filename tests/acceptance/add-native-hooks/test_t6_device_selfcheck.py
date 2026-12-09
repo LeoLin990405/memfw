@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import Any
@@ -358,8 +359,16 @@ def test_fingerprint_detects_every_kind_of_change(tmp_path: Path) -> None:
     assert diff["removed"] == ["memories/m-0002.md"], diff
 
     # a lock file created and deleted again between the two snapshots: the
-    # root directory's mtime is the only witness
+    # root directory's mtime is the only witness.  The root's mtime is first set
+    # one hour back: Linux stamps files from a coarse (jiffy) clock, so the
+    # root's last change a moment ago and the lock written right after the
+    # snapshot can carry the same mtime_ns and the move would be invisible here
+    # (4 runs in 5 in a Linux container).  In the real tests a product process starts between
+    # the two snapshots, which takes far longer than one tick.
+    stale = time.time_ns() - 3600 * 10**9
+    os.utime(root, ns=(stale, stale))
     time0 = S.fingerprint(root)["."]["mtime_ns"]
+    assert time0 == stale, (time0, stale)
     lock = root / ".memfw.lock"
     lock.write_text("", encoding="utf-8")
     lock.unlink()
@@ -904,6 +913,79 @@ def test_help_rule_admits_only_one_inserted_hook_row() -> None:
     # right after the word is no command row (the row as the product prints it passes)
     assert S.HOOK_ROW.match("│ hook") is None
     assert S.HOOK_ROW.match(HOOK_COMMAND_ROW) is not None
+
+
+def _options_panel(*rows: str) -> str:
+    """An invented help text: one typer ``Options`` panel (80 columns) and one command panel."""
+    return (
+        "\n".join(
+            [
+                " Usage: synthetic [OPTIONS] COMMAND [ARGS]...",
+                "",
+                "╭─ Options " + "─" * 68 + "╮",
+                *(f"│ {row:<76} │" for row in rows),
+                "╰" + "─" * 78 + "╯",
+                "╭─ Commands " + "─" * 67 + "╮",
+                f"│ {'alpha      Synthetic command one':<76} │",
+                "╰" + "─" * 78 + "╯",
+            ]
+        )
+        + "\n"
+    )
+
+
+#: The same invented options as typer 0.27.3 (the lock) and typer 0.29 (unpinned, as on
+#: CI) render them: 0.29 adds a ``<bool>`` metavar to flags and re-wraps the descriptions.
+OPTIONS_TYPER_027 = _options_panel(
+    "--seed          <str>  Inject a synthetic seed",
+    "--quiet                Print nothing at all and leave the",
+    "                       terminal alone.",
+    "--help                 Show this message and exit.",
+)
+OPTIONS_TYPER_029 = _options_panel(
+    "--seed          <str>   Inject a synthetic seed",
+    "--quiet         <bool>  Print nothing at all and leave",
+    "                        the terminal alone.",
+    "--help          <bool>  Show this message and exit.",
+)
+
+
+def test_help_rule_ignores_only_the_typer_layout_of_the_options_panel() -> None:
+    """``canonical_help`` (inside ``help_text_changes``) makes the two typer renderings of
+    the ``Options`` panel equal, and still sees every change of an option's words.
+    """
+    assert S.canonical_help(SYNTHETIC_HELP) == SYNTHETIC_HELP  # no Options panel: untouched
+    assert S.help_text_changes(OPTIONS_TYPER_027, OPTIONS_TYPER_029) == []
+    # the hook row in a command panel is still exactly one inserted physical line
+    index = OPTIONS_TYPER_029.split("\n").index(f"│ {'alpha      Synthetic command one':<76} │")
+    with_hook = _help_with(OPTIONS_TYPER_029, index, HOOK_COMMAND_ROW)
+    changes = S.help_text_changes(OPTIONS_TYPER_027, with_hook)
+    assert changes == [("insert", [], [HOOK_COMMAND_ROW])], changes
+    assert S.help_difference_is_allowed(changes) is True
+    # any change of the options' words is still a refused difference
+    refused = {
+        "an option added": OPTIONS_TYPER_029.replace(
+            "│ --help ", "│ --extra         <str>   Something else" + " " * 37 + "│\n│ --help ", 1
+        ),
+        "an option removed": _help_without(OPTIONS_TYPER_029, 3),
+        "a metavar changed": OPTIONS_TYPER_029.replace("<str>   Inject", "<int>   Inject", 1),
+        "a flag got a value": OPTIONS_TYPER_029.replace("<bool>  Print", "<str>   Print", 1),
+        "a wrapped word changed": OPTIONS_TYPER_029.replace("the terminal alone.", "the terminal open. "),
+        "an option renamed": OPTIONS_TYPER_029.replace("│ --quiet ", "│ --silent", 1),
+    }
+    for label, current in refused.items():
+        assert current != OPTIONS_TYPER_029, f"test bug: {label} changed nothing"
+        changes = S.help_text_changes(OPTIONS_TYPER_027, _help_with(current, index, HOOK_COMMAND_ROW))
+        assert changes, label
+        assert S.help_difference_is_allowed(changes) is False, (label, changes)
+    # outside the Options panel the comparison stays byte for byte: a command row that
+    # typer re-wraps is a difference
+    rewrapped = OPTIONS_TYPER_029.replace(
+        f"│ {'alpha      Synthetic command one':<76} │",
+        f"│ {'alpha      Synthetic command':<76} │\n│ {'           one':<76} │",
+    )
+    changes = S.help_text_changes(OPTIONS_TYPER_027, _help_with(rewrapped, index, HOOK_COMMAND_ROW))
+    assert S.help_difference_is_allowed(changes) is False, changes
 
 
 # ---------------------------------------------------------------------------

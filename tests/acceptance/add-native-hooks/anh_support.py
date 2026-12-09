@@ -904,14 +904,73 @@ OTHER_APPROVED_ROWS = (re.compile(r"^│ working\s"),)
 
 HelpChange = tuple[str, list[str], list[str]]
 
+#: The top and bottom border of typer's global ``Options`` panel.
+_OPTIONS_PANEL_TOP = re.compile(r"^╭─ Options ─+╮$")
+_PANEL_BOTTOM = re.compile(r"^╰─+╯$")
+
+
+def canonical_help(text: str) -> str:
+    """``memfw --help`` with typer's global ``Options`` panel in a layout-free form.
+
+    The panel is typer's own rendering of the global options (``--help`` and
+    the two completion options are typer's, not the product's), and its layout
+    follows the typer version, not memfw: typer 0.29 (what an unpinned
+    ``pip install`` resolves, as on CI) prints ``<bool>`` as the metavar of a
+    boolean flag where the locked typer 0.27.3 prints none, and the wider
+    metavar column re-wraps the descriptions.  Inside that panel only, every
+    option row (``│ --name ...`` plus its wrapped continuation lines) becomes
+    one line ``│ <words>`` -- the words of the row joined by single spaces,
+    with a ``<bool>`` right after the option names dropped.  Option names,
+    every other metavar and every word of every description survive, so an
+    option added, removed, renamed or re-described still shows as a changed
+    line.  Everything outside that panel (usage, description, the command
+    panels where the ``hook`` row goes) is returned byte for byte.  A text
+    without the panel is returned unchanged.
+    """
+    lines = text.splitlines()
+    out: list[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        out.append(line)
+        index += 1
+        if not _OPTIONS_PANEL_TOP.match(line):
+            continue
+        rows: list[list[str]] = []
+        while index < len(lines) and not _PANEL_BOTTOM.match(lines[index]):
+            inner = lines[index]
+            index += 1
+            if not (len(inner) >= 3 and inner[0] == "│" and inner[-1] == "│"):
+                rows.append(["<raw>", inner])  # not a boxed row: kept verbatim, never dropped
+                continue
+            content = inner[1:-1]
+            if rows and rows[-1][0] != "<raw>" and content[:2].strip() == "":
+                rows[-1].extend(content.split())  # a wrapped continuation line
+            else:
+                rows.append(content.split())
+        for words in rows:
+            if words[:1] == ["<raw>"]:
+                out.append(words[1])
+                continue
+            names = 0
+            while names < len(words) and words[names].startswith("-"):
+                names += 1
+            if names and words[names : names + 1] == ["<bool>"]:
+                del words[names]
+            out.append("│ " + " ".join(words))
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+
 
 def help_text_changes(baseline: str, current: str) -> list[HelpChange]:
     """Where two ``memfw --help`` texts differ, line by line.
 
     The non-``equal`` opcodes of ``difflib.SequenceMatcher`` as
     ``(tag, baseline lines, current lines)``; ``[]`` when the texts are equal.
+    Both texts go through ``canonical_help`` first (typer's ``Options`` panel
+    only; see there), so the lines of that panel are its canonical rows.
     """
-    before, after = baseline.splitlines(), current.splitlines()
+    before = canonical_help(baseline).splitlines()
+    after = canonical_help(current).splitlines()
     return [
         (tag, before[i1:i2], after[j1:j2])
         for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(

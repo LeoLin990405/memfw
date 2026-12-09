@@ -45,7 +45,7 @@ tasks.md 的 T1–T7，上一级 `CONVENTIONS.md` §6.1（参数边界）和 §6
 | `test_t1_print_config.py` | `print-config 只打印建议的钩子配置`（5）；命令串按 `/bin/sh` 的规则解析 | 26 |
 | `test_t3_param_boundaries.py` | T3：`--agent`、`--root`、`--clearance`、`--session-ref`、stdin 的 `session_id` 逐项测「不存在、空串、纯空白、非字符串、null」，加 `--timeout` / `--max-bytes` / `--on-fail` / `--state-dir` / `MEMFW_ROOT` 的边界，再加九个选项 × 三条命令的「选项后面没有值」 | 166 |
 | `test_t4_leak_checks.py` | T5：合成秘密串和正文标记在 stdout / stderr / degraded 记录 / 记录旁边的文件 / 队列文件里的泄漏检查，九个原因词各一遍，带会话标识的成功调用之后记录旁边不留会话标识 | 39 |
-| `test_t6_device_selfcheck.py` | 装置自检（不依赖交付）：子进程环境、绊线（含「已装载」记录）、指纹、比较口径、shell 解析、合成 vault 的前提、替身（失败路径、记账、退出报告只来自 atexit、外层字典算一条、hint 改写、`multiprocessing` 的 spawn 也会被绊线记下）、字节码冷缓存与预热、帮助文本稳定性、help 规则只认一行 `hook`；另有两条回归护栏（`memfw hook` 不带 / 带不认识的子命令时没有堆栈） | 23 |
+| `test_t6_device_selfcheck.py` | 装置自检（不依赖交付）：子进程环境、绊线（含「已装载」记录）、指纹、比较口径、shell 解析、合成 vault 的前提、替身（失败路径、记账、退出报告只来自 atexit、外层字典算一条、hint 改写、`multiprocessing` 的 spawn 也会被绊线记下）、字节码冷缓存与预热、帮助文本稳定性、help 规则只认一行 `hook`、help 规则只抹掉 typer `Options` 面板的排版；另有两条回归护栏（`memfw hook` 不带 / 带不认识的子命令时没有堆栈） | 24 |
 | `anh_support.py` | 共享帮助：子进程、合成 vault、MCP 客户端、绊线、指纹、降级断言、shell 解析、spec 常量。不依赖 pytest，录制脚本也用它 | — |
 | `anh_fixtures.py` | pytest fixture（`harness`）和 `delivered` 标记 | — |
 | `anh_cases.py` | 合成数据：标题、正文、标记、伪造的 agent 设置 | — |
@@ -89,7 +89,13 @@ tasks.md 的 T1–T7，上一级 `CONVENTIONS.md` §6.1（参数边界）和 §6
   只写在一处（`anh_support.help_text_changes` / `help_difference_is_allowed`），回放测试和
   `anh_record_golden.py --check` 共用：`--check` 在交付上应当报
   `identical except the allowed `hook` row in help`，在录制提交本身报 `identical`，别的都是 `DIFFERENT`。
-  help 的排版跟 typer 版本走：不按锁文件装的 venv 会多出两行，金样就对不上。
+  help 的排版跟 typer 版本走：CI 不按锁文件装（`pip install -e '.[dev]'` 解析到 typer 0.29，锁文件是
+  0.27.3），0.29 给布尔 flag 加了 `<bool>` 元变量、`Options` 面板的描述因此换行不同。所以比较前两份文本都先过
+  `anh_support.canonical_help`：只在 typer 自己的 `Options` 全局选项面板里，把每个选项（含换行出来的续行）
+  合成一行「单词用单个空格连接」，并去掉紧跟选项名的 `<bool>`；选项名、其他元变量、描述里的每个词都保留，
+  所以选项增删、改名、改元变量、改描述仍然是差异。面板以外（usage、命令面板，`hook` 行就插在这里）仍逐字节
+  比较，`hook` 行仍必须是恰好一个物理行。装置自检 `test_help_rule_ignores_only_the_typer_layout_of_the_options_panel`
+  钉住这条口径。命令面板将来若被新 typer 重新排版，这条测试照样会红（那时要重新看，不是放宽）。
 * **金样录在开发者实际基于的提交上**（tasks.md T2）：现在是 `f30ab40c`（`codex/add-native-hooks` 的基，
   `9f8ecc93` 之后 17 个提交，含 `extend-memory-context`）。rev8 录在 v0.8.0 之上的 `1c25a340`，那时没有
   这个提交可用。两个录制之间同一配方录出的样本差在三处，全部来自 `extend-memory-context` 改了公开面，
@@ -131,6 +137,10 @@ tasks.md 的 T1–T7，上一级 `CONVENTIONS.md` §6.1（参数边界）和 §6
   （根目录的 mtime 会因为「建一个锁文件再删掉」而变），目录和符号链接也列（新建目录就是写、符号链接不跟进）；
   读不了的文件（0000 的合成设置）没有 sha256，但大小、mtime、权限位照样比；列不出内容的目录标
   `unreadable: true`，不会被当成空目录。
+  mtime 的分辨率跟文件系统时钟走：Linux 用粗粒度（jiffy 级，1–10 ms）时钟打时间戳，同一个 tick 里先后两次改动
+  的 mtime_ns 相同。真实测试里两次快照之间要起一个产品进程（远长于一个 tick），所以不受影响；装置自检里
+  「建锁再删、根目录 mtime 要动」紧挨着快照，先用 `os.utime` 把根目录 mtime 拨回一小时，再快照、建锁删锁
+  （原来在 Linux 容器里 12 次红 6 次）。
 * **字节码预热**：Python ≥ 3.12 第一次编译带非法转义的第三方模块（jieba）时会往 stderr 打
   `SyntaxWarning`，而套件断言「stderr 恰好一行」。`anh_support.init_template`（每次会话建模板时调用一次，
   录制脚本也走它）先对 venv 的 site-packages 跑一次 `compileall -q`；产品代码（`src/`）不在其中。
