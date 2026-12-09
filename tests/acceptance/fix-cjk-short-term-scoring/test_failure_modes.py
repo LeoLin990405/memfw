@@ -501,6 +501,3 @@ def test_section_cap_ceiling_is_fifty_thousand(golden_vault: Path) -> None:
     assert not call.is_error, f"上限 50000 被拒绝: {call.text[:300]!r}"
     assert cjk_env.CODE_SKIPPED_SIZE not in call.errors
     cjk_matrix.assert_switch_is_live(golden_vault, QUERY)
-
-
-

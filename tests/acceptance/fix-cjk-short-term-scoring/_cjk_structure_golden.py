@@ -42,4 +42,3 @@ RECORDED: dict[str, dict[str, dict[str, object]]] = {
         'baseline': {'query': '备份迁移 scheduler', 'limit': 10, 'shapes': ['top-level-search', 'search-fts'], 'modes': ['fts', 'multihop', 'two_stage'], 'requests': 6, 'source': 'structure-baseline-py314.json', 'source_sha256': '49c3b8609f8e4562f66043870d68aa20f1c6fc9424943e15990b924ff288e768'},
     },
 }
-

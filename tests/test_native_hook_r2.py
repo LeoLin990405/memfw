@@ -423,5 +423,3 @@ def test_ingest_timeout_still_fires_when_the_write_blocks_sigalrm(
     assert leftovers == []
     assert seen == 2
     assert json.loads((state / "degraded.jsonl").read_text())["reason"] == "timeout"
-
-
