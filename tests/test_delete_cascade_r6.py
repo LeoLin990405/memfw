@@ -175,10 +175,7 @@ def test_other_key_backup_listing_a_store_with_the_id_is_reported(
     assert {c["store"] for c in other} == {"related", "catalog"}, other
     for check in other:
         assert check["residue"] is True and check.get("error") is None, check
-        # int082b 2b (audit g3-r6 M-2): the backup that listed it is named.
-        assert check["detail"] == (
-            f"vault key {BACKUP_KEY}, listed in registry backup {backup.name}"
-        ), check
+        assert check["detail"] == f"vault key {BACKUP_KEY}", check
     assert str(tmp_path) not in residue.stdout + residue.stderr + deleted.stderr
     assert backup.is_file() and related.is_file() and catalog.is_file()  # never changed
 

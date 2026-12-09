@@ -1247,9 +1247,6 @@ class OtherKeyStore:
     key: str | None
     claimed: bool
     reason: str | None = None
-    #: The registry kept aside as ``<key>.json.corrupt-*`` that listed this
-    #: store, when it came from one (audit g3-r6 M-2: named in ``detail``).
-    backup: Path | None = None
 
 
 def _ro_count(path: Path, kind: str, memory_id: str) -> int:
@@ -1375,18 +1372,14 @@ def other_key_stores(
     out: list[OtherKeyStore] = []
 
     def guarded(
-        kinds: tuple[str, ...],
-        key: str | None,
-        path: Path | None,
-        action: Callable[[], None],
-        backup: Path | None = None,
+        kinds: tuple[str, ...], key: str | None, path: Path | None, action: Callable[[], None]
     ) -> None:
         try:
             action()
         except Exception as exc:  # noqa: BLE001 - every failure maps to a fixed reason
             reason = _scan_reason(exc)
             for kind in kinds:
-                out.append(OtherKeyStore(kind, path, key, False, reason, backup))
+                out.append(OtherKeyStore(kind, path, key, False, reason))
 
     base: Path | None = None
     try:
@@ -1459,16 +1452,15 @@ def other_key_stores(
                     if not ok:
                         raise derived_read.Unverified(REASON_OS_ERROR)
                     listed = _read_registry(registry, strict=True)
-                    backup = registry if REGISTRY_CORRUPT_INFIX in registry.name else None
                     for kind in REGISTRY_KINDS:
                         for value in listed.get(kind, []):
 
                             def one(kind: str = kind, value: str = value) -> None:
                                 path = derived_read.plain_absolute(value)
                                 if _ro_count(path, kind, memory_id):
-                                    out.append(OtherKeyStore(kind, path, key, False, None, backup))
+                                    out.append(OtherKeyStore(kind, path, key, False))
 
-                            guarded((kind,), key, None, one, backup)
+                            guarded((kind,), key, None, one)
 
                 guarded(REGISTRY_KINDS, key, registry, stores)
 

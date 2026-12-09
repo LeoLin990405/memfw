@@ -938,9 +938,10 @@ The cascade never changes a store under another key that it cannot prove is this
      `memfw memory-related-build -r <vault> --related-db <file>` or `memfw catalog build --root
      <vault> --db <file>` (this records it under the current key), then remove
      `derived/<key>.json`. If that registry is the one reported `unverified`, open it first:
-     it lists the files to rebuild. When `detail` says `listed in registry backup <file>`,
-     the store was listed by `derived/<key>.json.corrupt-<...>` (a registry kept aside
-     because it could not be read); `derived/<key>.json` may not exist.
+     it lists the files to rebuild. Also look at `derived/<key>.json.corrupt-<...>`: a
+     registry kept aside because it could not be read is scanned too, and the files it
+     lists are reported under the same `vault key <key>` detail, while `derived/<key>.json`
+     itself may not exist.
 3. For `error: "unverified"` the store could not be read: fix the permission (or replace the
    symlink with the file) first, then run the check again; it then reports what the store
    holds. A `detail` ending in `registry backup <key>.json.corrupt-<...>` is a registry kept

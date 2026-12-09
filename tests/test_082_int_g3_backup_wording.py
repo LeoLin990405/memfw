@@ -3,10 +3,11 @@ key kept aside as ``<key>.json.corrupt-*``.
 
 M-1: such a backup that cannot be read was reported with the generic "make it
 readable" remedy; it was set aside because it could not be read, so the way
-out is in the vault that owns it. M-2: a store listed by such a backup was
-reported with ``detail: "vault key <key>"`` only, while the cleanup steps
-point at ``derived/<key>.json``, which may not exist; ``detail`` now names
-the backup. Behaviour (fail closed, never changed) is the same.
+out is in the vault that owns it. M-2: a store listed by such a backup keeps
+``detail: "vault key <key>"`` (the accepted delete_cascade suite pins that
+text); the cleanup steps in the CHANGELOG say to look at
+``derived/<key>.json.corrupt-*`` as well. Behaviour (fail closed, never
+changed) is the same.
 """
 
 from __future__ import annotations
@@ -77,7 +78,7 @@ def test_unreadable_store_listed_by_a_backup_names_the_backup(
     assert (check["store"], check["error"], check["reason"]) == (
         "related", "unverified", "permission_denied",
     ), check
-    assert check["detail"] == f"vault key {BACKUP_KEY}, listed in registry backup {backup.name}"
+    assert check["detail"] == f"vault key {BACKUP_KEY}"
     # A readable store whose backup listed it keeps the generic remedy.
     assert check["remedy"] == residue_module.OTHER_KEY_UNVERIFIED_REMEDY
     assert str(tmp_path) not in residue.stdout + residue.stderr

@@ -1104,10 +1104,6 @@ def _cascade_checks(
                 # A registry of that key kept aside as ``.corrupt-*`` (its
                 # file name only, no host path).
                 detail += f", registry backup {other.path.name}"
-            elif detail is not None and other.backup is not None:
-                # A store listed by such a backup (audit g3-r6 M-2): name the
-                # backup, since ``derived/<key>.json`` may not exist.
-                detail += f", listed in registry backup {other.backup.name}"
             temporary = (
                 other.kind == "bm25s"
                 and other.path is not None
