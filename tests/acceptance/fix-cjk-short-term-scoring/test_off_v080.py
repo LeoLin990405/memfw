@@ -23,7 +23,7 @@ Design「minimax r3 验收 REJECT 的裁定」Q5 fixed this split.  The r3 round
 compared the whole matrix against v0.8.0 and found that the Fleet
 compatibility surfaces cannot satisfy it (0.8.1 itself already differs there);
 the ruling is that the native entry is compared against v0.8.0 and the Fleet
-surface against v0.8.1 (`test_off_unchanged.py`).
+surface against v0.8.1 (`test_cjk_off_unchanged.py`).
 
 Both arms are recorded per `sqlite<version>+py<major.minor>` environment by
 `record_golden.py` and stored in `_cjk_golden.py`.

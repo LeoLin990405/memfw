@@ -39,10 +39,10 @@
 
 | Requirement / Scenario | 测试 |
 | --- | --- |
-| 设置：未配置等同 off | `test_setting.py::test_unset_is_equivalent_to_off` |
-| 设置：环境变量覆盖 vault.yaml | `test_setting.py::test_environment_variable_overrides_vault_yaml`、`::test_environment_variable_off_overrides_vault_yaml_bm25`、`::test_vault_yaml_alone_reaches_the_retriever` |
-| 设置：非法取值报错 | `test_setting.py::test_invalid_vault_yaml_value_is_a_configuration_error`（14 种字面量）、`::test_invalid_value_is_reported_in_every_mode`（5 模式 × 3 代表值）、`::test_invalid_environment_value_stops_startup`（6 个值；空串不在其中，见下面「空串按未设置」） |
-| 关闭态：off 态金样（Fleet 兼容面对 v0.8.1，Q5） | `test_off_unchanged.py::test_fleet_surface_matches_v081_when_unset`、`::test_fleet_surface_matches_v081_with_explicit_off`、`::test_fleet_surface_matches_v081_with_vault_yaml_off`、`::test_fleet_surface_matches_v081_with_a_section_cap`、`::test_the_two_arms_were_recorded_on_the_same_request_set`、`::test_off_state_does_not_run_joint_scoring`、`::test_off_state_is_stable_across_two_runs` |
+| 设置：未配置等同 off | `test_cjk_setting.py::test_unset_is_equivalent_to_off` |
+| 设置：环境变量覆盖 vault.yaml | `test_cjk_setting.py::test_environment_variable_overrides_vault_yaml`、`::test_environment_variable_off_overrides_vault_yaml_bm25`、`::test_vault_yaml_alone_reaches_the_retriever` |
+| 设置：非法取值报错 | `test_cjk_setting.py::test_invalid_vault_yaml_value_is_a_configuration_error`（14 种字面量）、`::test_invalid_value_is_reported_in_every_mode`（5 模式 × 3 代表值）、`::test_invalid_environment_value_stops_startup`（6 个值；空串不在其中，见下面「空串按未设置」） |
+| 关闭态：off 态金样（Fleet 兼容面对 v0.8.1，Q5） | `test_cjk_off_unchanged.py::test_fleet_surface_matches_v081_when_unset`、`::test_fleet_surface_matches_v081_with_explicit_off`、`::test_fleet_surface_matches_v081_with_vault_yaml_off`、`::test_fleet_surface_matches_v081_with_a_section_cap`、`::test_the_two_arms_were_recorded_on_the_same_request_set`、`::test_off_state_does_not_run_joint_scoring`、`::test_off_state_is_stable_across_two_runs` |
 | 关闭态：原生入口对 v0.8.0（Q5；范围按 R5-Q1） | `test_off_v080.py::test_the_native_scope_is_what_the_native_entry_exposes`（原生 `tools/list` 里属于三工具的集合 == v0.8.0 原生金样覆盖的工具集合，且含 `memory_search`；Fleet 面含全部三工具）、`::test_native_entry_is_byte_identical_to_v080`、`::test_native_entry_with_explicit_off_is_v080`、`::test_native_entry_with_vault_yaml_off_is_v080`、`::test_native_entry_with_a_section_cap_is_still_v080`、`::test_the_split_is_meaningful_and_satisfiable`（0.8.1 与 v0.8.0 在原生请求上若不再一致、或在 Fleet 请求上完全一致，这条会响亮失败） |
 | 非 CJK：英文查询在 bm25 下不变 | `test_non_cjk_unchanged.py::test_english_queries_are_unchanged_under_bm25`、`::test_quoted_phrase_queries_are_unchanged_under_bm25`（引号短语含 2 字中文短语与短语语义对照，见 §5.1） |
 | 非 CJK：只有长中文词的查询不变 | `test_non_cjk_unchanged.py::test_long_cjk_queries_are_unchanged_under_bm25`、`::test_long_cjk_queries_do_not_take_the_joint_path`（前提：这些查询不进联合路径，见 §5.3） |
@@ -72,16 +72,16 @@
 | 节数上限按可见节计数（准入之后才数） | `test_section_cap_visible.py::test_the_cap_counts_only_visible_sections`（native/Fleet × 隐藏行含/不含查询词）、`::test_a_visible_memory_over_the_cap_skips_joint_scoring`、`::test_the_default_cap_does_not_count_hidden_sections` |
 | 关闭状态与 v0.8.0 逐字节一致（原生入口） | 见上面「关闭态：原生入口对 v0.8.0（Q5）」一行 |
 | 4k 节配对时延门（p95 增量 ≤150 ms）与 10k 记录 | `test_latency_gate.py::test_the_4k_section_latency_gate`、`::test_the_10k_section_latency_is_recorded`（只记录） |
-| 设置：空串按未设置（r3 补句 / I2） | `test_setting.py::test_empty_environment_values_fall_back_to_vault_yaml`、`::test_empty_environment_values_fall_back_to_off_when_nothing_is_configured`、`::test_empty_environment_values_do_not_exempt_the_structure_check` |
-| 设置：`search` / `search.fts` 非映射只在适用的模式报错 | `test_setting.py::test_a_search_block_that_is_not_a_mapping_is_refused_only_where_it_applies`、`::test_a_non_empty_environment_value_exempts_the_structure_check` |
+| 设置：空串按未设置（r3 补句 / I2） | `test_cjk_setting.py::test_empty_environment_values_fall_back_to_vault_yaml`、`::test_empty_environment_values_fall_back_to_off_when_nothing_is_configured`、`::test_empty_environment_values_do_not_exempt_the_structure_check` |
+| 设置：`search` / `search.fts` 非映射只在适用的模式报错 | `test_cjk_setting.py::test_a_search_block_that_is_not_a_mapping_is_refused_only_where_it_applies`、`::test_a_non_empty_environment_value_exempts_the_structure_check` |
 | 跳过码只出现在 errors：跳过时 health 与未跳过相同（含 `memory_explore` 的嵌套 `search.errors`） | `test_skip_codes.py::test_a_size_skip_leaves_the_health_byte_identical`（memory_search / memory_explore；health 子树按原始字节比较，并核对跳过码在整份回应里只出现在 `errors` 数组中） |
 | 跳过码只出现在 errors：准入跳过不掩盖其他理由码 | `test_skip_codes.py::test_an_admission_skip_does_not_mask_the_other_reason_codes`（hybrid / vector；规格点名的 `semantic_empty` 在本环境不可构造，见 §8 Q6） |
 | 跳过码只出现在 errors：准入跳过不掩盖 `semantic_empty`（Q15 标注跳过） | `test_skip_codes.py::test_an_admission_skip_does_not_mask_semantic_empty`（skip；本环境没有 embedder，`semantic_empty` 造不出来，实质由上一行覆盖） |
 | 跳过码只出现在 errors：理由码表不变（32 码、无 `cjk_` 前缀） | `test_skip_codes.py::test_the_contract_reason_code_table_is_unchanged`（读被测 ref 的 `docs/retrieval-health-codes.json` 与 `contracts/qdrant-recall-v1.md`） |
-| 设置：上限环境变量覆盖 vault.yaml | `test_setting.py::test_the_cap_environment_variable_overrides_vault_yaml`（yaml=50000、env=1 → `skipped:size`；并核对跳过后返回 off 的排序） |
+| 设置：上限环境变量覆盖 vault.yaml | `test_cjk_setting.py::test_the_cap_environment_variable_overrides_vault_yaml`（yaml=50000、env=1 → `skipped:size`；并核对跳过后返回 off 的排序） |
 | 不需要重建索引 | `test_no_rebuild.py::test_enabling_bm25_does_not_write_the_notes_index`、`::test_one_index_answers_both_settings` |
 | 任务追加：Fleet recall 两种设置逐字节相同（来源是 design 偏离 4 / r2 裁定 3「recall 不经此路径」，不在 spec 的 14 个 Scenario 里） | `test_fleet_recall_parity.py::test_fleet_recall_is_identical_under_off_and_bm25`、`::test_fleet_memory_search_does_take_the_joint_path` |
-| 任务追加：节数上限的取值校验 | `test_setting.py::test_max_sections_accepts_the_documented_range`、`::test_max_sections_rejects_other_values`、`::test_max_sections_environment_rejects_other_values`、`::test_top_level_search_not_a_mapping_is_refused_only_where_it_applies` |
+| 任务追加：节数上限的取值校验 | `test_cjk_setting.py::test_max_sections_accepts_the_documented_range`、`::test_max_sections_rejects_other_values`、`::test_max_sections_environment_rejects_other_values`、`::test_top_level_search_not_a_mapping_is_refused_only_where_it_applies` |
 | 任务追加：时延只记录 | `test_perf_record.py::test_latency_record_of_the_two_settings` |
 
 
@@ -272,7 +272,7 @@ policy / rounds / source / scope / search_scope / include_change_events / intent
 本轮的清单由 `work/gen_baseline_r5_union.py` 从**两个解释器各自的未标记基线跑**（`--junitxml`）取**并集**生成，
 所以「只在 py3.11 上红」的测试也在清单里。本轮实测：py3.14 与 py3.11 各 **139 红 / 176 收集**，
 两个红集合**逐条相同**（没有「只在一个解释器上红」的条目），并集 **139 条**、覆盖 14 个模块
-（`test_setting.py` 57 条最多，其次 `test_admission_cache.py` 25 条、`test_failure_modes.py` 12 条、
+（`test_cjk_setting.py` 57 条最多，其次 `test_admission_cache.py` 25 条、`test_failure_modes.py` 12 条、
 `test_cjk_ranking.py` 9 条、`test_catalog_path_forms.py` 7 条、`test_sessions_meta.py` 2 条）。
 
 **r5b**：去掉 `[tilde-built-with-the-catalog]` 后清单为 **138 条**（该格按裁定改为「响亮降级」，0.8.1 在这一格同样响亮降级，
@@ -363,6 +363,8 @@ Q7 已把规格改写为「删除 `.memory-hybrid.sqlite` 与 `.memory-hybrid.ma
 cd tests/acceptance/fix-cjk-short-term-scoring && shasum -a 256 -c MANIFEST.sha256
 ```
 
+整合修复（0.8.2 发版审计 I-1）：原 `test_off_unchanged.py`、`test_setting.py` 与 `tests/acceptance/relax_fts/` 下的同名文件在全量收集时撞名（目录无 `__init__.py`，prepend 导入模式），改名为 `test_cjk_off_unchanged.py`、`test_cjk_setting.py`；测试内容不变，`_cjk_baseline.py` 的键、本 README 的引用随之改名，MANIFEST 重算。
+
 ## 12. 非绝对路径 catalog 的「响亮降级」（r5b：原 2 条已知红按裁定改判据）
 
 **r5b 现状**：r5 `eebb0684` 上全套 **177 条 = 174 passed / 3 skipped / 0 failed**，py3.14 ×2、py3.11 ×2 四遍一致
@@ -409,8 +411,8 @@ r3 `b458e0e9` 上这两格同样绿（r3 的陈旧红在 `[tilde-already-built]`
 
 | r2 的红 | 状态 |
 | --- | --- |
-| `test_setting.py::test_invalid_environment_value_stops_startup[]`（空串） | 按 r3 补句 / I2 改写为「空串按未设置」，绿 |
-| `test_setting.py::test_max_sections_environment_rejects_other_values[]`（空串） | 同上，绿 |
+| `test_cjk_setting.py::test_invalid_environment_value_stops_startup[]`（空串） | 按 r3 补句 / I2 改写为「空串按未设置」，绿 |
+| `test_cjk_setting.py::test_max_sections_environment_rejects_other_values[]`（空串） | 同上，绿 |
 | `test_failure_modes.py::test_partial_admission_failure_is_not_silent` | 按「同源复审 #3 裁定」5 / r4 修订改写为两条「单条记忆读不了」测试，绿 |
 
 ## 13. 已知限制
@@ -532,7 +534,7 @@ M21（准入忽略 tenant）、M22（跳过码被推导成理由码）、M23（�
 * **修复方向（2 个，不算缺口）**：M14（空环境变量被接受）、M15（上限空环境变量被接受）让
   `test_invalid_environment_value_stops_startup[]` 与 `test_max_sections_environment_rejects_other_values[]`
   这两条**已知红**转绿且不产生新失败——这正是 Important 1 的修法方向。
-* 判定口径：目标文件里已有「交付提交上本来就红」的测试时（`test_setting.py`、`test_failure_modes.py`），
+* 判定口径：目标文件里已有「交付提交上本来就红」的测试时（`test_cjk_setting.py`、`test_failure_modes.py`），
   不能用退出码判杀死，要比较**失败集合**与未变异时的差集；`work/run_mutants_final.py` 按此实现，
   并把「已知红转绿」单独记为 `turned_green`。
 * **等价或公开面不可观测（2 个，补测试也杀不掉）**：
