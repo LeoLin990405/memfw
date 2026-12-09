@@ -373,7 +373,9 @@ memfw conversations sessions drop --root VAULT      # remove it; schema as if ne
 - Known issues (0.8.2): a generation moved by hand with no session pending
   makes the next memfw write re-aggregate every session inside its write
   transaction, holding the writer lock for seconds on a large store (run
-  `rebuild` instead).
+  `rebuild` instead). A generation moved by hand while a session is pending,
+  or a trigger body replaced under the same name, still reads `ok`; `rebuild`
+  repairs both.
 - A session list stops at `runtime.conversations.list_timeout_ms` in
   `vault.yaml` (default 20000, accepted 1000 to 120000) and fails with the
   fixed error `conversation_list_timeout`: no partial list.

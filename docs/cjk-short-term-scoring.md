@@ -124,7 +124,10 @@ default cap of 10,000 sections the joint scoring was measured only (about
 +177 ms p95 on native MCP). In a process that serves only `memory_search`
 the parse cache keeps its default 4,096 entries, so with more memories than
 that the first query after a memory change re-parses every memory for the
-admission.
+admission. If a symlinked catalog is retargeted away and back while one
+admission is being computed, the result computed against the other file
+can be cached under the first file's signature; after switching a catalog
+symlink, restart the serving processes.
 
 Known, not changed here: with `off`, or for a query that does not take the
 joint path, native MCP with a clearance still ranks long terms with FTS5

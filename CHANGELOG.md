@@ -120,11 +120,22 @@ projections out of the vault; see the 0.4.0
 - The parse-cache switch takes effect when `Runtime.search`/`recall` runs;
   other entry points keep using an existing cache object until then (output
   is unchanged).
+- `MEMFW_CATALOG_DB` must name the catalog file by its absolute path (see
+  Fixed). If a symlinked catalog is retargeted away and back while one CJK
+  admission is being computed, the admitted ids computed against the other
+  file can be cached under the first file's signature. After switching a
+  catalog symlink (blue-green), restart the serving processes.
 - `conversation_sessions`: the whole-table re-aggregation after a
   hand-edited generation runs inside the writer's transaction; on a large
   store it holds the store's writer lock for seconds (about as long as a
   `rebuild`). Run `memfw conversations sessions rebuild` instead of waiting
   for an ingest to do it.
+- `conversation_sessions` still reads `ok` after two hand edits: a
+  generation moved by hand while a dirty session is pending (the sync then
+  re-aggregates only the dirty sessions), and a trigger whose body was
+  replaced under the same name (only trigger names and their table are
+  checked). Both need someone editing the store by hand; `rebuild` repairs
+  them.
 
 ## [0.8.1] — 2026-12-03
 
