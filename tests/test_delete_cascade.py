@@ -1711,7 +1711,9 @@ def test_leftover_temporary_bm25s_build_is_reported_not_removed(
         return
     assert "bm25s" in result.stderr and str(tmp_path) not in result.stderr
     assert check["residue"] is True and check["origin"] == "default"
-    assert check["remedy"] == "remove the leftover bm25s temporary directory, then rebuild"
+    # Audit g3-r5 M-1: steps that can be carried out (no build running, then delete).
+    remedy = check["remedy"]
+    assert remedy.index("no bm25s build is running") < remedy.index("delete that directory")
     if variant == "no-docs":
         assert check["error"] == "unreadable"
     else:

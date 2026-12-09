@@ -81,9 +81,11 @@ projections out of the vault; see the 0.4.0
   comma-separated list, `{ref: "mem:<id>#L3"}`) counts as a reference.
 - `forget residue` reports `.tmp-*` directories a killed bm25s build left in the vault's index
   directory (residue when their `docs.json` lists the memory or is missing or unreadable;
-  remedy "remove the leftover bm25s temporary directory, then rebuild"; `detail` names the
-  directory, its vault key and its age, and reminds to check that no build is running);
-  neither the cascade nor the check removes them.
+  the remedy gives the steps: make sure no bm25s build is running, delete the directory named in
+  `detail` (its name, vault key and age), rebuild and run the check again); neither the cascade
+  nor the check removes them. A `.tmp-*` directory under another vault key is reported the same
+  way (`detail: "vault key <key>, bm25s temporary directory <name>"`, same steps, not "make it
+  readable").
 - With the cascade switch on (`delete.cascade_derived`, the default), the vault key
   (`~/.local/share/memfw/<kind>/<key>.sqlite3`, the bm25s adapter's index directory, the
   derived-store registry, the `vault_path` a projection records) is computed from the vault
@@ -159,7 +161,9 @@ projections out of the vault; see the 0.4.0
 - A candidate file just under the 4 MiB scan limit can take tens of seconds to parse before it
   is reported unreadable, and there is no limit on the number of such files.
 - The bm25s adapter never reclaims a `.tmp-*` directory a killed build left, so `forget
-  residue` keeps reporting it for that vault until it is removed by hand.
+  residue` keeps reporting it (for this vault, and for every vault on the machine when it is
+  under another vault's key) until it is removed by hand: first make sure no bm25s build is
+  running, then delete it (an interrupted build is never read).
 - With the switch on, a `.memfw-related.sqlite` or `catalog.sqlite3` in the vault that is a
   symlink to an unrecorded store keeps the delete step failed and `forget residue` unverified
   until the link is replaced by the file or the target is recorded by a build.
@@ -239,7 +243,10 @@ The cascade never changes a store under another key that it cannot prove is this
      it lists the files to rebuild.
 3. For `error: "unverified"` the store could not be read: fix the permission (or replace the
    symlink with the file) first, then run the check again; it then reports what the store
-   holds.
+   holds. A `bm25s` check whose `detail` ends in `bm25s temporary directory .tmp-<...>` is a
+   build that was interrupted, whichever vault it belongs to: make sure no bm25s build is
+   running on this machine (no `memfw` or `memfw-adapter-bm25s` build or index process), then
+   delete `~/.local/share/memfw/adapters/bm25s/<key>/.tmp-<...>/`; nothing reads it.
 4. Run `memfw forget residue <id> -r <vault>` again until it is clean.
 - Only the CLI entry points print the stderr line; deletes through MCP, HTTP or budget
   enforcement outside the CLI cascade the same way but report a failed step only in the

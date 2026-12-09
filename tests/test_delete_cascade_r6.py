@@ -216,3 +216,41 @@ def test_other_key_backup_whose_stores_are_gone_is_clean(tmp_path: Path, home: P
     deleted, residue = _delete_and_residue(home, vault.root)
     assert deleted.stderr == "" and residue.returncode == 0, (deleted.stderr, residue.stdout)
     assert _other_key(json.loads(residue.stdout)) == []
+
+
+# --- Audit g3-r5 M-1: a .tmp-* directory left by a killed build ----------------
+
+
+@pytest.mark.parametrize("variant", ["unreadable", "lists-target"])
+def test_other_key_temporary_build_names_itself_and_steps_that_work(
+    tmp_path: Path, home: Path, variant: str
+) -> None:
+    """r5 said ``make it readable`` for a ``.tmp-*`` directory that is not a build
+    (``parse_error``): there is nothing to make readable. The remedy now says to
+    check that no build is running, then delete the directory it names."""
+
+    vault = _vault(tmp_path)
+    temporary = home / cascade.BM25S_DATA_DIR / BACKUP_KEY / ".tmp-k1ll3d"
+    temporary.mkdir(parents=True)
+    if variant == "lists-target":
+        (temporary / "docs.json").write_text(json.dumps({"ids": [TARGET], "tenants": [""]}))
+    else:
+        (temporary / "docs.json").write_text("{not json")
+
+    deleted, residue = _delete_and_residue(home, vault.root)
+    assert "bm25s" in deleted.stderr, deleted.stderr
+    assert residue.returncode == 1
+    (check,) = _other_key(json.loads(residue.stdout))
+    assert check["store"] == "bm25s" and check["residue"] is True, check
+    if variant == "unreadable":
+        assert (check["error"], check["reason"]) == ("unverified", "parse_error"), check
+    assert check["detail"] == f"vault key {BACKUP_KEY}, bm25s temporary directory .tmp-k1ll3d"
+    remedy = check["remedy"]
+    assert "make it readable" not in remedy, remedy
+    assert remedy.index("no bm25s build is running") < remedy.index("delete that directory")
+    assert str(tmp_path) not in residue.stdout + residue.stderr
+
+    # Following the remedy (no build running here): delete it, run residue again.
+    shutil.rmtree(temporary)
+    again = _memfw_cli(home, "forget", "residue", TARGET, "-r", str(vault.root))
+    assert again.returncode == 0 and json.loads(again.stdout)["clean"] is True, again.stdout

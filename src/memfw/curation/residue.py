@@ -124,7 +124,21 @@ UNVERIFIED: Final = "unverified"
 #: Fixed ``reason`` codes: ``permission_denied``, ``os_error``, ``parse_error``.
 REASONS: Final = derived.REASONS
 #: Remedy of a ``.tmp-*`` directory a killed bm25s build left behind.
-TEMPORARY_BUILD_REMEDY: Final = "remove the leftover bm25s temporary directory, then rebuild"
+TEMPORARY_BUILD_REMEDY: Final = (
+    "a bm25s build was interrupted and left the .tmp-* directory in detail: 1) make sure "
+    "no bm25s build is running (no memfw build or index process, for any vault on this "
+    "machine); 2) delete that directory under ~/.local/share/memfw/adapters/bm25s/<vault "
+    "key>/; 3) rebuild the bm25s projection and run forget residue again"
+)
+#: Remedy of a ``.tmp-*`` directory under another vault key (listing the memory,
+#: or that could not be read): left by an interrupted build, never a live store.
+OTHER_KEY_TEMPORARY_REMEDY: Final = (
+    "a bm25s build was interrupted and left the .tmp-* directory in detail under another "
+    "vault key: 1) make sure no bm25s build is running (no memfw build or index process, "
+    "for any vault on this machine); 2) delete that directory under "
+    "~/.local/share/memfw/adapters/bm25s/<vault key>/ (an interrupted build is never "
+    "read, so this loses nothing); 3) run forget residue again"
+)
 #: Remedy of a store under another vault key that lists the memory.
 OTHER_KEY_REMEDY: Final = (
     "a store under the vault key in detail lists the memory: if it is this vault's "
@@ -1077,6 +1091,14 @@ def _cascade_checks(
                 # A registry of that key kept aside as ``.corrupt-*`` (its
                 # file name only, no host path).
                 detail += f", registry backup {other.path.name}"
+            temporary = (
+                other.kind == "bm25s"
+                and other.path is not None
+                and other.path.name.startswith(derived.BM25S_TEMPORARY_PREFIX)
+            )
+            if detail is not None and temporary:
+                assert other.path is not None
+                detail += f", bm25s temporary directory {other.path.name}"
             if other.reason is not None:
                 derived_read.note(other.kind, other.reason)
                 checks.append(
@@ -1087,7 +1109,9 @@ def _cascade_checks(
                         origin=derived.OTHER_KEY_ORIGIN,
                         reason=other.reason,
                         detail=detail,
-                        remedy=OTHER_KEY_UNVERIFIED_REMEDY,
+                        remedy=OTHER_KEY_TEMPORARY_REMEDY
+                        if temporary
+                        else OTHER_KEY_UNVERIFIED_REMEDY,
                     )
                 )
                 continue
@@ -1099,7 +1123,7 @@ def _cascade_checks(
                     residue=True,
                     origin=derived.OTHER_KEY_ORIGIN,
                     detail=detail,
-                    remedy=OTHER_KEY_REMEDY,
+                    remedy=OTHER_KEY_TEMPORARY_REMEDY if temporary else OTHER_KEY_REMEDY,
                 )
             )
 
