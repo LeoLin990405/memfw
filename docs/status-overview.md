@@ -22,13 +22,17 @@ bundled adapter by the top-level package of its spec, so
 be read or verified, every bundled adapter package is held back. A held entry
 still gets the checks `two_stage` can make without importing it: its provider
 name must be valid and unique. It is then reported as
-`source_degraded:<name>`, so a configured BM25S adapter means `--probe` is
-never `ok`. Everything else about a held entry is not checked: a missing or
+`source_degraded:<name>`, so a configured BM25S adapter with
+`adapter_mode: on` and a `weight` above 0 means `--probe` is never `ok` (with
+`adapter_mode: off` or `shadow` it does not take part and the probe can be
+`ok`; with `weight: 0.0` the probe reads `probe_failed`). Everything else
+about a held entry is not checked: a missing or
 non-callable factory, options that only the adapter validates, PageIndex
 without options, or QMD and Qdrant with an incomplete catalog configuration
 still read `source_degraded:<name>` where `two_stage` stops with
-`config_error`. The state and exit code are the same; only the reason
-differs. An entry that is not held and fails to load, such as a
+`config_error`. The overview's state and exit code are then those it gives
+when the probe itself meets `config_error` (exit 1); `two_stage` itself exits
+2, so only the probe's own outcome is matched, not `two_stage`'s. An entry that is not held and fails to load, such as a
 module that cannot be imported, a missing factory or a duplicate provider
 name, stops the probe as `two_stage` does. The retrieval segment is then
 `degraded` with `probe_failed`, and `data.error` is `config_error`. An empty
@@ -147,7 +151,13 @@ the spec's latest run as well: both commands then name the backend
 `backend_not_in_use` until a run succeeds again. When the backend's configuration or version changed after
 its last worker run (a new model name in its options, an upgrade that changes
 its prompt version), the overview still uses what that run recorded, so the
-two commands can differ until the next worker run. With no worker run of the
+two commands can differ until the next worker run. The same holds in both
+directions when the backend's availability changes between worker runs: after
+a lost API key or an uninstalled backend adapter the overview still shows `ok`
+(exit 0) while `memfw conversations status` reports the code, and after the
+key comes back the overview still shows `backend_not_in_use` while
+`conversations status` is `ok`. The next worker run, at most one worker
+interval later, settles both. With no worker run of the
 spec recorded at all (for example only backfilled summaries), an
 `expect_backend` that names the model reads as not in use in the overview
 until the first run. The overview looks for the spec's latest run among the

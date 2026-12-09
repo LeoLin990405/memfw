@@ -656,7 +656,12 @@ stay byte-for-byte those of 0.8.1, except:
     missing or non-callable factory, options that only the adapter validates,
     PageIndex without options, and QMD or Qdrant with an incomplete catalog
     configuration read `source_degraded:<name>` where `memfw search --mode
-    two_stage` reports `config_error`; state and exit code are the same.
+    two_stage` reports `config_error`; the overview's state and exit code are
+    those it gives when the probe itself meets `config_error` (exit 1), not
+    those of `two_stage` (exit 2). A configured BM25S keeps `--probe` from
+    `ok` only with `adapter_mode: on` and a `weight` above 0 (`off` or
+    `shadow`: the probe can be `ok`; `weight: 0.0`: `probe_failed`) (r6 audit
+    M-6).
   - `memfw status --full`: the conversations segment reads the expected
     backend's model name and prompt version from the configured spec's latest
     worker run instead of building the backend. If the backend's configuration
@@ -664,7 +669,13 @@ stay byte-for-byte those of 0.8.1, except:
     or no run of the spec exists yet, it can differ from `memfw conversations
     status` until the next worker run. A run recorded with the backend refused
     counts as that latest run, so a refused backend is reported as
-    `backend_not_in_use` by both commands.
+    `backend_not_in_use` by both commands once a worker run has recorded it.
+    Between worker runs the two can disagree in either direction: after a
+    lost key or an uninstalled backend adapter the overview still shows `ok`
+    (exit 0) while `conversations status` reports the code, and after the key
+    comes back the overview still shows `backend_not_in_use` while
+    `conversations status` is `ok`. The next worker run, at most one worker
+    interval later, settles both (r6 audit M-2).
   - `memfw status --full --watch`: a SIGINT or SIGTERM that arrives during
     interpreter start-up or CLI import, before the command has parsed its
     arguments, still gets Python's default handling. The window grows with
@@ -679,13 +690,6 @@ stay byte-for-byte those of 0.8.1, except:
     adapter tightens an existing `index_dir` that others can read to `0700`
     when it opens it, as it does for `memfw search --mode two_stage`. Contents
     are not changed; the directory is outside the vault.
-  - Integration audit of r6 (int082b): for up to one worker interval after
-    the configuration changes, the conversations segment and
-    `memfw conversations status` can disagree in either direction: after a
-    lost key or an uninstalled backend adapter the overview still shows `ok`
-    (exit 0) while `conversations status` reports the code, and after the key
-    comes back the overview still shows `backend_not_in_use` while
-    `conversations status` is `ok`. The next worker run settles both (M-2).
   - A configured backend spec longer than 200 characters, with `expect`
     written as its first 200 characters, makes the two commands disagree for
     good: `conversations status` names the truncated spec, the overview the
@@ -695,11 +699,6 @@ stay byte-for-byte those of 0.8.1, except:
     runs is counted as the probe still running, and later frames report
     `deadline` until it ends. The CLI process has no other recall caller
     (M-4).
-  - `docs/status-overview.md` says a configured BM25S makes `--probe` never
-    `ok`; that holds only with `adapter_mode: on` and `weight` above 0 (with
-    `adapter_mode: off` or `shadow` the probe is `ok`; `weight: 0.0` reads
-    `probe_failed`). "State and exit code are the same" compares with the
-    probe's own `config_error`, not with `two_stage` (exit 1 against 2) (M-6).
 - Retrieval performance and CJK joint scoring (`improve-memory-retrieval-perf`,
   `fix-cjk-short-term-scoring`):
   - `cjk_short_scoring_failed` (the joint scoring failed in SQLite) is still
