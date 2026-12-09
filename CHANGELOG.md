@@ -167,7 +167,8 @@ stay byte-for-byte those of 0.8.1, except:
   any other value there, such as `"false"`, `0` or `null`, is `config_error`
   under a clearance), read before any runtime setting so those
   cannot block it; an invalid `vault.yaml` still reports `vault_unavailable`
-  (known gap G6).
+  (known boundary: the switch cannot be read from an invalid `vault.yaml`).
+  Closes known gap G6.
 - Known boundaries (`docs/cli-mcp-parity.md`): MCP `memory_related` reads
   `limit` 0 as the default 10 and a negative one as 1, and keeps its 50-row
   prefetch, while the CLI prints
@@ -293,6 +294,19 @@ stay byte-for-byte those of 0.8.1, except:
   - The related projection read has no `ORDER BY`, so the order of a row's
     `evidence` list follows SQLite's scan order: stable for one database file,
     not promised across rebuilds. Planned in the same follow-up.
+  - `--related-db` pointing at another vault's derived projection prints that
+    projection's stored titles (including private ones) for neighbours that
+    exist in this vault; the projection is a file the caller names and can
+    read. Planned in the same follow-up (titles and paths read from the vault).
+  - With a clearance set, the CLI reads every neighbour of the memory before
+    `--limit` (no cap), so time grows with the neighbour count (about 11 s for
+    2,000 neighbours, against 2.4 s for MCP and 3.2 s without a clearance).
+  - Without a clearance, a damaged or locked derived projection still ends
+    with exit 1 and a Python traceback that names source paths (as in 0.8.1;
+    the closed state must stay byte-identical). One error mapping for the
+    three entries is planned in the same follow-up.
+  - A stored `score` of NaN or ±Infinity prints as `NaN` / `Infinity`, which is
+    not standard JSON.
 - Status overview (`add-status-overview`, `memfw status --full`, opt-in):
   - `memfw status --full`: in a log compacted by 0.8.0 or earlier, archived
     events lost their `lifecycle` detail. Retiring an already retired memory
