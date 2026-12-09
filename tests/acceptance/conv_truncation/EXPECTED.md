@@ -1,7 +1,7 @@
 # Expected breakdowns for `conv_truncation`
 
-The suite has nine files.  The round-9 file `test_conv_truncation_r9.py` is
-described first, then round 8, 7, 6, 5 and 4.
+The suite has ten files.  The round-10 file `test_conv_truncation_r10.py` is
+described first, then round 9, 8, 7, 6, 5 and 4.
 
 **Since test round 9 (r9 `48d2cb64`) no node carries an xfail marker.**
 The 104 round-9 nodes red on r8 `82d2cd43` carried
@@ -12,6 +12,59 @@ The historical tables below still name the nodes that were marked and the
 baselines on which they failed; run them today without `--runxfail`.  Any
 run whose counts differ from these tables is a regression or a new baseline
 fact and must be investigated, not papered over.
+
+## round 10 — `test_conv_truncation_r10.py` (91 nodes)
+
+Rulings 「依据复审 #9 … 2026-12-09」 and 「r10 交付（ec04ca80）后的裁定」; triggers
+and outward behaviour of audit #9.  Author: Claude acceptance (the r10
+developer is Claude too: same-source acceptance).  The MCP golden comes from
+v0.8.1 `c2dfd5b3` (`golden_r10_v081.py`, written by `capture_golden_r10.py`;
+captured twice, identical).
+
+| Group | Nodes | r9 `48d2cb64` | r10 `c163c2df` |
+| --- | ---: | --- | --- |
+| I16 `test_money_in_an_anchored_and_referenced_container_is_bad_option[{options,conversations}-{alias,merge}-{key}-{kind}]`, kinds `octal-017`, `underscore-1_000`, `quoted`, `float`, `int` | 60 | 60 red (requests sent) | 60 green |
+| I16 control `test_anchor_in_place_that_nothing_references_is_sent_control[options\|conversations]` | 2 | green | green |
+| M23 `test_non_specific_tag_on_money_is_bad_option[{key}-{plain,quoted}]` | 6 | 6 red (sent) | 6 green |
+| M24 `test_bad_float_text_on_another_key_is_written_back[{root-key,nested-list}-{privacy,budget,vault-id}]` | 6 | 6 red (`bad_option: sentinel_value` / CLI failure) | 6 green |
+| I17 `test_4mb_worst_case_is_refused_before_parsing` | 1 | red (read: no size cap) | green |
+| I17 `test_unfolded_bytes_over_the_cap_are_bad_option[1mib-worst\|9mib-unfolded]` | 2 | 2 red (read) | 2 green |
+| I17 control `test_unfolded_bytes_under_the_cap_read_control` (6 MiB unfolded) | 1 | green | green |
+| I17 `test_budget_dry_run_on_a_worst_case_is_bounded[4mb-worst\|1mib-worst\|9mib-unfolded]` | 3 | 3 red (4 MB / 1 MiB killed by the watchdog past 1 GiB RSS; 9 MiB printed 9.5 MB) | 3 green |
+| I17 `test_budget_dry_run_output_over_8_mib_is_refused` | 1 | red (10.9 MB printed) | green |
+| I17 control `test_budget_dry_run_under_the_cap_prints_the_config_control` | 1 | green | green |
+| MCP `test_mcp_refused_vault_yaml_answers_the_v081_config_error_envelope[node-cap\|byte-cap-1mib-worst\|byte-cap-9mib-unfolded\|nesting-100-with-alias\|over-1mib-4mb-worst]` | 5 | 5 red (r9 predates the 0.8.1 snapshot read: `memory_search` answers normally) | 5 green |
+| MCP control `test_mcp_unparseable_vault_yaml_matches_the_same_envelope_control` | 1 | red (same reason: r9 is not rebased on 0.8.1) | green |
+| M25 `test_replacement_between_reads_does_not_let_merged_017_through_as_15` | 1 | red (`'15'`, two `Path.read_text` accesses) | green (one access) |
+| M25 control `test_no_replacement_merged_017_is_refused_control` | 1 | green | green |
+
+Red on r9: **86** (`R9_RED`), every failure an `AssertionError`.
+
+- Frozen suite (markers on), r9 `48d2cb64`: round-10 file
+  `5 passed, 86 xfailed` (3.14 and 3.11, twice each).
+- Final suite (no markers), whole directory (537 nodes) on r10 `c163c2df`:
+  see the r10 acceptance report for the counts (3.14 and 3.11, twice each).
+
+### How the round-10 file observes
+
+- Worst cases run in a child under a watchdog: `ps` RSS poll (kill past
+  1 GiB), 30 s wall clock, `RLIMIT_FSIZE` 64 MiB on stdout; peak RSS from
+  `wait4`.  The limits are deliberately generous (audit #9 measured 12 GB
+  RSS / 4 GB output on r9); the measured numbers are in the report.
+- The M25 race is built black box by interposing on `os.open`, `open`,
+  `Path.read_text/read_bytes/open` for `vault.yaml`: the first top-level
+  access runs as is; before any later one the file is replaced by a version
+  without money keys.  Nothing of the product is patched.
+
+### What the round-10 file deliberately does not cover
+
+- The exact byte-cap boundary (8 MiB): asserted with a margin (6 MiB reads,
+  9 MiB refused) because the rulings do not say whether the anchored
+  original counts.
+- Non-MCP stderr content of `budget configure --dry-run` (a traceback,
+  documented as a known issue).
+- A real concurrent editor for M25 (timing-dependent); the interposed swap
+  is the deterministic stand-in.
 
 ## round 9 — `test_conv_truncation_r9.py` (182 nodes)
 
