@@ -366,16 +366,27 @@ memfw conversations sessions drop --root VAULT      # remove it; schema as if ne
   turns exactly as before. Either way the rows, their order and `next_offset`
   are the same.
 - A `stale` status also says how it gets back to `ok`: `"repair": "sync"`
-  (sessions are pending; the next memfw write catches up) or `"repair":
+  (sessions are pending, or the recorded generations differ while the meta
+  is current; the next memfw write is expected to catch up) or `"repair":
   "rebuild"` (a trigger is missing, or `sessions_version` /
   `sessions_write_gen` in `conversation_meta` was edited by hand; only
   `rebuild` repairs it, ingest never re-aggregates the whole table for it).
+  `repair` is advice: if the status is still `stale` after a few memfw
+  writes, use `rebuild` (see the known issues below).
 - Known issues (0.8.2): a generation moved by hand with no session pending
   makes the next memfw write re-aggregate every session inside its write
   transaction, holding the writer lock for seconds on a large store (run
   `rebuild` instead). A generation moved by hand while a session is pending,
   or a trigger body replaced under the same name, still reads `ok`; `rebuild`
   repairs both.
+  Two states that need hand edits report `"repair": "sync"` although only
+  `rebuild` helps: the `conversation_sessions_dirty` table dropped by hand
+  (every ingest then fails its sessions, as in earlier releases), and a
+  generation moved by hand together with a `ts` that `memfw_ts_key` cannot
+  read (written by another tool). In the second state every ingest without a
+  changed session retries the whole-table re-aggregation, fails it and keeps
+  the writer lock for seconds, until a session changes; fix or remove that
+  row, then `rebuild`.
 - A session list stops at `runtime.conversations.list_timeout_ms` in
   `vault.yaml` (default 20000, accepted 1000 to 120000) and fails with the
   fixed error `conversation_list_timeout`: no partial list.

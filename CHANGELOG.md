@@ -348,11 +348,13 @@ stay byte-for-byte those of 0.8.1, except:
   `MEMFW_CATALOG_DB` value the same way, so the cache watches the file the
   admission opens. Before, a value the two read differently let a cached
   search miss a tombstone change. A catalog that cannot be signed makes the
-  search compute without caching. `MEMFW_CATALOG_DB` is supported only as an
-  absolute path to the catalog file itself: `~`, relative paths and symlinks
-  are not supported (an index built with the catalog switched on refuses a
-  symlink with `catalog_database_symlink`, and `~` fails with
-  `projection_accounting_mismatch`, as in 0.8.1).
+  search compute without caching. Only an absolute path to the catalog file
+  itself is guaranteed for `MEMFW_CATALOG_DB`. Other forms (`~`, relative
+  paths, symlinks) may degrade (the joint scoring falls back to the original
+  order with a reason code; an index built with the catalog switched on
+  refuses a symlink with `catalog_database_symlink`, and `~` fails with
+  `projection_accounting_mismatch`, as in 0.8.1), but they never serve a
+  stale result and never admit a hidden memory.
 - On Python 3.11, a `MEMFW_CATALOG_DB` that is a symlink loop no longer makes
   `memory_search` (and the FTS search) raise `RuntimeError` with catalog
   admission on: the search fails closed (nothing admitted), and index or
@@ -748,6 +750,14 @@ stay byte-for-byte those of 0.8.1, except:
     replaced under the same name (only trigger names and their table are
     checked). Both need someone editing the store by hand; `rebuild` repairs
     them.
+  - `memfw conversations sessions status` reports `"repair": "sync"` in two
+    states that only `rebuild` repairs: `conversation_sessions_dirty` dropped
+    by hand (every ingest then fails its sessions, as before 0.8.2), and a
+    generation moved by hand together with a `ts` that `memfw_ts_key` cannot
+    read; in the second, every ingest without a changed session retries the
+    whole-table re-aggregation and fails it, holding the writer lock for
+    seconds, until a session changes. Both need hand edits (review #5 M1,
+    M2).
 - Derived-store cascade on delete (`fix-delete-derived-cascade`, gap G3; `delete.cascade_derived`, on by default):
   - Two vaults that record the same related file path share it: a delete in one vault also
     removes the other vault's projection rows with the same memory id (derived, rebuildable).

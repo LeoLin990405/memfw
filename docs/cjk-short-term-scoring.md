@@ -87,8 +87,11 @@ native path keeps that work off the query in two steps:
   the visibility rule may read (`MEMFW_CATALOG_ADMIT_HYBRID`,
   `MEMFW_CATALOG_DB` and its `-wal` file; the cache reads the value the
   same way the admission does, so it signs the file the admission opens).
-  `MEMFW_CATALOG_DB` is supported only as an absolute path to the catalog
-  file itself: `~`, relative paths and symlinks are not supported. With the
+  Only an absolute path to the catalog file itself is guaranteed for
+  `MEMFW_CATALOG_DB`. Other forms (`~`, a relative path, a symlink) may
+  degrade: the joint scoring then falls back to the original order with a
+  reason code, or the index build refuses the catalog as in 0.8.1. They never
+  serve a stale result and never admit a hidden memory. With the
   catalog switched on, a catalog that cannot be signed is never cached. Any
   memory file written, added, removed or replaced, or any catalog change,
   makes the next query compute
