@@ -17,9 +17,11 @@ projections out of the vault; see the 0.4.0
 
 ## [0.8.2] — 未发布
 
-Integration branch `release/0.8.2-int` on top of `v0.8.1`. Every new feature
-below is off by default; with all of them off, the CLI, MCP and HTTP answers
-stay byte-for-byte those of 0.8.1, except:
+Integration branch `release/0.8.2-int` on top of `v0.8.1`. New features are
+off by default. The fixes listed under "On by default" below take effect on
+upgrade, and each has a rollback switch or setting. With the new features off
+and those fixes rolled back, the CLI, MCP and HTTP answers stay byte-for-byte
+those of 0.8.1, except:
 
 - the new help rows `memfw hook`, `memfw working`, `memfw graph health`,
   `memfw tiers plan` and `memfw eval context-usage`;
@@ -38,6 +40,33 @@ stay byte-for-byte those of 0.8.1, except:
   `runtime.recall.adapters` names an external adapter that fails to load, only
   that adapter is degraded and memory rows are returned (0.8.1 degraded
   `memory` as a whole). Vaults without `runtime.recall.adapters` are unchanged.
+
+On by default (fixes; rollback in brackets, details under Upgrade Notes):
+
+- `fix-delete-derived-cascade` (gap G3): a hard delete also removes the
+  memory from the local derived stores, and `memfw forget residue` checks
+  them and fails closed when one cannot be read [`delete: {cascade_derived:
+  false}` in `vault.yaml`, only the boolean `false`; delete and residue then
+  behave as in 0.8.1, byte for byte, except that `forget residue --help`
+  still lists its three new options, which are refused while the switch is
+  off].
+- `improve-memory-retrieval-perf`: a session list (`memfw conversations
+  list`, MCP `conversations_list`, Fleet `conversation_list`) stops after 20 s
+  with the fixed error `conversation_list_timeout` and no partial list
+  [`runtime.conversations.list_timeout_ms: 120000`, the largest accepted
+  value; there is no unlimited setting]. Only a list that runs past the
+  deadline answers differently. The memory parse cache is on by default as
+  well and changes no output [`runtime.memory_parse_cache: false`].
+- `fix-conv-summary-truncation`: the conversation worker passes the
+  `max_output_tokens` a backend declares to it as `max_tokens` (0.8.1 always
+  passed 1024; a backend that declares none still gets 1024). The DeepSeek
+  tagging adapter declares its configured value and already sent the smaller
+  of the two, so only a configured value above 1024 changes its requests
+  [set `max_output_tokens` to 1024 or lower in its options]. Its `vault.yaml`
+  reading rules (money
+  keys brought in by an alias, merge or explicit tag are `bad_option`; alias
+  expansion and nesting caps; a direct money value keeps its YAML text) have
+  no switch; a file that uses none of those forms reads as before.
 
 ### Added
 
@@ -271,6 +300,21 @@ stay byte-for-byte those of 0.8.1, except:
   to `release/0.8.1`. See
   `packages/adapters/memfw-adapter-notebook-catalog/README.md` for the full
   `notebooks` degraded-code table.
+- **Session-list deadline (`improve-memory-retrieval-perf`, on by default)**:
+  `conversations list`, MCP `conversations_list` and Fleet
+  `conversation_list` now stop at `runtime.conversations.list_timeout_ms`
+  (default 20000 ms, accepted 1000 to 120000) with `conversation_list_timeout`
+  and no partial list. A list that finished within 20 s is unchanged. On a
+  large conversation store, run `memfw conversations sessions rebuild` once
+  after upgrading: lists then read the per-session summary instead of
+  grouping every turn. To wait longer, raise the setting (at most 120000).
+- **Backend output cap (`fix-conv-summary-truncation`, on by default)**: the
+  conversation worker now passes the `max_output_tokens` a backend declares
+  instead of a fixed 1024. A DeepSeek backend whose options set a value above
+  1024 sends that value from the first run after the upgrade, which reserves
+  more of `max_run_tokens` per call; recompute the reservation budget before
+  deploying, or set `max_output_tokens` to 1024 or lower to keep the 0.8.1
+  request size.
 - The cascade is on by default. `delete: {cascade_derived: false}` in `vault.yaml` restores
   the 0.8.1 delete and residue behaviour (derived stores then keep deleted memories until
   rebuilt); only the boolean `false` turns it off. It does not undo earlier cascades: stores
