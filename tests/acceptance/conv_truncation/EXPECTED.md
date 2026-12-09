@@ -1,20 +1,64 @@
 # Expected breakdowns for `conv_truncation`
 
-The suite has eight files.  The round-8 file `test_conv_truncation_r8.py` is
-described first, then round 7, 6, 5 and 4.  Since test round 8 **no node
-carries an xfail marker** (planner rulings 「依据复审 #7」 验收口径 (4)):
-round 5 removed the R1/R2 markers, round 8 removed the 21 round-6 and 26
-round-7 strict markers, which had passed on every delivery since
-`3104152c` / `fe4e3b1f`.  The historical tables below still name the nodes
-that were marked and the baselines on which they failed; run them today
-without `--runxfail`.  Round 8 also edited the round-7 file in place: the
-three `test_money_merged_in_as_text_or_int_is_accepted_control` nodes became
-`test_money_merged_in_as_text_or_int_is_bad_option` (I13), the M16
-recursive-anchor node requires `IntegrityError` from both readers
-(验收口径 (2)), and `test_money_brought_in_by_an_alias_never_sends[alias-limit-1e-22-below]`
-accepts only `bad_option`.  Any run whose counts differ from these tables is
-a regression or a new baseline fact and must be investigated, not papered
-over.
+The suite has nine files.  The round-9 file `test_conv_truncation_r9.py` is
+described first, then round 8, 7, 6, 5 and 4.
+
+**Round 9, frozen on r8 `82d2cd43`:** the 104 round-9 nodes that are red on
+r8 carry `xfail(strict=True, raises=AssertionError)` (listed in `R8_RED` in
+the file).  All other nodes carry no marker (round 8 removed every earlier
+marker; planner rulings 「依据复审 #7」 验收口径 (4)).  The historical tables
+below still name the nodes that were marked and the baselines on which they
+failed.  Any run whose counts differ from these tables is a regression or a
+new baseline fact and must be investigated, not papered over.
+
+## round 9 — `test_conv_truncation_r9.py` (182 nodes)
+
+Rulings 「依据复审 #8（Claude B，FAIL 82d2cd43）与验收 r8（Claude A，PASS 套件
+33fe32fa）—— 2026-12-08」: I14, I15, 上限口径 (M20), 口径 (explicit tags).
+Golden values for the closed state and I15 come from v0.8.1 `c2dfd5b3`
+(`golden_r9_v081.py`, written by `capture_golden_r9.py`; captured twice,
+identical).  The existing default-request-body golden
+(`golden_default_bodies.py`, captured on `f834ba61`) also passes unchanged
+on `c2dfd5b3`.
+
+| Group | Nodes | r8 `82d2cd43` | r9 `48d2cb64` |
+| --- | ---: | --- | --- |
+| I14 `test_money_in_a_brought_in_mapping_is_bad_option[{route}-{key}-{kind}]`, 9 routes × 3 money keys × 5 kinds | 108 | 72 red: routes `options-alias`, `conversations-alias`, `conversations-merge`, `conversations-tagged-merge`, `root-merge`, `root-tagged-merge` × kinds `int`, `quoted-str`, `hex-0x10`, `octal-017` (requests sent).  36 green: routes `options-merge`, `options-tagged-merge`, `options-merge-list` (the key itself is in the merge source: r8's I13) and kind `float` on every route (refused by the service since I11) | 108 green |
+| I14 controls `test_merge_that_supplies_no_money_does_not_taint_direct_money_control[direct\|options-merge-supplies-only-non-money\|conversations-merge-supplies-only-backend\|root-merge-supplies-only-non-conversation-keys]` | 4 | green | green |
+| Tags `test_explicit_tag_on_money_is_bad_option[{float,int,str,verbatim-float}-{key}]` | 12 | 12 red (sent) | 12 green |
+| Tag control `test_explicit_tag_on_a_non_money_option_is_sent_control` | 1 | green | green |
+| I15 `test_read_config_keeps_brought_in_money_like_v081[merge-defaults\|shared-anchor\|options-alias\|root-merge]` | 4 | 2 red (`merge-defaults`, `shared-anchor`: `bad-float`); `options-alias`, `root-merge` green (r8 missed those routes, I14) | 4 green |
+| I15 `test_write_back_keeps_original_prices_like_v081[{input}-{privacy,budget,vault-id}]` | 12 | 9 red (`merge-defaults`, `shared-anchor`: `bad-float` written; `root-merge`: written bytes equal, but the re-read options are `bad-float` -- v0.8.1's dump aliases the shared `conversations` mapping); `options-alias-*` green | 12 green |
+| I15 `test_configure_refuses_to_write_the_sentinel`, `test_sentinel_already_on_disk_is_not_written_back[privacy\|budget\|vault-id]` | 4 | 4 red (written / exit 0) | 4 green |
+| Cap `test_validator_a_293_byte_4x10_sample_reads`, `test_auditor_b_1000_entry_merge_sample_reads`, `test_large_plain_config_reads_with_or_without_one_alias[one-alias]` | 3 | 3 red (`IntegrityError: bad_option`) | 3 green |
+| Cap `test_large_plain_config_reads_with_or_without_one_alias[no-alias]` | 1 | green (regression guard) | green |
+| Cap message `test_alias_expansion_over_the_cap_names_the_reason` | 1 | red (message only `bad_option`) | green |
+| Depth `test_nesting_over_64_in_a_file_with_aliases_is_too_deep` | 1 | red (read) | green |
+| Depth controls `test_nesting_below_the_cap_or_without_alias_reads_control[alias-chain-40\|nested-40-with-alias\|plain-100]` | 3 | green | green |
+| Closed state `test_init_vault_yaml_and_read_config_are_v081_bytes` | 1 | green | green |
+
+Red on r8: **104** (`R8_RED`), every failure an `AssertionError`
+(preconditions raise `PreconditionError`).
+
+- r8 `82d2cd43`, frozen suite: `78 passed, 104 xfailed`; with `--runxfail`:
+  `104 failed, 78 passed`.
+- r9 `48d2cb64` with the markers still on: `104 failed, 78 passed` (every
+  failure `[XPASS(strict)]`).
+
+### What the round-9 file deliberately does not cover
+
+- The numeric node cap 10,000 named by the rulings: it cannot hold together
+  with "A's 293-byte 4×10 and B's 1000-entry merge samples must read" (both
+  expand far more than 10,000 nodes), so only the two samples, "no-alias
+  configs of any size read", the cap message and the 7-level refusal are
+  asserted.  `48d2cb64` uses 1,000,000 (developer report §2).
+- Which depth the 64-level cap measures for structures built by a chain of
+  anchors (each a list holding an alias of the previous one): on `48d2cb64`
+  a chain of 100–1000 anchors (expanded depth 101–1001) reads; only nesting
+  written around an alias in a file with aliases is asserted.
+- A money value carrying an anchor that nothing references (rulings 4 can be
+  read either way).
+- CHANGELOG wording.
 
 ## round 8 — `test_conv_truncation_r8.py` (65 nodes) and the round-7 edits
 
