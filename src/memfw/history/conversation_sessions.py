@@ -26,7 +26,11 @@ three triggers sit on the current ``conversation_turns``, ``sessions_version``
 is ``1``, both generations are equal and no dirty key is pending. A missing
 trigger keeps the table stale until ``rebuild`` (which recreates them). Two
 generations that differ with no dirty key pending (moved by hand) make the
-next :func:`sync` re-aggregate every session instead of trusting the keys.
+next :func:`sync` re-aggregate every session instead of trusting the keys, but
+only while ``sessions_version`` is ``1`` and ``sessions_write_gen`` exists; a
+meta without them stays stale until ``rebuild`` (:func:`repair` says which).
+With a dirty key pending, a hand-moved generation is not detected: the sync
+re-aggregates only the dirty sessions.
 Values are exactly those of the grouping query (``started_at`` and
 ``updated_at`` are ``memfw_ts_key`` results), so a list answers the same rows
 in the same order either way.
@@ -163,6 +167,28 @@ def state(connection: sqlite3.Connection) -> str:
     return "stale" if pending is not None else "ok"
 
 
+def _generations_trusted(meta: dict[str, str]) -> bool:
+    """Whether :func:`sync` can record what it re-aggregated (``synced_gen``)."""
+
+    return meta.get(VERSION_KEY) == VERSION and WRITE_GEN_KEY in meta
+
+
+def repair(connection: sqlite3.Connection) -> str | None:
+    """How a ``stale`` table gets back to ``ok``: ``"sync"``, ``"rebuild"`` or ``None``.
+
+    ``None`` when the table is not stale. ``"rebuild"`` when no memfw write can
+    repair it: a trigger is missing, ``sessions_version`` is not current or
+    ``sessions_write_gen`` is gone. Otherwise the next memfw write syncs it
+    (a rebuild repairs it too).
+    """
+
+    if state(connection) != "stale":
+        return None
+    if not _triggers_attached(connection) or not _generations_trusted(_meta(connection)):
+        return "rebuild"
+    return "sync"
+
+
 def usable(connection: sqlite3.Connection) -> bool:
     """Whether a reader may answer a session list from the table."""
 
@@ -211,10 +237,15 @@ def sync(connection: sqlite3.Connection) -> int:
     _register(connection)
     keys = connection.execute(f"SELECT agent, session_id FROM {DIRTY_TABLE}").fetchall()
     meta = _meta(connection)
-    if not keys and meta.get(WRITE_GEN_KEY) != meta.get(SYNCED_GEN_KEY):
+    trusted = _generations_trusted(meta)
+    if not keys and trusted and meta.get(WRITE_GEN_KEY) != meta.get(SYNCED_GEN_KEY):
         # The generations differ with no dirty key: something other than the
         # triggers moved them (a hand edit, a restore). The dirty keys cannot
-        # say which sessions changed, so every session is re-aggregated.
+        # say which sessions changed, so every session is re-aggregated. Only
+        # when the meta can record the result (version current, write
+        # generation present): otherwise ``synced_gen`` never catches up and
+        # every later sync would regroup the whole table again; the table
+        # stays stale (readers group the turns) until ``rebuild``.
         connection.execute(f"DELETE FROM {TABLE}")
         connection.execute(
             f"INSERT INTO {TABLE} ({', '.join(COLUMNS)})"
@@ -225,7 +256,7 @@ def sync(connection: sqlite3.Connection) -> int:
     else:
         count = _refresh(connection, [(row[0], row[1]) for row in keys])
     connection.execute(f"DELETE FROM {DIRTY_TABLE}")
-    if meta.get(VERSION_KEY) == VERSION and WRITE_GEN_KEY in meta:
+    if trusted:
         connection.execute(
             "INSERT OR REPLACE INTO conversation_meta (key, value) VALUES (?, ?)",
             (SYNCED_GEN_KEY, meta[WRITE_GEN_KEY]),

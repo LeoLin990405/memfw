@@ -656,7 +656,11 @@ def sessions_rebuild(root: RootOption = None, store: StoreOption = None) -> None
 
 @sessions_app.command("status")
 def sessions_status(root: RootOption = None, store: StoreOption = None) -> None:
-    """``absent``, ``ok`` or ``stale`` (stale: lists group the turns until a sync or rebuild)."""
+    """``absent``, ``ok`` or ``stale`` (stale: lists group the turns until a sync or rebuild).
+
+    A stale table also reports ``repair``: ``sync`` (the next memfw write
+    catches up) or ``rebuild`` (only ``sessions rebuild`` repairs it).
+    """
 
     import sqlite3
     from contextlib import closing
@@ -669,6 +673,7 @@ def sessions_status(root: RootOption = None, store: StoreOption = None) -> None:
         uri = f"file:{quote(str(db))}?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
             state = conversation_sessions.state(connection)
+            repair = conversation_sessions.repair(connection)
             sessions = (
                 int(
                     connection.execute(
@@ -678,7 +683,10 @@ def sessions_status(root: RootOption = None, store: StoreOption = None) -> None:
                 if state != "absent"
                 else 0
             )
-        typer.echo(_dump({"state": state, "sessions": sessions}))
+        payload: dict[str, Any] = {"state": state, "sessions": sessions}
+        if repair is not None:
+            payload["repair"] = repair
+        typer.echo(_dump(payload))
     except (ConversationError, MemfwError, OSError) as exc:
         raise _fail(exc) from exc
     except Exception as exc:  # sqlite3.Error: the kind only
