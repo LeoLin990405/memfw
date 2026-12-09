@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -446,6 +447,19 @@ def test_stdout_backpressure_reports_timeout(isolated: tuple[Path, Path]) -> Non
     receiver, sender = socket.socketpair()
     with receiver, sender:
         sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        # Fill the socket before the hook starts, so its first stdout write
+        # blocks on every platform. A 4096-byte SO_SNDBUF alone does not:
+        # Linux doubles it and still accepts this whole ~5.7 KB context in
+        # one write, while macOS blocks after 4096 bytes. Chunks shrink to
+        # one byte so no partial room is left for the hook to write into.
+        sender.setblocking(False)
+        prefilled = 0
+        for chunk in (65536, 4096, 256, 1):
+            with contextlib.suppress(BlockingIOError):
+                while True:
+                    prefilled += sender.send(b"\0" * chunk)
+        sender.setblocking(True)
+        assert prefilled > 0
         with subprocess.Popen(
             args,
             stdin=subprocess.DEVNULL,

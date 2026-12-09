@@ -29,6 +29,47 @@ def vault(tmp_path, monkeypatch):
     return repository
 
 
+_ADAPTERS = Path(__file__).resolve().parents[1] / "packages" / "adapters"
+
+
+def _register_bundled_adapter(tmp_path, monkeypatch, distribution, category):
+    """Give a source-tree adapter the installed registration the probe requires.
+
+    The probe imports a bundled adapter only when an installed
+    ``memfw.adapters`` registration belongs to its distribution (fail closed,
+    ``_verified_probe_packages``). ``conftest`` puts the adapters' source trees
+    on ``sys.path``, but CI installs only ``.[dev]`` and the catalog packages,
+    so there the adapter has no dist-info and the probe holds it back without
+    calling it. When that registration is missing, write the dist-info an
+    install would create, with the entry points from the package's own
+    ``pyproject.toml``. An installed, intact registration is used as is.
+    """
+
+    import tomllib
+
+    from memfw.runtime import recall_adapters
+
+    if category in recall_adapters._verified_probe_packages():
+        return
+    project = tomllib.loads(
+        (_ADAPTERS / distribution / "pyproject.toml").read_text(encoding="utf-8"),
+    )["project"]
+    site = tmp_path / "adapter-site"
+    info = site / f"{distribution.replace('-', '_')}-{project['version']}.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: {project['name']}\nVersion: {project['version']}\n",
+        encoding="utf-8",
+    )
+    points = project["entry-points"]["memfw.adapters"]
+    (info / "entry_points.txt").write_text(
+        "[memfw.adapters]\n" + "".join(f"{key} = {value}\n" for key, value in points.items()),
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(site))
+    assert category in recall_adapters._verified_probe_packages()
+
+
 def _snapshot(root):
     return {
         path.relative_to(root): (path.stat().st_mtime_ns, path.read_bytes())
@@ -138,7 +179,7 @@ def test_fts_wal_cannot_create_sidecars_or_report_unsafe_snapshot(vault):
 
 
 def test_configured_safe_notes_source_is_called_and_failure_is_sanitized(
-    vault, monkeypatch, capsys,
+    vault, tmp_path, monkeypatch, capsys,
 ):
     from memfw_adapter_qmd.mcp import McpHttpClient
 
@@ -149,6 +190,7 @@ def test_configured_safe_notes_source_is_called_and_failure_is_sanitized(
         raise RuntimeError(CANARY)
 
     monkeypatch.setattr(McpHttpClient, "call_tool", fail)
+    _register_bundled_adapter(tmp_path, monkeypatch, "memfw-adapter-qmd", "qmd")
     vault.config_path.write_text(vault.config_path.read_text() + (
         "runtime:\n"
         "  recall:\n"
@@ -174,7 +216,9 @@ def test_configured_safe_notes_source_is_called_and_failure_is_sanitized(
     assert _snapshot(vault.root) == before
 
 
-def test_identifies_each_configured_source_without_exposing_secret_labels(vault, monkeypatch):
+def test_identifies_each_configured_source_without_exposing_secret_labels(
+    vault, tmp_path, monkeypatch,
+):
     import yaml
     from memfw_adapter_qdrant.http import QdrantClient, QdrantError
 
@@ -203,6 +247,7 @@ def test_identifies_each_configured_source_without_exposing_secret_labels(vault,
         raise QdrantError("unavailable")
 
     monkeypatch.setattr(QdrantClient, "call", fail)
+    _register_bundled_adapter(tmp_path, monkeypatch, "memfw-adapter-qdrant", "qdrant")
     monkeypatch.setattr(
         "memfw.runtime.status_overview_probe.resolve_settings",
         lambda **kwargs: resolve_settings(embedder=HashEmbeddingProvider(), **kwargs),
