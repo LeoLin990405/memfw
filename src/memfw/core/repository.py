@@ -323,9 +323,12 @@ class Repository(
             raise IntegrityError("history_keep must be greater than zero")
         if "log_keep_recent" in raw and raw["log_keep_recent"] == 0:
             raise IntegrityError("log_keep_recent must be greater than zero")
-        if raw.get("budget_mode", "body") not in {"body", "total"}:
+        # A list or mapping is unhashable: the membership test alone would raise TypeError.
+        budget_mode = raw.get("budget_mode", "body")
+        if not isinstance(budget_mode, str) or budget_mode not in {"body", "total"}:
             raise IntegrityError("budget_mode must be body or total")
-        if raw.get("budget_scope", "hot") not in {"hot", "all"}:
+        budget_scope = raw.get("budget_scope", "hot")
+        if not isinstance(budget_scope, str) or budget_scope not in {"hot", "all"}:
             raise IntegrityError("budget_scope must be hot or all")
         if not isinstance(raw.get("auto_enforce_on_write", False), bool):
             raise IntegrityError("auto_enforce_on_write must be boolean")
@@ -348,7 +351,13 @@ class Repository(
             raise IntegrityError("knowledge_protection_boost must be a non-negative finite number")
         import math
 
-        if not math.isfinite(protection_boost):
+        try:
+            finite = math.isfinite(protection_boost)
+        except OverflowError:
+            # An integer past the float range has no finite float value
+            # (the same rule as memfw.tiers.table._is_finite_number).
+            finite = False
+        if not finite:
             raise IntegrityError("knowledge_protection_boost must be a non-negative finite number")
         for privacy_key in (LEGACY_PRIVACY_KEY, NEW_PRIVACY_KEY):
             configured = raw.get(privacy_key)

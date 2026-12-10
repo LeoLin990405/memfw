@@ -51,6 +51,12 @@ those of 0.8.1, except:
   `runtime.recall.adapters` names an external adapter that fails to load, only
   that adapter is degraded and memory rows are returned (0.8.1 degraded
   `memory` as a whole). Vaults without `runtime.recall.adapters` are unchanged.
+- `fix-vault-config-type-errors` (under Fixed), which has no switch: a
+  `vault.yaml` whose `budget_mode` or `budget_scope` is a list or a mapping,
+  or whose `knowledge_protection_boost` is an integer too large for a float,
+  is answered exactly as an invalid value of that key (0.8.1 raised
+  `TypeError` or `OverflowError` there). Every other `vault.yaml` reads as
+  before.
 
 On by default (fixes; rollback in brackets, details under Upgrade Notes):
 
@@ -583,6 +589,23 @@ On by default (fixes; rollback in brackets, details under Upgrade Notes):
   `error: 嵌套过深` there instead of `error: config_error`, and the MCP server
   writes the `bad_option` stderr line above on each failed call. The MCP
   response itself is unchanged.
+- A `budget_mode` or `budget_scope` in `vault.yaml` that is a list or a
+  mapping (also `!!omap` and `!!pairs`), and a `knowledge_protection_boost`
+  integer too large for a float (2^1024 - 2^970 or more, such as 400 nines),
+  are now the configuration error of that key (`budget_mode must be body or
+  total`, `budget_scope must be hot or all`, `knowledge_protection_boost must
+  be a non-negative finite number`), not an uncaught `TypeError` or
+  `OverflowError` (`fix-vault-config-type-errors`, present since v0.1.0).
+  Every CLI command, MCP tool and hook answers such a file exactly as it
+  answers an invalid value of the same key (`budget_mode: nope`,
+  `knowledge_protection_boost: .inf`): commands such as `memfw add`, `update`
+  and `delete` report the error with exit 2 instead of a traceback and exit
+  1, MCP results no longer carry the Python error text, MCP `tools/list`
+  returns the tools instead of a JSON-RPC internal error, and the context
+  hooks report `vault_unreadable` instead of `internal` for the boost. There
+  is no switch: a `vault.yaml` that passes validation, or holds a value that
+  was already refused, reads as before, and an integer that fits a float
+  (10^308) is still accepted.
 
 ### Not included
 
