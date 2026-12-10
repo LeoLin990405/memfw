@@ -23,6 +23,12 @@ from memfw.runtime.fleet_compat import FleetCompatEngine
 from memfw.runtime.notes_gateway_loader import PendingGatewayCall
 from memfw.runtime.runtime import _PointerAdapterHandle, _PointerAdapterResult
 from memfw.runtime.settings import resolve_settings
+from tests._notebook_clock import SNAPSHOT_SYNCED_AT, pin_notebook_clock
+
+
+@pytest.fixture(autouse=True)
+def _pinned_notebook_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    pin_notebook_clock(monkeypatch)
 
 
 class _Gateway:
@@ -82,7 +88,7 @@ def _snap(directory: Path) -> None:
                 ),
             )
         ],
-        synced_at="2026-12-03T05:00:00Z",
+        synced_at=SNAPSHOT_SYNCED_AT,
         truncated=False,
     )
 
@@ -291,3 +297,14 @@ def test_cli_two_stage_and_native_ignore_notebooks_rows(tmp_path: Path) -> None:
         assert right.exit_code == 0
         assert left.stdout == right.stdout
         assert "notebooks" not in right.stdout
+
+
+def test_notebook_clock_is_pinned_not_the_wall_clock() -> None:
+    # The snapshots above carry a fixed synced_at; on the wall clock they
+    # expire 168 h later and every notebook row disappears (2026-12-10).
+    from datetime import UTC, datetime
+
+    from memfw_adapter_notebook_catalog.provider import _default_clock
+
+    assert SNAPSHOT_SYNCED_AT == "2026-12-03T05:00:00Z"
+    assert _default_clock() == datetime(2026, 12, 3, 6, 0, tzinfo=UTC)

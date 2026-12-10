@@ -24,6 +24,7 @@ from memfw_adapter_notebook_catalog.snapshot import (
 from memfw.core.repository import Repository
 from memfw.index import MemoryIndex
 from memfw.mcp.server import Gateway
+from tests._notebook_clock import SNAPSHOT_SYNCED_AT, pin_notebook_clock
 
 NB_TITLE = "Synthetic Qubits Notebook"
 QUERY = "qubits"
@@ -62,6 +63,7 @@ def _isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("MEMFW_MCP_CLEARANCE", raising=False)
     monkeypatch.delenv("MEMFW_ALLOWED_SOURCES", raising=False)
+    pin_notebook_clock(monkeypatch)
 
 
 def _vault(tmp_path: Path) -> Repository:
@@ -95,7 +97,7 @@ def _snap(directory: Path) -> Path:
                 ),
             )
         ],
-        synced_at="2026-12-03T05:00:00Z",
+        synced_at=SNAPSHOT_SYNCED_AT,
         truncated=False,
     )
     return directory
