@@ -55,8 +55,9 @@ those of 0.8.1, except:
   `vault.yaml` whose `budget_mode` or `budget_scope` is a list or a mapping,
   or whose `knowledge_protection_boost` is an integer too large for a float,
   is answered exactly as an invalid value of that key (0.8.1 raised
-  `TypeError` or `OverflowError` there). Every other `vault.yaml` reads as
-  before.
+  `TypeError` or `OverflowError` there), and so are an attachment path that
+  cannot be expanded or resolved and an `attachments_roots` name too long
+  to print (details under Fixed). Every other `vault.yaml` reads as before.
 
 On by default (fixes; rollback in brackets, details under Upgrade Notes):
 
@@ -606,6 +607,38 @@ On by default (fixes; rollback in brackets, details under Upgrade Notes):
   is no switch: a `vault.yaml` that passes validation, or holds a value that
   was already refused, reads as before, and an integer that fits a float
   (10^308) is still accepted.
+- An `attachments_blob_root` or an `attachments_roots` directory in
+  `vault.yaml` written `~<name>/...` for a user that does not exist (such as
+  `~memfw-blobs`, which is `~/memfw-blobs` without its slash), or holding a
+  NUL, now gives the error that key gives for a relative path
+  (`attachments_blob_root must be an absolute or ~-prefixed path`,
+  `attachments_roots.<name> must be an absolute or ~-prefixed path`), not an
+  uncaught `RuntimeError` or `ValueError` from expanding or resolving the
+  path (`fix-vault-config-type-errors`, release audit V-3; present since
+  v0.4.0). Each CLI command, MCP tool and hook answers such a file with the
+  exit code, output and final error line it gives for a relative path there
+  (a command that prints a traceback can show other frames): `memfw add` and
+  `conversations list` report the error with exit 2 instead of a traceback
+  and exit 1, MCP results no longer carry Python's error text (such as
+  `Could not determine home directory.` or `embedded null byte`), and for
+  `~<name>` MCP `tools/list` returns the tools instead of a JSON-RPC
+  internal error, `memfw-mcp --fleet-compat` starts instead of exiting
+  before its first response and the context hooks report `vault_unreadable`
+  instead of `internal`. A directory the check resolves (each
+  `attachments_roots` directory, and the blob root when `attachments_roots`
+  is set) gets the same error on Python 3.11 and 3.12 when it is a symlink
+  loop, and on Python 3.11 when it is a symlink chain too deep to follow
+  (`memfw add` said `嵌套过深` there); later Pythons resolve both without
+  an error, and they are accepted as before. An `attachments_roots` name that is an integer
+  too long for decimal text (a long hexadecimal key) gets the root-name
+  error, with the name in hexadecimal, instead of a `ValueError`. There is
+  no switch, and every path that was accepted is still accepted: a NUL in an
+  absolute or `~/` blob root is still found only when `attachments_roots` is
+  set, the one case in which the blob root is resolved (without it,
+  `memfw attach add` prints Python's one-line error for the NUL, as before),
+  and on a host without a home directory `~/...` still fails as it did. As
+  with the types above, a command that prints a traceback for an invalid
+  value still prints one (see Known issues).
 
 ### Not included
 
@@ -1011,6 +1044,28 @@ On by default (fixes; rollback in brackets, details under Upgrade Notes):
     only `config_error` and `vault.yaml` is left unchanged; the message does
     not say that the size after writing was the reason. The same happens in
     v0.8.1.
+- Commands that do not catch a `vault.yaml` configuration error (release
+  audit V-2): `memfw fsck`, `consolidate`, `privacy legacy-default` and
+  `privacy new-default` (showing and setting), `log compact`, `budget show`,
+  `budget configure` (with and without `--level`), `tiers run`, `tiers
+  plan`, `attach reown` and `attach proxy budget`, 14 command forms in all,
+  print a Python traceback and exit 1 when `vault.yaml` holds a value that
+  validation refuses: an invalid value of a key (`budget_mode: nope`; 0.8.1
+  did the same in the commands it has, `tiers plan` being new), and also the
+  malformed types and attachment paths fixed in this release
+  (`fix-vault-config-type-errors`). The cause is right and does not depend
+  on the Python version: the last line is the key's error
+  (`IntegrityError: budget_mode must be body or total`). The traceback's
+  frames, source excerpt and line numbers follow the source code, so a
+  byte-for-byte comparison of that output must normalise them. Other
+  commands, MCP and the hooks report such a value without a traceback. To be
+  fixed in 0.8.3 at the command boundary.
+- On Python 3.11 and 3.12, when `attachments_roots` is set and
+  `attachments_blob_root` is not, a symlink loop at the default blob root
+  (`~/.local/share/memfw/blobs`) still raises `RuntimeError` out of the
+  `vault.yaml` check: it is the state of the home directory, not a value in
+  the file, so it is not reported as the file's error. Remove the loop or
+  set `attachments_blob_root`; later Pythons accept it.
 
 #### Cleaning up `other_key` stores by hand
 

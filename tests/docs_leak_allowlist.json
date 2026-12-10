@@ -3,7 +3,7 @@
   "entries": [
     {
       "path": "CHANGELOG.md",
-      "line": 1620,
+      "line": 1675,
       "rule": "tailnet_domain",
       "sha256_prefix": "34945e50e15c",
       "reason": "Release notes describing Tailscale MagicDNS domain redaction behavior"
@@ -402,7 +402,7 @@
     },
     {
       "path": "src/memfw/attachments/locations.py",
-      "line": 187,
+      "line": 245,
       "rule": "private_tmp",
       "sha256_prefix": "230c7dac38a9",
       "reason": "Docstring explaining macOS temp directory symlink resolution"

@@ -323,7 +323,7 @@ class Repository(
             raise IntegrityError("history_keep must be greater than zero")
         if "log_keep_recent" in raw and raw["log_keep_recent"] == 0:
             raise IntegrityError("log_keep_recent must be greater than zero")
-        # A list or mapping is unhashable: the membership test alone would raise TypeError.
+        # Check the type first: a list or a mapping cannot be looked up in a set.
         budget_mode = raw.get("budget_mode", "body")
         if not isinstance(budget_mode, str) or budget_mode not in {"body", "total"}:
             raise IntegrityError("budget_mode must be body or total")
