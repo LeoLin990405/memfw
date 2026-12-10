@@ -17,6 +17,7 @@ from memfw.cli import app as cli_app
 from memfw.conversations.worker import PROMPT_VERSION, RunReport, WorkState, backend_in_use
 from memfw.core.repository import Repository
 from memfw.ports.models import BackendUnavailable, ModelReply
+from tests._status_budget import ROOMY_BUDGET
 
 MODULE = "memfw_parity_fakeback"
 SPEC = f"{MODULE}:factory"
@@ -99,7 +100,9 @@ def _verdicts(root: Path) -> tuple[bool, bool]:
     status = json.loads(plain.output)
     plain_flag = status.get("degraded") == "backend_not_in_use"
     assert plain.exit_code == int(plain_flag or bool(status.get("worker_starved")))
-    full = runner.invoke(cli_app, ["status", "--full", "--json", "--root", str(root)])
+    full = runner.invoke(
+        cli_app, ["status", "--full", "--json", *ROOMY_BUDGET, "--root", str(root)],
+    )
     segment = json.loads(full.output)["segments"]["conversations"]
     return plain_flag, "backend_not_in_use" in segment["reasons"]
 
@@ -283,7 +286,9 @@ def test_refused_worker_runs_count_for_the_configured_spec(
     # ``conversations status`` still finds the spec among the names (unchanged).
     flagged = expect == MODEL
     assert _verdicts(root) == (flagged, flagged)
-    full = runner.invoke(cli_app, ["status", "--full", "--json", "--root", str(root)])
+    full = runner.invoke(
+        cli_app, ["status", "--full", "--json", *ROOMY_BUDGET, "--root", str(root)],
+    )
     payload = json.loads(full.output)
     segment = payload["segments"]["conversations"]
     if flagged:

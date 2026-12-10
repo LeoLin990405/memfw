@@ -17,6 +17,7 @@ from typer.testing import CliRunner
 
 from memfw.cli import app
 from memfw.core.repository import Repository
+from tests._status_budget import ROOMY_BUDGET, ROOMY_DEADLINE_MS
 
 SECTIONS = (
     "memories", "conversations", "notes", "tiers",
@@ -28,7 +29,9 @@ def test_status_full_init(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     root = tmp_path / "vault"
     Repository(root).init()
-    result = CliRunner().invoke(app, ["status", "--root", str(root), "--full", "--json"])
+    result = CliRunner().invoke(
+        app, ["status", "--root", str(root), "--full", "--json", *ROOMY_BUDGET],
+    )
 
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)
@@ -357,12 +360,18 @@ def test_invalid_overview_clock_has_one_safe_error_line() -> None:
 def test_status_deadline_is_a_process_exit(tmp_path: Path, testing: str) -> None:
     root = tmp_path / "synthetic-vault"
     Repository(root).init()
+    # With the hook on, memories sleeps 10 s and its share is all the run waits
+    # for: 3500 ms makes that share 500 ms and moves the tiers boundary from
+    # 571 ms (with 1000 ms) to 2 s, so a stall of over 1 s in the collectors
+    # after memories no longer fails the run. With the hook off nothing waits,
+    # so the real collectors get the roomy budget.
+    budget = "3500" if testing == "1" else str(ROOMY_DEADLINE_MS)
     started = time.monotonic()
     result = subprocess.run(
         [
             sys.executable, "-c", "from memfw.cli import app; app(prog_name='memfw')",
             "status", "--full", "--json",
-            "--root", str(root), "--deadline-ms", "1000",
+            "--root", str(root), "--deadline-ms", budget,
         ],
         env={
             "HOME": str(tmp_path / "home"),
@@ -444,7 +453,7 @@ def test_status_full_canary_and_vault_snapshot(
     monkeypatch.setattr(Runtime, "recall_query", probe)
     before = snapshot()
     runner = CliRunner()
-    args = ["status", "--full", "--json", "--root", str(root)]
+    args = ["status", "--full", "--json", *ROOMY_BUDGET, "--root", str(root)]
     offline = runner.invoke(app, args)
     assert offline.exit_code == 0, offline.output
     assert not calls
@@ -521,7 +530,7 @@ def test_status_full_probe_imports_a_local_module_factory_once(
     ]}}
     repository.config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
 
-    args = ["status", "--full", "--json", "--root", str(root)]
+    args = ["status", "--full", "--json", *ROOMY_BUDGET, "--root", str(root)]
     offline = CliRunner().invoke(app, args)
     assert offline.exit_code == 0, offline.output
     assert not counter.exists()

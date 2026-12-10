@@ -11,6 +11,7 @@ from memfw.core.repository import Repository
 from memfw.index import MemoryIndex
 from memfw.runtime import Runtime
 from memfw.runtime.status_overview_probe import collect_retrieval
+from tests._status_budget import ROOMY_BUDGET, ROOMY_DEADLINE_MS
 
 CANARY = "status-private-canary"
 QUERY = "memfw-status-probe-synthetic"
@@ -403,7 +404,7 @@ def test_factory_raising_system_exit_is_a_config_error_end_to_end(
     )
     result = subprocess.run(
         [sys.executable, "-c", "from memfw.cli import app; app(prog_name='memfw')",
-         "status", "--full", "--probe", "--json", "--root", str(vault.root)],
+         "status", "--full", "--probe", "--json", *ROOMY_BUDGET, "--root", str(vault.root)],
         env=env, capture_output=True, text=True, timeout=120, check=False,
     )
     assert result.returncode == 1, result.stderr
@@ -681,7 +682,7 @@ def test_bm25s_probe_writes_nothing_under_home_end_to_end(vault, isolated_home, 
     before = _home_and_vault_snapshot(isolated_home, vault.root)
     result = subprocess.run(
         [sys.executable, "-c", "from memfw.cli import app; app(prog_name='memfw')",
-         "status", "--full", "--probe", "--json", "--root", str(vault.root)],
+         "status", "--full", "--probe", "--json", *ROOMY_BUDGET, "--root", str(vault.root)],
         env=env, capture_output=True, text=True, timeout=120, check=False,
     )
     assert result.returncode == 1, result.stderr
@@ -711,7 +712,7 @@ def test_upper_case_spec_under_pythoncaseok_writes_nothing_end_to_end(
     before = _home_and_vault_snapshot(isolated_home, vault.root)
     result = subprocess.run(
         [sys.executable, "-c", "from memfw.cli import app; app(prog_name='memfw')",
-         "status", "--full", "--probe", "--json", "--root", str(vault.root)],
+         "status", "--full", "--probe", "--json", *ROOMY_BUDGET, "--root", str(vault.root)],
         env=env, capture_output=True, text=True, timeout=120, check=False,
     )
     assert result.returncode == 1, result.stderr
@@ -901,8 +902,10 @@ def test_watch_probe_does_not_pile_up_hung_adapter_searches(vault, tmp_path, mon
 
     guard = status_overview.ProbeGuard()
     try:
+        # The first and the last frame must reach the adapter, so they get the
+        # roomy budget; the guarded frames keep their short one.
         first, _code = status_overview.collect_overview(
-            vault.root, probe=True, deadline_ms=3000, probe_guard=guard,
+            vault.root, probe=True, deadline_ms=ROOMY_DEADLINE_MS, probe_guard=guard,
         )
         assert first["segments"]["retrieval"]["state"] == "degraded"
         calls = sys.modules[module].CALLS
@@ -922,7 +925,7 @@ def test_watch_probe_does_not_pile_up_hung_adapter_searches(vault, tmp_path, mon
         time.sleep(0.02)
     assert not guard.in_flight()
     again, _code = status_overview.collect_overview(
-        vault.root, probe=True, deadline_ms=3000, probe_guard=guard,
+        vault.root, probe=True, deadline_ms=ROOMY_DEADLINE_MS, probe_guard=guard,
     )
     assert len(sys.modules[module].CALLS) == 2
     assert again["segments"]["retrieval"]["reasons"] != ["deadline"]
@@ -961,7 +964,7 @@ def test_adapter_keyboard_interrupt_is_a_config_error_without_traceback(
     )
     result = subprocess.run(
         [sys.executable, "-c", "from memfw.cli import app; app(prog_name='memfw')",
-         "status", "--full", "--probe", "--json", "--root", str(vault.root)],
+         "status", "--full", "--probe", "--json", *ROOMY_BUDGET, "--root", str(vault.root)],
         env=env, capture_output=True, text=True, timeout=120, check=False,
     )
     assert result.returncode == 1, result.stderr

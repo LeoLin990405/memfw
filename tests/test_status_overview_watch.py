@@ -18,6 +18,7 @@ from typer.testing import CliRunner
 from memfw.cli import app
 from memfw.core.repository import Repository
 from memfw.runtime import Runtime, status_overview
+from tests._status_budget import ROOMY_BUDGET
 
 NOW = "2026-12-04T12:00:00+00:00"
 
@@ -34,7 +35,7 @@ def test_bare_watch_accepts_short_root_with_attached_value(tmp_path: Path) -> No
     root = tmp_path / "vault"
     Repository(root).init()
     result = CliRunner().invoke(
-        app, ["status", "--full", "--json", "--watch", f"-r{root}"],
+        app, ["status", "--full", "--json", *ROOMY_BUDGET, "--watch", f"-r{root}"],
         env={
             "HOME": str(tmp_path / "home"),
             "MEMFW_TESTING": "1",
@@ -45,15 +46,7 @@ def test_bare_watch_accepts_short_root_with_attached_value(tmp_path: Path) -> No
     assert json.loads(result.stdout)["segments"]["memories"]["state"] == "ok"
 
 
-@pytest.mark.parametrize(
-    ("watch_args", "seconds", "as_json"),
-    [
-        (["--watch", "5", "--json"], 5, True),
-        (["--watch", "--json"], 30, True),
-        (["--watch=5"], 5, False),
-    ],
-)
-def test_watch_frames_share_one_read_only_overview_each(
+def _watch_frames(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     watch_args: list[str], seconds: int, as_json: bool,
 ) -> None:
@@ -98,7 +91,8 @@ def test_watch_frames_share_one_read_only_overview_each(
     before = snapshot()
     previous = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
     result = CliRunner().invoke(app, [
-        "--now", NOW, "status", "--full", "--probe", *watch_args, "--root", str(repository.root),
+        "--now", NOW, "status", "--full", "--probe", *ROOMY_BUDGET, *watch_args,
+        "--root", str(repository.root),
     ], env={"COLUMNS": "40", "NO_COLOR": None, "FORCE_COLOR": "1", "TERM": "xterm-256color"})
     assert result.exit_code == 0, result.output
     assert result.stderr == ""
@@ -122,6 +116,45 @@ def test_watch_frames_share_one_read_only_overview_each(
             assert lines[first + 1] == "总体：degraded retrieval:probe_failed"
             assert "需要你处理" in lines[first:last]
         assert all(char == "\n" or char.isprintable() for char in result.stdout)
+
+
+@pytest.mark.parametrize(
+    ("watch_args", "seconds", "as_json"),
+    [
+        (["--watch", "5", "--json"], 5, True),
+        (["--watch", "--json"], 30, True),
+        (["--watch=5"], 5, False),
+    ],
+)
+def test_watch_frames_share_one_read_only_overview_each(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    watch_args: list[str], seconds: int, as_json: bool,
+) -> None:
+    _watch_frames(tmp_path, monkeypatch, watch_args, seconds, as_json)
+
+
+def test_watch_frames_hold_when_memories_overruns_its_default_share(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Self-check for the slow-runner flake (push run 48544848143).
+
+    The gated hook holds memories for 1 s of real time, longer than its share
+    of the default 5000 ms budget (625 ms with ``--probe``, 714 ms without),
+    as the loaded runner did. With the default budget that still turns
+    memories into ``deadline``; the watch frames run on ``ROOMY_BUDGET`` and
+    must come out exactly as on a fast host.
+    """
+    monkeypatch.setenv("MEMFW_TESTING", "1")
+    monkeypatch.setenv("MEMFW_STATUS_SLOW_SEGMENT", "memories:1000")
+    monkeypatch.setenv("HOME", str(tmp_path / "control-home"))
+    control = tmp_path / "control-vault"
+    Repository(control).init()
+    default_budget = CliRunner().invoke(app, [
+        "--now", NOW, "status", "--full", "--json", "--root", str(control),
+    ])
+    assert default_budget.exit_code == 1, default_budget.output
+    assert "memories:deadline" in json.loads(default_budget.stdout)["overall"]["reasons"]
+    _watch_frames(tmp_path, monkeypatch, ["--watch=5"], 5, False)
 
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])

@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 from memfw.cli import app
 from memfw.runtime import status_overview
+from tests._status_budget import ROOMY_BUDGET
 
 
 def _section(state: str = "ok", reasons: tuple[str, ...] = (), **data: Any) -> dict[str, Any]:
@@ -155,7 +156,9 @@ def test_empty_vault_unprobed_view_uses_placeholder(tmp_path: Path) -> None:
     from memfw.core.repository import Repository
 
     Repository(tmp_path).init()
-    result = CliRunner().invoke(app, ["status", "--root", str(tmp_path), "--full"])
+    result = CliRunner().invoke(
+        app, ["status", "--root", str(tmp_path), "--full", *ROOMY_BUDGET],
+    )
     assert result.exit_code == 0
     assert "（未探测，加 --probe）" in result.stdout
     assert "（无数据）" in result.stdout

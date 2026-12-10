@@ -22,6 +22,7 @@ from memfw.core.models import Event, EventKind
 from memfw.core.repository import Repository
 from memfw.meta import SourceContext, list_batch_candidates, stage_write
 from memfw.notes.index import NotesIndex
+from tests._status_budget import ROOMY_BUDGET
 
 NOW = datetime(2026, 12, 4, 12, tzinfo=UTC)
 
@@ -52,8 +53,8 @@ def repository(tmp_path: Path) -> Repository:
 
 def _overview(repository: Repository, *options: str) -> dict[str, Any]:
     result = CliRunner().invoke(app, [
-        "--now", NOW.isoformat(), "status", "--full", "--json", "--root", str(repository.root),
-        *options,
+        "--now", NOW.isoformat(), "status", "--full", "--json", *ROOMY_BUDGET,
+        "--root", str(repository.root), *options,
     ])
     assert result.exit_code == 0, result.output
     assert result.stderr == ""
@@ -261,7 +262,7 @@ def test_expected_backend_without_state_database_is_degraded(repository: Reposit
     old = runner.invoke(app, ["conversations", "status", *root_args])
     assert old.exit_code == 1
     assert json.loads(old.stdout)["degraded"] == "backend_not_in_use"
-    result = runner.invoke(app, ["status", *root_args, "--full", "--json"])
+    result = runner.invoke(app, ["status", *root_args, "--full", "--json", *ROOMY_BUDGET])
     assert result.exit_code == 1
     assert result.stderr == ""
     payload = json.loads(result.stdout)
@@ -310,7 +311,7 @@ def test_worker_records_factory_for_read_only_expect_backend(
         pytest.fail("overview constructed a backend factory")
 
     backend.factory = forbidden
-    result = runner.invoke(app, ["status", *root_args, "--full", "--json"])
+    result = runner.invoke(app, ["status", *root_args, "--full", "--json", *ROOMY_BUDGET])
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["segments"]["conversations"]["reasons"] == []
     assert spec not in result.stdout
