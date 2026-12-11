@@ -189,6 +189,10 @@ class _SnapshotChanged(Exception):
     """An input was replaced or modified while being read."""
 
 
+class SqliteSnapshotTimeoutError(sqlite3.OperationalError):
+    """Anchored snapshot subprocess exceeded caller timeout."""
+
+
 def _file_state(path: Path, dir_fd: int | None) -> os.stat_result | None:
     try:
         if dir_fd is None:
@@ -398,6 +402,7 @@ def open_sqlite_snapshot(
     *,
     dir_fd: int | None = None,
     expected_id: tuple[int, int] | None = None,
+    timeout: float = 5.0,
 ) -> tuple[sqlite3.Connection, os.stat_result]:
     """Open a private query-only snapshot and return the main file's stat.
 
@@ -408,6 +413,8 @@ def open_sqlite_snapshot(
     if dir_fd is None and expected_id is None:
         data, info = _snapshot_bytes(path)
     elif dir_fd is not None and expected_id is not None and path.name and path == Path(path.name):
+        if timeout <= 0:
+            raise SqliteSnapshotTimeoutError("private WAL snapshot timed out")
         try:
             child = subprocess.run(
                 [
@@ -426,8 +433,10 @@ def open_sqlite_snapshot(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 check=True,
-                timeout=5.0,
+                timeout=timeout,
             )
+        except subprocess.TimeoutExpired as exc:
+            raise SqliteSnapshotTimeoutError("private WAL snapshot timed out") from exc
         except (OSError, subprocess.SubprocessError) as exc:
             raise sqlite3.OperationalError("private WAL snapshot unavailable") from exc
         data = child.stdout

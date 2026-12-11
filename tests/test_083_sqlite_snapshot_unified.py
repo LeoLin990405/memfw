@@ -7,12 +7,19 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import time
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from memfw.core.repository import Repository
 from memfw.core.sqlite_snapshot import open_sqlite_snapshot
+from memfw.working.store import (
+    SqliteWorkingGraphStore,
+    WorkingTimeoutError,
+    working_store_path,
+)
 
 _WRITER = """\
 import sqlite3
@@ -200,3 +207,112 @@ def test_non_anchored_reads_0644_world_readable_db(tmp_path: Path) -> None:
     conn, _ = open_sqlite_snapshot(database)
     with closing(conn):
         assert conn.execute("SELECT value FROM row_values").fetchone()[0] == "committed"
+
+
+def _create_wal_working_store(tmp_path: Path) -> SqliteWorkingGraphStore:
+    vault = tmp_path / "vault"
+    home = tmp_path / "home"
+    vault.mkdir()
+    home.mkdir()
+    Repository(vault).init()
+    store_path = working_store_path(vault, home=home)
+    store = SqliteWorkingGraphStore(store_path, vault_root=vault, home=home)
+    store.update(
+        app="appx",
+        session_ref="s-1",
+        ops=[{"op": "add", "id": "n1", "type": "finding", "text": "synthetic wal node"}],
+    )
+    with closing(sqlite3.connect(store.path)) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        conn.commit()
+    return store
+
+
+def test_wg_anchored_snapshot_forwards_remaining_deadline_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M-8(c): WorkingStore._read_connection forwards remaining caller budget as timeout."""
+    store = _create_wal_working_store(tmp_path)
+    recorded_timeouts: list[float | None] = []
+    real_run = subprocess.run
+
+    def spy_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        timeout_arg = kwargs.get("timeout")
+        recorded_timeouts.append(float(timeout_arg) if isinstance(timeout_arg, (int, float)) else None)
+        return real_run(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("memfw.core.sqlite_snapshot.subprocess.run", spy_run)
+    result = store.read(app="appx", session_ref="s-1", deadline=time.monotonic() + 0.35)
+    assert len(result["nodes"]) == 1
+    assert len(recorded_timeouts) == 1
+    forwarded = recorded_timeouts[0]
+    assert forwarded is not None
+    assert 0.0 < forwarded <= 0.35
+
+
+def test_anchored_snapshot_nonpositive_timeout_does_not_spawn_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M-8(c): timeout <= 0 skips child process spawn and raises SqliteSnapshotTimeoutError."""
+    from memfw.core import sqlite_snapshot
+
+    store = _create_wal_working_store(tmp_path)
+    spawned = False
+
+    def fail_spawn(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("subprocess.run must not be called when budget is exhausted")
+
+    monkeypatch.setattr("memfw.core.sqlite_snapshot.subprocess.run", fail_spawn)
+    fd = os.open(store.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        st = os.stat(store.path, follow_symlinks=False)
+        timeout_exc = getattr(sqlite_snapshot, "SqliteSnapshotTimeoutError", sqlite3.OperationalError)
+        with pytest.raises(timeout_exc):
+            open_sqlite_snapshot(
+                Path(store.path.name),
+                dir_fd=fd,
+                expected_id=(st.st_dev, st.st_ino),
+                timeout=0.0,
+            )
+        assert spawned is False
+    finally:
+        os.close(fd)
+
+
+def test_wg_expired_deadline_does_not_spawn_snapshot_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M-8(c): already-expired deadline fails immediately with WorkingTimeoutError."""
+    store = _create_wal_working_store(tmp_path)
+    spawned = False
+
+    def fail_spawn(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("subprocess.run must not be called when deadline <= 0")
+
+    monkeypatch.setattr("memfw.core.sqlite_snapshot.subprocess.run", fail_spawn)
+    with pytest.raises(WorkingTimeoutError):
+        store.read(app="appx", session_ref="s-1", deadline=time.monotonic() - 1.0)
+    assert spawned is False
+
+
+def test_wg_anchored_snapshot_timeout_maps_to_working_timeout_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M-8(c): slow snapshot subprocess exceeding remaining budget raises WorkingTimeoutError."""
+    store = _create_wal_working_store(tmp_path)
+    real_run = subprocess.run
+
+    def slow_child_run(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        slow_cmd = [sys.executable, "-c", "import time; time.sleep(3.0)"]
+        return real_run(slow_cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("memfw.core.sqlite_snapshot.subprocess.run", slow_child_run)
+    t0 = time.monotonic()
+    with pytest.raises(WorkingTimeoutError):
+        store.read(app="appx", session_ref="s-1", deadline=t0 + 0.15)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0
