@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import shutil
 from collections.abc import Callable, Iterator
@@ -16,7 +17,10 @@ from typing import Any, Concatenate, ParamSpec, TypeVar, cast
 from ..core.context import RepositoryHost
 from ..core.errors import IntegrityError
 from ..core.models import EventKind, Tier
+from ..core.ops_config import attachment_projection_cache_root
 from ..core.vault_yaml import MAX_VAULT_YAML_BYTES, VaultYamlReadError, read_vault_yaml_bytes
+
+_LOG = logging.getLogger(__name__)
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -283,6 +287,20 @@ class TransactionMixin:
                             segment.unlink()
                             cleaned.append(segment.relative_to(self.root).as_posix())
             self._reconcile_proposal_objects(self.events())
+            # No import of attachments here: that edge cycles the two packages.
+            # The attachment mixin supplies the retry; a host without it no-ops.
+            # Finished private indexes only. A .live file and the shared index stay.
+            # None means an attachment projection cannot legally exist, so there
+            # is no cleanup target. An explicit cache inside the vault raises.
+            retry_private = cast(
+                Callable[[], None] | None,
+                getattr(self, "_retry_finished_private_indexes", None),
+            )
+            if (
+                retry_private is not None
+                and attachment_projection_cache_root(self.root) is not None
+            ):
+                retry_private()
             return cleaned
         try:
             manifest = json.loads(self.pending_path.read_text(encoding="utf-8"))
@@ -357,6 +375,21 @@ class TransactionMixin:
                         self.index_path.unlink(missing_ok=True)
                         Path(f"{self.index_path}-wal").unlink(missing_ok=True)
                         Path(f"{self.index_path}-shm").unlink(missing_ok=True)
+                    if manifest.get("operation") == "delete" or any(
+                        event.kind == EventKind.DELETE and event.memory_id == memory_id
+                        for event in event_list
+                    ):
+                        # A DELETE is committed (directly, or inside an approved
+                        # proposal or another operation) but the interrupted run
+                        # may not have reached the derived-store cascade; replay
+                        # it (idempotent; each step fails on its own, never here).
+                        from .cascade import cascade_delete, note_failure
+
+                        try:
+                            cascade_delete(self.root, memory_id)
+                        except Exception:
+                            _LOG.debug("delete cascade replay for %s failed", memory_id)
+                            note_failure("cascade")
                     continue
                 if self._has_version(memory_id, digest):
                     raw = self._read_version(memory_id, digest)
@@ -435,7 +468,6 @@ class TransactionMixin:
                 temporary_candidates.extend(self.archives_dir.glob("*.tar.zst.tmp"))
             for candidate in temporary_candidates:
                 candidate.unlink(missing_ok=True)
-            self.pending_path.unlink(missing_ok=True)
             if self.recover_log_compaction():
                 changed.append("events.jsonl")
             if manifest.get("operation") in {
@@ -452,6 +484,9 @@ class TransactionMixin:
                 changed.extend(cast(Any, self)._reconcile_proxy_records(event_list))
             if manifest.get("operation") in {"delete", "fsck"}:
                 self.validate_knowledge_cards()
+            # Keep the manifest until every reconcile above has returned.
+            # Unlinking it first drops the attachment retry when a later step crashes.
+            self.pending_path.unlink(missing_ok=True)
             return changed
         finally:
             self._recovering = False

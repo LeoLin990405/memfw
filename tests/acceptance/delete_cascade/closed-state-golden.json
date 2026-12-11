@@ -1,0 +1,39 @@
+{
+  "bm25s_unchanged": true,
+  "candidate_bytes_unchanged": true,
+  "catalog_unchanged": true,
+  "derived_dir_exists": false,
+  "related_unchanged": true,
+  "steps": [
+    {
+      "err": "",
+      "out": "{\n  \"edges\": 4,\n  \"related_db\": \"<ROOT>/vault/.memfw-related.sqlite\",\n  \"semantic_edges\": 0\n}",
+      "rc": 0,
+      "step": "memory-related-build"
+    },
+    {
+      "err": "",
+      "out": "{\n  \"authority_head\": \"<MASKED>\",\n  \"database\": \"<ROOT>/vault/catalog.sqlite3\",\n  \"elapsed_seconds\": \"<MASKED>\",\n  \"generation\": 2,\n  \"inserted\": 0,\n  \"links\": 0,\n  \"objects\": 2\n}",
+      "rc": 0,
+      "step": "catalog-build"
+    },
+    {
+      "err": "",
+      "out": "Deleted m-target0000001; rollback is unavailable\n",
+      "rc": 0,
+      "step": "delete"
+    },
+    {
+      "err": "",
+      "out": "{\n  \"candidates\": [\n    {\n      \"applied_memory_id\": null,\n      \"body\": \"A staged note whose related list names the target.\",\n      \"candidate_id\": \"<VOLATILE>\",\n      \"content_hash\": \"<VOLATILE>\",\n      \"created_at\": \"<VOLATILE>\",\n      \"path\": \"<VOLATILE>\",\n      \"privacy\": \"public\",\n      \"proposal_id\": \"<VOLATILE>\",\n      \"recorded_at\": \"<VOLATILE>\",\n      \"related\": [\n        \"m-target0000001\"\n      ],\n      \"source\": \"candidate\",\n      \"status\": \"pending\",\n      \"suggestions\": [\n        {\n          \"kind\": \"extends\",\n          \"memory_id\": \"m-control0000002\",\n          \"score\": 0.0164,\n          \"title\": \"Synthetic control note\"\n        },\n        {\n          \"kind\": \"extends\",\n          \"memory_id\": \"m-target0000001\",\n          \"score\": 0.0161,\n          \"title\": \"Synthetic target note\"\n        }\n      ],\n      \"tags\": [],\n      \"tenant\": \"\",\n      \"title\": \"Synthetic referencing candidate\"\n    }\n  ],\n  \"skipped\": []\n}",
+      "rc": 0,
+      "step": "candidates"
+    },
+    {
+      "err": "",
+      "out": "{\n  \"checks\": [\n    {\n      \"present\": false,\n      \"residue\": false,\n      \"retained\": false,\n      \"rows\": {},\n      \"store\": \"index\"\n    },\n    {\n      \"present\": true,\n      \"remedy\": \"memfw memory-related-build\",\n      \"residue\": true,\n      \"retained\": false,\n      \"rows\": {\n        \"related_edges\": 4,\n        \"related_items\": 1\n      },\n      \"store\": \"related\"\n    },\n    {\n      \"present\": false,\n      \"residue\": false,\n      \"retained\": false,\n      \"rows\": {},\n      \"store\": \"corroboration\"\n    },\n    {\n      \"present\": false,\n      \"residue\": false,\n      \"retained\": false,\n      \"rows\": {},\n      \"store\": \"usage\"\n    },\n    {\n      \"present\": true,\n      \"remedy\": \"memfw catalog build\",\n      \"residue\": true,\n      \"retained\": false,\n      \"rows\": {\n        \"links\": 0,\n        \"objects\": 1,\n        \"tombstones\": 0\n      },\n      \"store\": \"catalog\"\n    },\n    {\n      \"present\": true,\n      \"remedy\": \"rebuild the bm25s projection\",\n      \"residue\": true,\n      \"retained\": false,\n      \"rows\": {\n        \"memory_id\": 1\n      },\n      \"store\": \"bm25s\"\n    },\n    {\n      \"present\": true,\n      \"residue\": false,\n      \"retained\": false,\n      \"rows\": {\n        \"history\": 0\n      },\n      \"store\": \"vault\"\n    }\n  ],\n  \"clean\": false,\n  \"memory_id\": \"m-target0000001\",\n  \"residue\": [\n    \"related\",\n    \"catalog\",\n    \"bm25s\"\n  ],\n  \"state\": \"deleted\"\n}",
+      "rc": 1,
+      "step": "forget-residue"
+    }
+  ]
+}

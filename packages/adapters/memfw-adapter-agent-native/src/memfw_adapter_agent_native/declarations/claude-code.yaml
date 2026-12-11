@@ -1,0 +1,17 @@
+schema: memfw-agent-capabilities/1
+agent: claude-code
+verified: false
+verify_note: 本机版本待 L0 核对，包括压缩前、结束事件和会话标识。
+source: "ADR-engine-03 官方文档调研 (2026-11-26), https://code.claude.com/docs/en/hooks"
+level: L3
+capabilities:
+  instruction_files: {supported: true, files: [CLAUDE.md]}
+  subagents: {supported: true}
+  hooks:
+    supported: true
+    config_format: claude-code
+    events:
+      session_start: {name: SessionStart, stdout_injects_context: true}
+      pre_compact: {name: PreCompact, stdout_injects_context: unknown}
+      session_end: {name: SessionEnd, stdout_injects_context: unknown}
+  skills: {supported: true, dirs: [".claude/skills/", "~/.claude/skills/"], format: SKILL.md}

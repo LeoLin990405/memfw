@@ -119,7 +119,7 @@ def _stdio_search(
     assert b"config_too_large" not in result.stdout
     assert b"config_unreadable" not in result.stdout
     responses = {row["id"]: row for row in map(json.loads, result.stdout.splitlines())}
-    assert responses[0]["result"]["serverInfo"]["version"] == "0.8.1"
+    assert responses[0]["result"]["serverInfo"]["version"] == "0.8.2"
     listed = {tool["name"] for tool in responses[2]["result"]["tools"]}
     assert "memory_search" in listed
     assert ("notes_search" in listed) is (selection in {"on", "yaml"})

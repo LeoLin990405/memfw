@@ -103,12 +103,12 @@ CI 的 `standalone-wheels` 任务会构建两者，装进一个没有 memfw 的�
 
 ## DeepSeek 打标签适配器
 
-`packages/adapters/memfw-adapter-deepseek`（wheel 名 `memfw_adapter_deepseek`，版本 0.1.2）只用标准库实现了 `ModelBackend` 端口。它给会话 worker 提供 `conv-v2` 格式的输出：每个分块和每个会话一段摘要，外加标签（项目、任务类型、组件、意图、结果）；它不抽取事实或论断。它**默认关闭**：只有 `vault.yaml` 里设置了 `conversations: {backend: "memfw_adapter_deepseek:factory", cloud: true}`，并且提供了 `DEEPSEEK_API_KEY`，worker 才会用它；每一轮都有 token 和费用上限。密钥只会发往服务商的 API 地址。memfw 本身从不导入这个适配器；它单独构建成 wheel（`uv build --wheel --package memfw-adapter-deepseek`），没有发布到 PyPI。见 [`conversations-share.md`](conversations-share.md#deepseek-tagging-adapter)。
+`packages/adapters/memfw-adapter-deepseek`（wheel 名 `memfw_adapter_deepseek`，版本 0.1.5）只用标准库实现了 `ModelBackend` 端口。它给会话 worker 提供 `conv-v2` 格式的输出：每个分块和每个会话一段摘要，外加标签（项目、任务类型、组件、意图、结果）；它不抽取事实或论断。它**默认关闭**：只有 `vault.yaml` 里设置了 `conversations: {backend: "memfw_adapter_deepseek:factory", cloud: true}`，并且提供了 `DEEPSEEK_API_KEY`，worker 才会用它；每一轮都有 token 和费用上限。密钥只会发往服务商的 API 地址。memfw 本身从不导入这个适配器；它单独构建成 wheel（`uv build --wheel --package memfw-adapter-deepseek`），没有发布到 PyPI。见 [`conversations-share.md`](conversations-share.md#deepseek-tagging-adapter)。
 
 
 ## bm25s 召回适配器
 
-`packages/adapters/memfw-adapter-bm25s`（wheel 名 `memfw_adapter_bm25s`，版本 0.1.2）是一个进程内的 `RecallProvider`：用 bm25s 0.3.16（MIT）给记忆排序，中文用 jieba 切词。它**默认关闭**：只有 `vault.yaml` 的 `runtime.recall.adapters` 里写了 `memfw_adapter_bm25s:factory`，MCP `memory_search` 的 `mode=two_stage` 才会用它。它只索引隐私级别在 `clearance` 里的记忆（默认 `public,shared`），索引放在 vault 之外的私有目录（`~/.local/share/memfw/adapters/bm25s/`）。memfw 本身从不导入它。见 [`adapter-bm25s.md`](adapter-bm25s.md)。
+`packages/adapters/memfw-adapter-bm25s`（wheel 名 `memfw_adapter_bm25s`，版本 0.1.3）是一个进程内的 `RecallProvider`：用 bm25s 0.3.16（MIT）给记忆排序，中文用 jieba 切词。它**默认关闭**：只有 `vault.yaml` 的 `runtime.recall.adapters` 里写了 `memfw_adapter_bm25s:factory`，MCP `memory_search` 的 `mode=two_stage` 才会用它。它只索引隐私级别在 `clearance` 里的记忆（默认 `public,shared`），索引放在 vault 之外的私有目录（`~/.local/share/memfw/adapters/bm25s/`）。memfw 本身从不导入它。见 [`adapter-bm25s.md`](adapter-bm25s.md)。
 
 ## Qdrant 召回适配器
 
@@ -214,10 +214,25 @@ memfw notes related-build --notes-db /tmp/notes.sqlite --related-db /tmp/related
 memfw notes related "Week 02/...md" --related-db /tmp/related.sqlite
 memfw memory-related-build --root ./vault --related-db /tmp/related.sqlite
 memfw memory-related memory-id --related-db /tmp/related.sqlite
+# 设了 clearance 时，记忆本身和每个关联条目都按 vault 判定
+MEMFW_MCP_CLEARANCE=public,shared \
+  memfw memory-related memory-id --root ./vault --related-db /tmp/related.sqlite
 
 memfw notes related-sections-build --notes-db /tmp/notes.sqlite \
   --related-db /tmp/related.sqlite --max-sections 2000
 ```
+
+设了 `MEMFW_MCP_CLEARANCE` 时，`memfw memory-related` 按 `--root`（默认 `.`）处的
+vault，用与 MCP `memory_related` 相同的规则（tenant、允许的来源、clearance）判定：
+clearance 不允许的关联条目不输出；记忆本身被扣下时输出 `error: Memory not found: <id>`
+（vault 不可能有的 id 也一样，但按 `'<id>'` 转义回显，stderr 保持一行），退出码 2；其他 tenant 或调用方不能读的来源的记忆输出
+`error: memory is not visible in this tenant`。vault 打不开、`vault.yaml` 无效、或 CLI
+拒绝的运行时设置（如错误的 `MEMFW_RECALL_FTS_TERM_FALLBACK`）时输出
+`error: vault_unavailable`；派生库读不出、或有行无法判定/输出时输出
+`error: related_unavailable`；都是退出码 2，不带路径和 traceback。回滚开关：
+`vault.yaml` 写 `privacy: {related_clearance: false}`（值必须被 YAML 解析成布尔，`no`/`off` 也算；写成 `"false"`、`0`、`null` 等其他值时输出 `error: config_error`；先于运行时设置读取，
+所以那些设置挡不住它；`vault.yaml` 本身无效时仍是 `vault_unavailable`），回到不过滤的原输出。
+未设 clearance 时输出不变。与 MCP 在 limit/预取上的边界见 `docs/cli-mcp-parity.md`。
 
 section/条目边带有 tenant/scope 过滤器。可用 `memfw.related_annotation.generate_pairs` 生成 100 对人工标注 CSV，并在填写标签后用 `calibrate` 校准。
 

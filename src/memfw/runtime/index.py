@@ -11,14 +11,60 @@ from memfw.core.repository import Repository
 from memfw.index import MemoryIndex
 
 
-def _indexed_ids(path: Path) -> set[str] | None:
+def _has_active_sqlite_sidecar(path: Path) -> bool:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _indexed_ids(path: Path, *, strict_readonly: bool = False) -> set[str] | None:
     """Memory ids in the index, or None when it cannot be read."""
 
+    if strict_readonly:
+        if path.is_symlink() or not path.is_file() or _has_active_sqlite_sidecar(path):
+            return None
+        uri = f"{path.resolve().as_uri()}?mode=ro&immutable=1"
+    else:
+        if not path.is_file():
+            return None
+        uri = f"{path.resolve().as_uri()}?mode=ro"
     try:
-        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.execute("PRAGMA query_only = ON")
             return {str(row[0]) for row in db.execute("SELECT id FROM memory_rows")}
     except (OSError, sqlite3.Error):
         return None
+
+
+def is_search_index_fresh(repository: Repository, *, strict_readonly: bool = False) -> bool:
+    """Return True when the disposable search index exists and matches memories/."""
+
+    path = repository.index_path
+    if strict_readonly:
+        if path.is_symlink() or not path.is_file() or _has_active_sqlite_sidecar(path):
+            return False
+    elif not path.is_file():
+        return False
+    if not MemoryIndex(path).schema_is_current(strict_readonly=strict_readonly):
+        return False
+    if repository.memories_dir.is_dir():
+        indexed_at = path.stat().st_mtime
+        stems: set[str] = set()
+        with os.scandir(repository.memories_dir) as entries:
+            for item in entries:
+                if not item.name.endswith(".md"):
+                    continue
+                stems.add(item.name[: -len(".md")])
+                if item.stat(follow_symlinks=False).st_mtime > indexed_at:
+                    return False
+        if repository.memories_dir.stat().st_mtime > indexed_at:
+            return _indexed_ids(path, strict_readonly=strict_readonly) == stems
+    return True
 
 
 def ensure_search_index(repository: Repository, *, initialize_vault: bool = True) -> None:
@@ -35,22 +81,7 @@ def ensure_search_index(repository: Repository, *, initialize_vault: bool = True
     triggers one rebuild per directory change, never one per search.
     """
 
-    path = repository.index_path
-    stale = not path.is_file() or not MemoryIndex(path).schema_is_current()
-    if not stale and repository.memories_dir.is_dir():
-        indexed_at = path.stat().st_mtime
-        stems: set[str] = set()
-        with os.scandir(repository.memories_dir) as entries:
-            for item in entries:
-                if not item.name.endswith(".md"):
-                    continue
-                stems.add(item.name[: -len(".md")])
-                if item.stat(follow_symlinks=False).st_mtime > indexed_at:
-                    stale = True
-                    break
-        if not stale and repository.memories_dir.stat().st_mtime > indexed_at:
-            stale = _indexed_ids(path) != stems
-    if stale:
+    if not is_search_index_fresh(repository):
         if initialize_vault:
             repository.init()
         else:
@@ -60,7 +91,7 @@ def ensure_search_index(repository: Repository, *, initialize_vault: bool = True
             with repository._locked():
                 repository.ensure_legacy_search_layout()
                 repository.events()
-        MemoryIndex(path).rebuild(repository)
+        MemoryIndex(repository.index_path).rebuild(repository)
 
 
-__all__ = ["ensure_search_index"]
+__all__ = ["ensure_search_index", "is_search_index_fresh"]

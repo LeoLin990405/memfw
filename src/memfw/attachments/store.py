@@ -50,6 +50,7 @@ from .locations import (
     Location,
     LocationError,
     configured_roots,
+    expand_configured_path,
     location_for_path,
     looks_like_location,
     open_location,
@@ -119,7 +120,10 @@ def validate_attachment_config(raw: dict[str, Any], *, vault: Path | None = None
         value = raw.get(key)
         if key in raw and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
             raise IntegrityError(f"{key} must be a positive integer")
-    validate_roots_config(raw, vault=vault, blob_root=_blob_root(raw))
+    blob_root = _expanded_blob_root(raw)
+    if blob_root is None:
+        raise IntegrityError(f"{BLOB_ROOT_KEY} must be an absolute or ~-prefixed path")
+    validate_roots_config(raw, vault=vault, blob_root=blob_root)
 
 
 def _config_int(config: dict[str, Any], key: str, default: int) -> int:
@@ -132,6 +136,18 @@ def _blob_root(config: dict[str, Any]) -> Path:
     if isinstance(configured, str) and configured.strip():
         return Path(configured).expanduser()
     return Path.home() / DEFAULT_BLOB_ROOT
+
+
+def _expanded_blob_root(config: dict[str, Any]) -> Path | None:
+    """``_blob_root(config)``; ``None`` when the configured root itself cannot be expanded.
+
+    Without the key the default root is under the home directory: a host
+    without one raises, which is not the file's error.
+    """
+
+    if BLOB_ROOT_KEY not in config:
+        return _blob_root(config)
+    return expand_configured_path(Path(config[BLOB_ROOT_KEY]))
 
 
 @dataclass(frozen=True)
@@ -832,6 +848,24 @@ class AttachmentStoreMixin:
             for problem in problems
         ]
 
+    def _retry_finished_private_indexes(self: RepositoryHost) -> None:
+        """Delete private indexes whose request has finished.
+
+        The shared index is not in that set. A private index with a live
+        lease is left alone. ``recover_pending`` calls this by name so the
+        storage layer does not import attachments.
+        """
+
+        from memfw.core.ops_config import attachment_projection_cache_root
+
+        from .proxies import proxy_index_file, retry_abandoned_private_indexes
+
+        # No legal projection: nothing to clean, and no walk inside the vault.
+        # An explicit cache inside the vault still raises PathInsideVaultError.
+        if attachment_projection_cache_root(self.root) is None:
+            return
+        retry_abandoned_private_indexes(proxy_index_file(self.root))
+
     def _reconcile_attachment_records(self: RepositoryHost, events: list[Event]) -> list[str]:
         """Recovery after an interrupted attachment write.
 
@@ -844,6 +878,11 @@ class AttachmentStoreMixin:
 
         directory = _attachments_dir(self)
         removed: list[str] = []
+        # A purge drops proxy files after the index. If that index delete
+        # failed, the files may already be gone and the loop below will not
+        # run again. Finished private indexes are still owed; a rebuilt shared
+        # index and a live private file stay.
+        self._retry_finished_private_indexes()
         if not directory.is_dir():
             return removed
         states = attachment_states(events)

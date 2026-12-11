@@ -565,8 +565,10 @@ def test_r4_cli_backend_applies_options_and_enforces_security_gates(
                 "options": {
                     "model": "deepseek-reasoner",
                     "base_url": fake.url,
-                    "price_in_per_mtok": 5000.0,
-                    "price_out_per_mtok": 5000.0,
+                    # Above 1000 is bad_option at load. 1000 still makes the
+                    # $0.01 cap refuse the reservation before any request.
+                    "price_in_per_mtok": 1000.0,
+                    "price_out_per_mtok": 1000.0,
                     "max_run_cost_usd": 0.01,
                 },
             },

@@ -184,6 +184,8 @@ def _measure_warm_search(root: Path) -> dict[str, Any]:
     return {"scores": scores, "medians": medians}
 
 
+# 50 ms median threshold; the G3 r3 re-audit saw it fail at load1 >= 25 on the baseline too.
+@pytest.mark.load_sensitive
 def test_warm_short_cjk_503_row_audit(tmp_path: Path) -> None:
     repo = Repository(tmp_path / "vault")
     repo.init()

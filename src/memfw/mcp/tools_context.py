@@ -20,7 +20,7 @@ from memfw.mcp.schema import (
     CURRENT_RESOURCE_POLICY,
     RESOURCE_POLICIES,
     RESOURCES,
-    memory_context_tool_with_current,
+    memory_context_tool_extended,
 )
 from memfw.runtime.usage import RuntimeOptions
 from memfw.runtime.vault_yaml import VaultYamlSnapshot
@@ -41,6 +41,10 @@ class ContextTools(GatewayBase):
         policy: str | None = "compat_fts",
         slots: Any = None,
         if_version: Any = None,
+        slot_budgets: Any = None,
+        phase: Any = None,
+        query: Any = None,
+        session_ref: Any = None,
         vault_yaml: VaultYamlSnapshot | None = None,
     ) -> dict[str, Any]:
         """``memory_context``. v1 (default): the original payload, unchanged.
@@ -54,46 +58,57 @@ class ContextTools(GatewayBase):
         same the reply is the pack's header with ``unchanged: true`` and no
         slots, otherwise the full pack with ``unchanged: false``. Without
         ``if_version`` the reply has no ``unchanged`` key.
-        """
 
-        version, policy_name = self.runtime.context_request(v, policy)
+        ADR-engine-02 (``runtime.context.extended``): ``phase="closing"`` gives the
+        advisory ``writeback``; ``slot_budgets``, ``phase``, ``query`` and
+        ``session_ref`` are ignored without error while ``extended`` is off.
+        ``vault_yaml`` is the request's snapshot (0.8.1 fix A), read once.
+        """
 
         @cache
         def request_snapshot() -> VaultYamlSnapshot:
             return self.runtime.vault_yaml_snapshot() if vault_yaml is None else vault_yaml
 
-        names = self.runtime.context_slots_request(version, slots, read_snapshot=request_snapshot)
-        expected = self.runtime.context_if_version_request(version, if_version)
-        caller_app = self._effective_caller_app()
-        snapshot = request_snapshot()
-        repository = self.runtime.open_repository(vault_yaml=snapshot)
-        if version == 1:
-            return self.runtime.context_v1(
-                repository, limit_tokens=limit_tokens, vault_yaml=snapshot,
+        options = self.runtime.options(vault_yaml=request_snapshot())
+        if not options.context_extended and not options.working_enabled:
+            # Closed state (extended and the working graph both off): v0.8.0/
+            # 0.8.1 report an argument error before the caller identity check
+            # (a reserved, unpinned fleet client sees the same error text as
+            # before). The Runtime validates again; the result is the same.
+            # With the working graph on, its own unpinned/reserved rules apply.
+            version, _ = self.runtime.context_request(v, policy)
+            self.runtime.context_slots_request(version, slots, read_snapshot=request_snapshot)
+            self.runtime.context_if_version_request(version, if_version)
+        working_app_unpinned = self._is_fleet_app_unpinned()
+        anonymous_working = (
+            working_app_unpinned
+            and getattr(self, "_operator_init_rejected", False)
+            and self.runtime.allows_anonymous_working_context(
+                v=v,
+                policy=policy,
+                slots=slots,
+                if_version=if_version,
+                slot_budgets=slot_budgets,
+                phase=phase,
+                query=query,
+                session_ref=session_ref,
             )
-        pack = self.runtime.context_pack(
-            repository,
-            policy_name=policy_name,
-            limit_tokens=int(limit_tokens),
-            slots=names,
-            app=caller_app,
-            vault_yaml=snapshot,
         )
-        if expected is not None and pack.pack_version == expected:
-            return {
-                "v": 2,
-                "limit_tokens": limit_tokens,
-                "pack_version": pack.pack_version,
-                "policy": pack.policy,
-                "generated_at": pack.generated_at.isoformat(),
-                "unchanged": True,
-            }
-        payload = {"v": 2, "limit_tokens": limit_tokens, **pack.as_dict()}
-        if expected is not None:
-            payload["unchanged"] = False
-        # From the slots' own degraded codes; the pack is unchanged.
-        payload["retrieval_health"] = self.runtime.context_health(payload)
-        return payload
+        caller_app = "" if anonymous_working else self._effective_caller_app()
+        return self.runtime.memory_context(
+            limit_tokens,
+            v=v,
+            policy=policy,
+            slots=slots,
+            if_version=if_version,
+            slot_budgets=slot_budgets,
+            phase=phase,
+            query=query,
+            session_ref=session_ref,
+            app=caller_app,
+            working_app_unpinned=working_app_unpinned,
+            vault_yaml=request_snapshot(),
+        )
 
     def context_current_enabled(self) -> bool:
         """The ``current`` slot exists (U6; the Runtime decides, default off)."""
@@ -101,13 +116,19 @@ class ContextTools(GatewayBase):
         return self.runtime.context_current_enabled()
 
     def _tools_with_options(self, options: RuntimeOptions) -> list[dict[str, Any]]:
-        """``tools/list``: unchanged unless ``current`` is enabled, which adds it to ``slots``."""
+        """``tools/list``: unchanged unless optional slots or ``extended`` are enabled."""
 
         tools: list[dict[str, Any]] = super()._tools_with_options(options)  # type: ignore[misc]
-        if not options.context_current:
+        slot_names = self.runtime.context_slot_names_for(options)
+        extended = options.context_extended
+        if slot_names == CONTEXT_SLOTS and not extended:
             return tools
         return [
-            memory_context_tool_with_current(tool) if tool["name"] == "memory_context" else tool
+            (
+                memory_context_tool_extended(tool, slot_names=slot_names, extended=extended)
+                if tool["name"] == "memory_context"
+                else tool
+            )
             for tool in tools
         ]
 

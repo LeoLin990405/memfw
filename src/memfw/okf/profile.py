@@ -23,6 +23,77 @@ from yaml.events import AliasEvent
 from yaml.nodes import Node
 
 OKF_V03_VERSION = "0.3"
+
+
+@dataclass(frozen=True, slots=True)
+class OkfDeclaration:
+    """A declared OKF version, kept as a kind plus a token.
+
+    Validity (is this 0.3?) is separate from agreement. A number agrees with
+    the text of that same number, and only the number 0.3 is version 0.3.
+    Booleans never share a token with a string the bundle can write.
+    """
+
+    kind: str
+    token: str
+
+
+def parse_okf_declaration(value: object) -> OkfDeclaration:
+    if isinstance(value, str):
+        text = value.strip()
+        return OkfDeclaration("text", text) if text else OkfDeclaration("absent", "")
+    if isinstance(value, bool):
+        return OkfDeclaration("bool", "true" if value else "false")
+    if isinstance(value, float) and value == value and str(value) == OKF_V03_VERSION:
+        return OkfDeclaration("number", OKF_V03_VERSION)
+    if isinstance(value, int):
+        return OkfDeclaration("number", str(value))
+    if isinstance(value, float):
+        if value != value:
+            token = "nan"
+        elif value == float("inf"):
+            token = "inf"
+        elif value == float("-inf"):
+            token = "-inf"
+        else:
+            token = str(value)
+        return OkfDeclaration("number", token)
+    if value is None:
+        return OkfDeclaration("absent", "")
+    return OkfDeclaration("other", type(value).__name__)
+
+
+def declaration_is_v03(declaration: OkfDeclaration) -> bool:
+    return declaration.kind in {"text", "number"} and declaration.token == OKF_V03_VERSION
+
+
+def declarations_agree(left: OkfDeclaration, right: OkfDeclaration) -> bool:
+    if left.kind == "absent" or right.kind == "absent":
+        return left.kind == right.kind
+    if declaration_is_v03(left) and declaration_is_v03(right):
+        return True
+    if {left.kind, right.kind} == {"number", "text"}:
+        return left.token == right.token
+    return left.kind == right.kind and left.token == right.token
+
+
+def declared_okf_version(value: object) -> str | None:
+    """One version token for callers that only need the declared text.
+
+    A missing or blank value is undeclared. Unquoted YAML 0.3 is the string
+    "0.3". Agreement between two declarations uses :func:`declarations_agree`.
+    """
+
+    declaration = parse_okf_declaration(value)
+    if declaration.kind == "absent":
+        return None
+    if declaration.kind == "bool":
+        return f"bool:{declaration.token}"
+    if declaration.kind == "other":
+        return f"other:{declaration.token}"
+    return declaration.token
+
+
 OKF_SPEC_COMMIT = "527e81aff55992be21507e97004286789126f88c"
 MAX_BUNDLE_ENTRIES = 10_000
 MAX_BUNDLE_FILE_BYTES = 2 * 1024 * 1024
@@ -247,12 +318,15 @@ def check_bundle_index(data: bytes | None, manifest_version: object = None) -> B
             front, _, _ = parse_frontmatter(data.decode("utf-8"))
     except UnicodeDecodeError:
         pass
-    index_version = front.get("okf_version") if front is not None else None
-    manifest_v03 = str(manifest_version) == OKF_V03_VERSION
-    index_v03 = str(index_version) == OKF_V03_VERSION
+    raw_index = front.get("okf_version") if front is not None else None
+    index_declaration = parse_okf_declaration(raw_index)
+    manifest_declaration = parse_okf_declaration(manifest_version)
+    manifest_v03 = declaration_is_v03(manifest_declaration)
+    index_v03 = declaration_is_v03(index_declaration)
     mismatch = (
-        manifest_version is not None and index_version is not None
-        and str(manifest_version) != str(index_version)
+        index_declaration.kind != "absent"
+        and manifest_declaration.kind != "absent"
+        and not declarations_agree(index_declaration, manifest_declaration)
     )
     issues: list[str] = []
     if mismatch:
@@ -269,7 +343,9 @@ def check_bundle_index(data: bytes | None, manifest_version: object = None) -> B
             f"okf_index_field:{key}" for key in fields
             if not isinstance(front.get(key), str) or not front[key].strip()
         )
-    elif str(index_version) != "0.2":
+    elif not (
+        index_declaration.kind == "text" and index_declaration.token == "0.2"
+    ):
         issues.append("okf_index_field:okf_version")
     return BundleIndexCheck(issues, manifest_v03 or index_v03 or mismatch)
 
@@ -801,6 +877,11 @@ __all__ = [
     "WikilinkStats",
     "canonical_compare_value",
     "convert_wikilinks",
+    "OkfDeclaration",
+    "declaration_is_v03",
+    "declarations_agree",
+    "declared_okf_version",
+    "parse_okf_declaration",
     "has_wikilinks_only",
     "is_absent",
     "is_valid_date_or_offset_datetime",

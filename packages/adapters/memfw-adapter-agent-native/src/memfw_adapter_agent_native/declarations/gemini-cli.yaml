@@ -1,0 +1,17 @@
+schema: memfw-agent-capabilities/1
+agent: gemini-cli
+verified: false
+verify_note: 本机版本待 L0 核对，SessionStart 注入需要 JSON 输出，当前命令只输出纯文本。
+source: "ADR-engine-03 官方文档调研 (2026-11-26), https://geminicli.com/docs/hooks/reference/"
+level: L3
+capabilities:
+  instruction_files: {supported: true, files: [GEMINI.md]}
+  subagents: {supported: unknown}
+  hooks:
+    supported: true
+    config_format: gemini-cli
+    events:
+      session_start: {name: SessionStart, stdout_injects_context: true}
+      pre_compact: {name: null, stdout_injects_context: unknown}
+      session_end: {name: SessionEnd, stdout_injects_context: unknown}
+  skills: {supported: true, dirs: [".agents/skills/"], format: SKILL.md}

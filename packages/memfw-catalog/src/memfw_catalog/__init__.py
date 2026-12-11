@@ -4,7 +4,7 @@ from .builder import BuildResult, CatalogBuilder, CatalogError, LegacyConflictEr
 from .registration import projection_health, record_projection, retrieval_health
 from .store import catalog_status, export_bytes, export_catalog, export_hash
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "BuildResult",

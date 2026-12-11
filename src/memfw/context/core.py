@@ -212,7 +212,7 @@ def _snapshot(
     if not MEMORY_ID_RE.fullmatch(document.id):
         return None
     try:
-        raw = (repository.memories_dir / f"{document.id}.md").read_bytes()
+        raw = repository.read_context_bytes(document.id)
         parsed = repository.parse(raw.decode("utf-8"), expected_id=document.id)
     except (OSError, ValueError, MemfwError):
         return None

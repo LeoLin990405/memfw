@@ -554,3 +554,78 @@ def test_vault_recall_config_reaches_the_coordinator(
     assert "m-hold" in row["ids"]
     assert outcome.result.ids == ["m-hold"] or "m-hold" in outcome.result.ids
     assert stat.S_IMODE(os.stat(log).st_mode) == 0o600
+
+
+def _drop_timing(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _drop_timing(item)
+            for key, item in value.items()
+            if key not in {"total_ms", "latency_ms", "elapsed_ms"}
+        }
+    if isinstance(value, list):
+        return [_drop_timing(item) for item in value]
+    return value
+
+
+def test_cli_finish_cap_discards_hung_shadow_without_a_log_line(
+    tmp_path: Path, isolated_cli_env: dict[str, str],
+) -> None:
+    """A one-shot CLI drops a shadow job still running at the 2s finish cap.
+
+    The adapter never returns and the shadow budget is 10s, so the cap is
+    min(10, 2). That discard writes no shadow row and warns once.
+    """
+
+    tmp_path = tmp_path.resolve()
+    (tmp_path / "r16_hung.py").write_text(
+        "import threading\n"
+        "from memfw.ports import Availability\n"
+        "class Adapter:\n"
+        "    name = 'adapter-hung'\n"
+        "    projection_version = ''\n"
+        "    lexical = False\n"
+        "    def available(self):\n"
+        "        return Availability.ok()\n"
+        "    def search(self, query, *, limit, **kwargs):\n"
+        "        threading.Event().wait()\n"
+        "def factory(options):\n"
+        "    return Adapter()\n",
+        encoding="utf-8",
+    )
+    isolated_cli_env["PYTHONPATH"] = os.pathsep.join(
+        (str(tmp_path), isolated_cli_env["PYTHONPATH"]),
+    )
+    log = tmp_path / "outside" / "shadow.jsonl"
+    repository = _vault(tmp_path, None)
+    config = repository.root / "vault.yaml"
+    prefix = config.read_text(encoding="utf-8")
+    recall = {
+        "shadow_log": str(log),
+        "total_timeout_seconds": 10,
+        "adapters": [{"factory": "r16_hung:factory", "timeout_seconds": 10}],
+    }
+
+    def run(mode: str) -> subprocess.CompletedProcess[bytes]:
+        config.write_text(
+            prefix + "runtime:\n  recall: " + json.dumps({**recall, "adapter_mode": mode}) + "\n",
+            encoding="utf-8",
+        )
+        argv, _request = _short_process_call(repository, "search")
+        return subprocess.run(
+            argv, env=isolated_cli_env, capture_output=True, timeout=20, check=False,
+        )
+
+    off = run("off")
+    assert off.returncode == 0, off.stderr.decode()
+    started = time.monotonic()
+    shadow = run("shadow")
+    elapsed = time.monotonic() - started
+    assert shadow.returncode == 0, shadow.stderr.decode()
+    assert elapsed < 8, elapsed
+    assert _drop_timing(json.loads(shadow.stdout)) == _drop_timing(json.loads(off.stdout))
+    rows = log.read_text(encoding="utf-8").splitlines() if log.is_file() else []
+    assert rows == [] and shadow.stderr.splitlines() == [b"shadow_log_failed"], (
+        rows,
+        shadow.stderr,
+    )

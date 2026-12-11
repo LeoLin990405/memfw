@@ -539,6 +539,7 @@ class RelatedIndex:
         limit: int = 10,
         admit: Callable[[str, str, str], bool] | None = None,
         allow_remote: bool | None = None,
+        record_owners: bool = False,
     ) -> int:
         """Build semantic edges across all indexed sources with one model.
 
@@ -549,7 +550,11 @@ class RelatedIndex:
         semantic edge. Without ``admit``, an off-host embedder
         (``embedder_sends_off_host``) gets nothing at all unless
         ``allow_remote`` (``None``: ``MEMFW_EMBEDDING_ALLOW_REMOTE``) opts in:
-        the caller must say which items are shareable.
+        the caller must say which items are shareable. ``record_owners`` (the
+        delete-cascade switch on) also records which item each vector was
+        embedded for (:func:`memfw.storage.cascade.record_vector_owners`), so
+        a later delete can remove exactly that vector after a lexical rebuild
+        has renumbered the items.
         """
         if admit is None:
             from .notes.http import embedder_sends_off_host
@@ -600,6 +605,10 @@ class RelatedIndex:
                     "INSERT INTO related_vectors(rowid,embedding) VALUES (?,?)",
                     (int(row["rowid"]), json.dumps(vector)),
                 )
+            if record_owners:
+                from .storage.cascade import record_vector_owners
+
+                record_vector_owners(connection)
             if os.environ.get(_RELATED_SWITCH) == "1":
                 fingerprint = _canonical_embedder_fingerprint(embedder)
             else:

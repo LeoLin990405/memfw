@@ -1089,7 +1089,11 @@ def test_d4_ssh_stdin_json_notes_gateway_end_to_end(
         "    }))\n"
         "elif op == 'notes_read':\n"
         "    if req.get('path') == 'guides/ssh-note.md':\n"
-        "        print(json.dumps({'ok': True, 'content': '# SSH Heading\\n\\nLink [[other]].'}))\n"
+        "        print(json.dumps({\n"
+        "            'ok': True,\n"
+        "            'path': 'guides/ssh-note.md',\n"
+        "            'content': '# SSH Heading\\n\\nLink [[other]].',\n"
+        "        }))\n"
         "    else:\n"
         "        print(json.dumps({'ok': False, 'error_code': 'not_found'}))\n",
         encoding="utf-8",
@@ -2151,7 +2155,7 @@ def test_public_recall_configuration_error(
     assert diagnostic not in process.stdout
     assert "Traceback" not in process.stderr
     responses = {row["id"]: row["result"] for row in map(json.loads, process.stdout.splitlines())}
-    assert responses[0]["serverInfo"]["version"] == "0.8.1"
+    assert responses[0]["serverInfo"]["version"] == "0.8.2"
     assert responses[2]["tools"]
     result = responses[1]
     message = result["content"][0]["text"]
@@ -2405,9 +2409,14 @@ def test_fleet_recall_total_deadline_prevents_late_on_log(
 
     monkeypatch.setattr(recall_shadow, "append_recall_shadow", blocked_append)
     try:
+        started = time.monotonic()
         payload, failed = _call_tool(gateway, "recall", {"query": "calibration"}, capsys=capsys)
-        assert not failed and entered.is_set() and not returned.is_set()
+        assert not failed and time.monotonic() - started < 0.15
+        assert entered.wait(2) and not returned.is_set()
         assert [item["id"] for item in payload["results"]] == ["mem-cal-01"]
+        remaining = 0.25 - (time.monotonic() - started)
+        if remaining > 0:
+            time.sleep(remaining)
     finally:
         release.set()
         assert returned.wait(2)

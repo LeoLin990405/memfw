@@ -156,6 +156,7 @@ fleet-memory 在升级到 memfw >= 0.5.0 之前自带一份码表副本；升级
 | memory_search `errors` | `semantic_partial`（memory_search 内部的错误码：部分记忆没有向量） | `vectors_partial` |
 | | `semantic_query_withheld`、`rerank_withheld`、`rewrite_withheld` | `semantic_off` |
 | | `access_not_recorded` | `access_not_recorded` |
+| | `cjk_short_scoring_skipped:size`、`cjk_short_scoring_skipped:admission` | 不产生理由码：设计内跳过，返回的原排序本身是正确答案，不算 `source_error`；在 `errors` 里单独可数 |
 | | `index_stale`（共享 FTS 读取器：索引需要重建，返回为空） | `source_unavailable:fts` |
 | | `hybrid unavailable: ...` | `source_error:hybrid` |
 | | `fts index unavailable...` | `source_error:fts` |

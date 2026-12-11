@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import shutil
 import stat
 import subprocess
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -63,6 +64,45 @@ from memfw.runtime.runtime import build_runtime
 
 NOW = datetime(2026, 11, 22, 12, 0, tzinfo=UTC)
 CANARY = "SYNTHETIC_CANARY_SECRET"
+
+# The review/list paths read the wall clock when no ``now`` is passed (the CLI
+# ``candidates-review`` never passes one), while ``_seed_staged_candidates``
+# stages at the fixed ``NOW``. Candidates expire 30 days after staging, so on
+# the wall clock these tests broke for good on 2026-12-22T12:00Z. The fixture
+# below pins the clock of the two modules that read it, one hour after ``NOW``.
+# Expiry filtering still runs; ``test_pinned_review_clock_drives_candidate_expiry``
+# proves the pinned clock is the one the list path uses.
+REVIEW_NOW = NOW + timedelta(hours=1)
+_REVIEW_CLOCK_MODULES = ("memfw.meta.staging", "memfw.meta.review_batch")
+
+
+class _PinnedClockMeta(type):
+    # Keep ``isinstance(x, datetime)`` in the patched modules true for real
+    # datetime values (YAML front matter loads plain ``datetime`` objects).
+    def __instancecheck__(cls, obj: object) -> bool:
+        return isinstance(obj, datetime)
+
+    def __subclasscheck__(cls, sub: type) -> bool:
+        return issubclass(sub, datetime)
+
+
+def _pin_review_clock(monkeypatch: pytest.MonkeyPatch, at: datetime) -> None:
+    class _PinnedDatetime(datetime, metaclass=_PinnedClockMeta):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
+            return at.astimezone(tz) if tz is not None else at.astimezone().replace(tzinfo=None)
+
+    for name in _REVIEW_CLOCK_MODULES:
+        module = importlib.import_module(name)
+        monkeypatch.setattr(module, "datetime", _PinnedDatetime)
+
+
+@pytest.fixture
+def pinned_review_clock(monkeypatch: pytest.MonkeyPatch) -> datetime:
+    """Pin the review/list clock to ``REVIEW_NOW`` (inside the 30-day TTL)."""
+
+    _pin_review_clock(monkeypatch, REVIEW_NOW)
+    return REVIEW_NOW
 
 
 def _init_vault(root: Path, *, mode_in_yaml: str | None = None) -> Repository:
@@ -722,6 +762,7 @@ def test_human_only_authorization_and_frontmatter_spoofing_refusal(tmp_path: Pat
         )
 
 
+@pytest.mark.usefixtures("pinned_review_clock")
 def test_batch_review_filters_atomic_moves_no_overwrite_and_audit(tmp_path: Path) -> None:
     repo = _init_vault(tmp_path / "vault")
     cid_a, cid_b, cid_q = _seed_staged_candidates(repo.root)
@@ -865,6 +906,7 @@ def test_batch_review_filters_atomic_moves_no_overwrite_and_audit(tmp_path: Path
         read_review_audit(repo.root)
 
 
+@pytest.mark.usefixtures("pinned_review_clock")
 def test_cli_candidates_review_fail_closed_and_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1352,6 +1394,7 @@ def test_gateway_base_source_app_and_runtime_dream_run_forwarding(
     assert "dream" in called
 
 
+@pytest.mark.usefixtures("pinned_review_clock")
 def test_batch_review_checks_audit_symlink_before_moving_and_proposal_dry_run_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1742,6 +1785,7 @@ def test_experience_invalidate_and_partial_verified_proposal_under_enforce(
     assert len(_read_shadow(slog)) == rows_before
 
 
+@pytest.mark.usefixtures("pinned_review_clock")
 def test_candidates_review_list_candidate_id_filter_and_convlink_scanner_error(
     tmp_path: Path,
 ) -> None:
@@ -1778,3 +1822,32 @@ def test_candidates_review_list_candidate_id_filter_and_convlink_scanner_error(
     assert exc_info.value.rule == "scanner_error"
 
 
+def test_pinned_review_clock_drives_candidate_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Self-check for ``pinned_review_clock``: the list path reads the pinned clock.
+
+    Inside the TTL the seeded candidates list; with the same seam moved past the
+    30-day TTL they drop out. If the list path stopped reading the patched
+    modules' clock, the second assertion would fail (or the first one, once the
+    wall clock passes the TTL).
+    """
+
+    repo = _init_vault(tmp_path / "vault")
+    cid_a, cid_b, _ = _seed_staged_candidates(repo.root)
+    runner = CliRunner()
+
+    def _cli_listed() -> list[str]:
+        res = runner.invoke(app, ["candidates-review", "-r", str(repo.root), "--action", "list"])
+        assert res.exit_code == 0, res.output
+        return sorted(c["candidate_id"] for c in json.loads(res.output)["candidates"])
+
+    _pin_review_clock(monkeypatch, REVIEW_NOW)
+    assert sorted(r.candidate_id for r in list_batch_candidates(repo.root)) == sorted(
+        [cid_a, cid_b]
+    )
+    assert _cli_listed() == sorted([cid_a, cid_b])
+
+    _pin_review_clock(monkeypatch, NOW + timedelta(days=31))
+    assert list_batch_candidates(repo.root) == []
+    assert _cli_listed() == []

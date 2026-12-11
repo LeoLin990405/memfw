@@ -1,0 +1,15 @@
+                                                                                                                                                                
+ Usage: memfw graph [OPTIONS] COMMAND [ARGS]...                                                                                                                 
+                                                                                                                                                                
+ Typed-edge projection (K3) and bounded path patterns over it (K4); read only                                                                                   
+                                                                                                                                                                
+╭─ Options ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ --help          Show this message and exit.                                                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Commands ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ rebuild   Rebuild the typed-edge projection (kept outside the vault; the vault is only read).                                                                │
+│ match     Paths from one node along a bounded typed-edge pattern, filtered like every exit.                                                                  │
+│ health    Read-only health report of the memory graph across related and typed-edge projections.                                                             │
+│ cited-by  Memories citing exactly one note ref; document refs do not aggregate sections.                                                                     │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+

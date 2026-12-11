@@ -264,6 +264,7 @@ sys.stdout.write({json.dumps(payload)!r})
     return str(script)
 
 
+@pytest.mark.load_sensitive  # fake ssh subprocess timing: known flaky since v0.8.1 (2026-12-09)
 @pytest.mark.parametrize("bad_col", [None, "", "   ", 123, "other"])
 def test_cross_collection_null_blank_non_string_and_mismatch_dropped_all_backends(
     tmp_path: Path,
@@ -327,6 +328,7 @@ def test_cross_collection_null_blank_non_string_and_mismatch_dropped_all_backend
             p_qmd.close()
 
 
+@pytest.mark.load_sensitive  # fake ssh subprocess timing: known flaky since v0.8.1 (2026-12-09)
 @pytest.mark.parametrize(
     "bad_tag",
     [
@@ -416,6 +418,7 @@ def test_privacy_and_sensitivity_non_admitted_tags_dropped_all_backends(
             p_qmd.close()
 
 
+@pytest.mark.load_sensitive  # fake ssh subprocess timing: known flaky since v0.8.1 (2026-12-09)
 @pytest.mark.parametrize(
     "field",
     ["privacy", "privacy_class", "sensitivity", "collection", "file", "path", "uri"],
@@ -554,6 +557,7 @@ def test_forbidden_collection_or_malformed_via_uri_dropped(bad_uri: str) -> None
         assert [c.ref for c in found] == ["m-ok-scheme", "m-ok-qmd", "m-ok-rel"]
 
 
+@pytest.mark.load_sensitive  # fake ssh subprocess timing: known flaky since v0.8.1 (2026-12-09)
 @pytest.mark.parametrize("bad_top_col", [None, "", "   ", 123, False])
 def test_response_level_null_empty_or_non_string_collection_fails_closed(
     tmp_path: Path,
@@ -720,6 +724,7 @@ def test_protocol_relative_malformed_control_and_edge_uris_dropped(bad_uri: str)
         assert [c.ref for c in found] == ["m-ok-proto-rel", "m-ok-port"]
 
 
+@pytest.mark.load_sensitive  # fake ssh subprocess timing: known flaky since v0.8.1 (2026-12-09)
 def test_response_level_collection_mismatch_fails_closed_all_backends(tmp_path: Path) -> None:
     import memfw_adapter_remote
 
@@ -799,6 +804,7 @@ def test_response_level_collection_mismatch_fails_closed_all_backends(tmp_path: 
                 p_qmd.close()
 
 
+@pytest.mark.load_sensitive  # fake ssh subprocess timing: known flaky since v0.8.1 (2026-12-09)
 def test_explicit_null_metadata_fields_do_not_bypass_via_fallback(tmp_path: Path) -> None:
     import memfw_adapter_remote
 

@@ -1,0 +1,2 @@
+# Rich renders graph --help at 160 columns with trailing spaces. Keep those bytes.
+tests/fixtures/graph-health-closed/graph-help.stdout -whitespace

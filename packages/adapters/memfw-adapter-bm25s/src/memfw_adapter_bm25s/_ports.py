@@ -62,6 +62,7 @@ try:
         VaultConfigReadError,
         inspect_generation,
         read_adapter_vault_config,
+        read_document,
     )
 except ModuleNotFoundError as exc:
     if exc.name not in {"memfw", "memfw.ports", "memfw.ports.vault_yaml_io"}:
@@ -71,6 +72,7 @@ except ModuleNotFoundError as exc:
         VaultConfigReadError,
         inspect_generation,
         read_adapter_vault_config,
+        read_document,
     )
 
 __all__ = [
@@ -93,5 +95,6 @@ __all__ = [
     "memory_ids",
     "parse_clearance",
     "read_adapter_vault_config",
+    "read_document",
     "verify_searchable_accounting",
 ]

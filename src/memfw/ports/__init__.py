@@ -26,6 +26,9 @@ Ports 0.4.0 (W1-1, LLM Wiki) adds ``Citation.ref`` / ``ref_kind``
 (``memfw.ports.refs``), the ``memfw-wiki-page/1`` and ``memfw-wiki-job/1``
 formats (``memfw.ports.wiki``) and the ``EntailmentChecker`` port
 (``memfw.ports.entailment``).
+
+Ports 0.5.0 adds ``WorkingGraphStore`` (``memfw.ports.working``) and the
+``file:`` / ``exp:`` evidence reference parsers in ``memfw.ports.refs``.
 """
 
 from __future__ import annotations
@@ -146,12 +149,13 @@ from .wiki import (
     parse_wiki_job,
     parse_wiki_page,
 )
+from .working import WORKING_GRAPH_PORT_VERSION, WorkingGraphStore
 
 #: Version of the ``memfw.ports`` API as a whole (semver). The standalone
 #: ``memfw-ports`` wheel carries exactly this version, and
 #: ``tests/test_standalone_ports_wheel.py`` keeps the two equal: bump it (and
 #: the wheel) with every change to the ports API, major for a breaking one.
-PORTS_API_VERSION: Final = "0.4.0"
+PORTS_API_VERSION: Final = "0.5.0"
 
 __all__ = [
     "ADAPTER_KINDS",
@@ -234,6 +238,8 @@ __all__ = [
     "SystemClock",
     "UsageSignal",
     "UsageSink",
+    "WORKING_GRAPH_PORT_VERSION",
+    "WorkingGraphStore",
     "UuidIdGen",
     "WikiBuild",
     "WikiClaim",

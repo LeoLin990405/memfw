@@ -145,6 +145,42 @@ def _jobs(tmp_path: Path) -> dict[str, str]:
     return {f"{kind}:{session}": status for kind, session, status in rows}
 
 
+@pytest.mark.parametrize("observe_running", [False, True])
+def test_overview_attributes_jobs_to_the_active_backend(
+    tmp_path: Path, observe_running: bool,
+) -> None:
+    class FirstBackend(FakeBackend):
+        name = "first-model"
+
+        def run(self, task: str, data: dict, *, max_tokens: int) -> ModelReply:
+            return ModelReply("synthetic wrong output")
+
+    first = _worker(tmp_path, FirstBackend())
+    assert first.run().jobs["chunk_summary:pending"] >= 1
+    observations = []
+
+    class SecondBackend(FakeBackend):
+        name = "second-model"
+
+        def run(self, task: str, data: dict, *, max_tokens: int) -> ModelReply:
+            backends = first.state.status(overview=True)["backends"]
+            observations.append({entry["id"]: entry["queue"]["running"] for entry in backends})
+            return super().run(task, data, max_tokens=max_tokens)
+
+    cap = 200_000 if observe_running else 1
+    report = _worker(tmp_path, SecondBackend(), max_tokens=cap).run()
+    if observe_running:
+        assert observations
+        assert all(seen == {"first-model": 0, "second-model": 1} for seen in observations)
+    else:
+        assert report.jobs["chunk_summary:failed"] >= 1
+        backends = first.state.status(overview=True)["backends"]
+        failures = {entry["id"]: entry["queue"]["failed"] for entry in backends}
+        assert failures == {
+            "first-model": 0, "second-model": report.jobs["chunk_summary:failed"],
+        }
+
+
 def test_run_processes_idle_sessions(tmp_path: Path) -> None:
     rows = standard_rows() + [
         turn("codex", "s-live", 0, "user", "still typing", "2026-01-06T11:50:00Z")
@@ -796,3 +832,26 @@ def test_expect_backend_with_no_recent_summary_exits_nonzero(tmp_path: Path) -> 
     status = CliRunner().invoke(cli_app, ["conversations", "status", "--root", str(vault)])
     assert status.exit_code == 1
     assert json.loads(status.output)["degraded"] == "backend_not_in_use"
+
+
+def test_a_running_row_names_the_configured_backend_spec(tmp_path: Path) -> None:
+    seen: list[dict[str, Any]] = []
+    state = tmp_path / "data" / "work.sqlite"
+
+    class _Peek(FakeBackend):
+        def run(self, task: str, data: dict[str, Any], *, max_tokens: int) -> ModelReply:
+            if not seen:
+                with sqlite3.connect(state) as connection:
+                    row = connection.execute(
+                        "SELECT report FROM runs WHERE status = 'running'"
+                    ).fetchone()
+                seen.append(json.loads(row[0]))
+            return super().run(task, data, max_tokens=max_tokens)
+
+    worker = _worker(tmp_path, _Peek(), idle_minutes=0)
+    worker.backend_spec = "fake_module:factory"
+    worker.run()
+    # status ties a run still in progress to the configured spec.
+    assert seen == [{
+        "backend": "fake", "backend_spec": "fake_module:factory", "prompt_version": "conv-v1",
+    }]

@@ -63,6 +63,9 @@ class AdapterSpec:
     version: str = ""
     source: str = ""
     license: str = ""
+    # Public recall source id. Empty means the adapter does not declare one.
+    # Callers must not treat ``name`` or ``source`` as this id.
+    source_name: str = ""
 
     def __post_init__(self) -> None:
         check_name(self.name, what="adapter name")
@@ -70,6 +73,8 @@ class AdapterSpec:
             raise ValueError(f"adapter kind must be one of {ADAPTER_KINDS}")
         if not callable(self.factory):
             raise ValueError("factory must be callable")
+        if self.source_name:
+            check_name(self.source_name, what="source name")
 
 
 @dataclass(frozen=True, slots=True)

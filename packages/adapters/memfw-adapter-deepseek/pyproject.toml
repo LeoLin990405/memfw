@@ -12,14 +12,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "memfw-adapter-deepseek"
-version = "0.1.2"
+version = "0.1.5"
 description = "DeepSeek conversation-tagging backend for the memfw conversation worker"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 # Symlinks to memfw's own LICENSE and NOTICE (one copy of the text).
 license-files = ["LICENSE", "NOTICE"]
-dependencies = ["memfw-ports==0.4.0"]
+dependencies = ["memfw-ports==0.5.0"]
 
 [tool.uv.sources]
 memfw-ports = { workspace = true }

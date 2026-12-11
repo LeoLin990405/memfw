@@ -187,6 +187,7 @@ prefix):
 | `semantic_partial` (some memories have no vector) | `vectors_partial` |
 | `semantic_query_withheld`, `rerank_withheld`, `rewrite_withheld` | `semantic_off` |
 | `access_not_recorded` | `access_not_recorded` (informational) |
+| `cjk_short_scoring_skipped:size`, `cjk_short_scoring_skipped:admission` | none: a designed skip that returned the original (correct) order; never `source_error`. It stays countable in `errors` |
 | `index_stale` (the FTS index needs a rebuild and returned nothing) | `source_unavailable:fts` |
 | `hybrid unavailable...` | `source_error:hybrid` |
 | `fts index unavailable...` | `source_error:fts` |

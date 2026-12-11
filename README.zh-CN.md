@@ -12,14 +12,14 @@ Markdown 即真相 · 哈希链 JSONL 事件 · 可重建 FTS5 索引 · 先核�
 
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License"></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+"></a>
-<a href="#-现状与边界"><img src="https://img.shields.io/badge/candidate-v0.8.0-2563EB?style=flat-square" alt="0.8.0 candidate"></a>
+<a href="#-现状与边界"><img src="https://img.shields.io/badge/candidate-v0.8.1-2563EB?style=flat-square" alt="0.8.1 candidate"></a>
 <a href="#-mcp-工具"><img src="https://img.shields.io/badge/MCP-15_tools_(%2B3_opt--in),_3_resources_(%2B1_opt--in)-8B5CF6?style=flat-square" alt="15 MCP tools (+3 opt-in), 3 resources (+1 opt-in)"></a>
 <a href="#-会话库所有-agent-汇到一处"><img src="https://img.shields.io/badge/agent_readers-16-10B981?style=flat-square" alt="16 agent readers"></a>
 <a href="#-架构分层与端口"><img src="https://img.shields.io/badge/ports-13-0EA5E9?style=flat-square" alt="13 ports"></a>
 <a href="#-可选适配器"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#评估"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>这支隔离的 0.8.0 预览仍处于 HOLD。当前本地验证结果见<a href="docs/testing/0.8.0.md">0.8.0 测试记录</a>，继承的 0.7.0 测试记录见<a href="docs/testing/0.7.0.md">0.7.0 测试记录</a>。最近一次打标签的版本仍是 v0.5.0。这个候选尚未发布。</sub>
+<sub>本分支是 0.8.1 候选。本地已有标签包括 v0.8.0 和 v0.5.0。是否发布由发布时决定，不由本文件写死。0.8.0 的历史验证记录见<a href="docs/testing/0.8.0.md">0.8.0 测试记录</a>。</sub>
 
 </div>
 
@@ -62,7 +62,7 @@ agent CLI / 应用 ──reader──► 会话库（本地、已脱敏）
                                 只读，不写 vault
 ```
 
-**这支上的 0.6.0 候选，每条一句：**
+**这支上的 0.8.1 候选，每条一句：**
 
 - 有界召回内核只叫边界点名的 provider。`Runtime.build_recall_kernel()` 组装它。默认搜索仍是 `hybrid`。
 - `RecallProvider` 适配器接在这个内核上。FTS 和会话库是内置的；QMD、bm25s、Qdrant、remote 只有配置了才跑。
@@ -95,7 +95,7 @@ uv venv .venv && uv sync --frozen --extra dev   # 或：python -m venv .venv && 
 . .venv/bin/activate
 ```
 
-装好后有两个命令：`memfw`（命令行）和 `memfw-mcp`（stdio MCP 服务）。`memfw --version` 打印已安装的版本（这支上是 `memfw 0.6.0`），发版冒烟测试会用它核对。`memfw --help` 把命令分成 Daily、Approval、Ops、Export 四组显示。
+装好后有两个命令：`memfw`（命令行）和 `memfw-mcp`（stdio MCP 服务）。`memfw --version` 打印已安装的版本（这支上是 `memfw 0.8.1`），发版冒烟测试会用它核对。`memfw --help` 把命令分成 Daily、Approval、Ops、Export 四组显示。
 
 建一个 vault，加一条记忆，再搜出来：
 
@@ -160,12 +160,38 @@ Claude Code 可以直接运行 `claude mcp add memfw -- memfw-mcp --root /path/t
 | 类型化关系图 | `graph rebuild`、`graph match --from X --path "about>broader*1..2><about" [--acyclic]` |
 | 隐私 | `add --privacy LEVEL`、`update --privacy LEVEL`、`privacy legacy-default [LEVEL]`、`privacy new-default [LEVEL]`（级别为 `public`、`shared`、`local-private`） |
 | 审核关口 | `candidates`、`candidate-apply [--apply]`、`candidates-expire`（30 天过期，从不删文件）、`record-proposal`、`approve-proposal`、`review` |
-| 保留策略 | `budget`、`forget`（`fifo`、`lru`、`decay`、`salience`、`consolidate_then_forget`）、`forget requests`（经 HTTP 暂存的删除请求）、`forget residue ID`（只读：被遗忘的记忆是否已从所有投影里消失）、`tiers` / `tier`（冷热层）、`cold-archive`、`cold-restore`、`layer` / `layer-set`、`consolidate` |
+| 保留策略 | `budget`、`forget`（`fifo`、`lru`、`decay`、`salience`、`consolidate_then_forget`）、`forget requests`（经 HTTP 暂存的删除请求）、`forget residue ID`（只读：被遗忘的记忆是否已从所有投影里消失）、`tiers` / `tiers plan` / `tier`（冷热层）、`cold-archive`、`cold-restore`、`layer` / `layer-set`、`consolidate` |
 | 关联记忆 | `memory-related-build`、`memory-related` |
 | 投影 | `okf export` / `okf validate` / `okf import`（[OKF v0.2](https://github.com/GoogleCloudPlatform/open-knowledge-format) 包）、`projection export`（给 QMD 等外部召回后端导出的文件）、`project obsidian`（只读的 Obsidian 看板）、`notes`（Markdown 笔记索引）、`code`（本地代码检索） |
 | 评估 | `eval context SNAPSHOT`（在只读快照上测上下文包的覆盖率、浪费、延迟和 token 开销）、`eval causal` |
 
 搜索时每个查询词单独匹配、按 bm25 排序，所以直接输入一整句话也能找到相关记忆。`memory_search` 的 `mode` 默认是 `hybrid`：没有配置 OpenAI 兼容的 embedding 端点（`MEMFW_EMBEDDING_URL`）时，它就是 FTS5；端点不是 loopback 时收不到查询，只会收到 `public` / `shared` 的记忆，搜索改走 FTS（报 `semantic_query_withheld`），除非设置了 `MEMFW_EMBEDDING_ALLOW_REMOTE=1`（或 `runtime.embedding.allow_remote: true`）。每个命令都有 `--help`；全局的 `--now` 和 `--id-seed` 可以让运行结果完全确定，方便测试。哪些功能能从命令行、MCP、HTTP 调用（以及为什么某处没有），见 [`docs/cli-mcp-parity.md`](docs/cli-mcp-parity.md)。
+
+### 可选的 tier_decay
+
+`vault.yaml` 里的 `tier_decay` 是可选的，默认关闭。没有这个键，或者 `enabled: false`，保持现有行为。
+
+「样例，不是默认值」
+
+```yaml
+tier_decay:
+  enabled: true
+  by_type:
+    decision:         {half_life_days: 180, idle_days: 150}
+    preference:       {half_life_days: 180, idle_days: 150}
+    lesson:           {half_life_days: 90,  idle_days: 90}
+    experience-point: {half_life_days: 90,  idle_days: 90}
+    open-question:    {half_life_days: 14,  idle_days: 14}
+  by_epistemic: {}
+```
+
+查找顺序：锚点豁免，然后是类型（大小写敏感的精确匹配），然后是认知类型（`experience` | `fact` | `judgment` | `inference`），最后是全局（idle 30、strength 0.25、half-life 30、score 0.20）。
+
+`memfw tiers run --idle-days` 只改变全局的 idle days。半衰期只在用户设置 `forget_policy: decay` 时使用。
+
+`memfw tiers plan --json [--table FILE] [--idle-days N]` 是只读的：不写 vault，JSON 只有计数和 id，没有正文、标题或路径。
+
+非法的表会让配置加载失败，方式与 `vault.yaml` 里其他非法值相同。放进 `vault.yaml` 之前，先用 `--table` 校验那个文件。
 
 ### 知道自己不知道什么
 
@@ -448,8 +474,8 @@ memfw 分成若干层，只允许向下依赖，并由 CI 强制检查：
 
 | 适配器（wheel 版本） | 端口 | 作用 | 状态 |
 |---|---|---|---|
-| `memfw-adapter-deepseek`（0.1.2） | `ModelBackend` | 给会话 worker 生成 `conv-v2` 摘要和标签；需要 `conversations.cloud: true` 和 `DEEPSEEK_API_KEY` | 已合并 |
-| `memfw-adapter-bm25s`（0.1.2） | `RecallProvider` | 进程内的 bm25s 0.3.16 排序，jieba 切词；只索引 `clearance` 内的记忆（默认 `public,shared`），在 vault 之外存哈希后的词元；`memfw-adapter-bm25s build` | 已合并 |
+| `memfw-adapter-deepseek`（0.1.5） | `ModelBackend` | 给会话 worker 生成 `conv-v2` 摘要和标签；需要 `conversations.cloud: true` 和 `DEEPSEEK_API_KEY` | 已合并 |
+| `memfw-adapter-bm25s`（0.1.3） | `RecallProvider` | 进程内的 bm25s 0.3.16 排序，jieba 切词；只索引 `clearance` 内的记忆（默认 `public,shared`），在 vault 之外存哈希后的词元；`memfw-adapter-bm25s build` | 已合并 |
 | `memfw-adapter-qdrant`（0.1.3） | `RecallProvider` | 基于 Qdrant v1.20.x 服务的语义召回（REST，只用标准库）；除非 `allow_remote: true`，只连 loopback；`memfw-adapter-qdrant sync` 只发送 `public` / `shared` 记忆，不存正文 | 已合并 |
 | `memfw-adapter-qmd`（0.1.2） | `RecallProvider` ×2 | 基于运行中的 QMD 2.5.3 MCP 服务：`qmd`（记忆投影 → 记忆 id）和 `qmd-notes`（笔记 → `kh:` 引用）；从不返回 `local-private` 或 `unknown` | 已合并 |
 | `memfw-adapter-pageindex`（0.1.2） | `RecallProvider` | 对长文档做 PageIndex 风格的目录树搜索（返回 `kh:` 和 `att:…#page=` 引用）；`mode: titles` 不需要模型；`memfw-pageindex build-md \| import-tree \| list` | 已合并 |
@@ -602,7 +628,7 @@ memfw 用小 PR 推进，每个 PR 只做一件事；截至 2026-11-20，已有 
 
 ## 📍 现状与边界
 
-0.8.0 临时候选 `d1a84860` 目前处于 **HOLD**。Python 3.11 全量只有已登记的 B2 耗时失败。Python 3.14 全量通过。B2 隔离复跑在两版 Python 都通过。Gitea run 305 为 3/6。0.7.0 recheck（run 306）为 4/6。该候选没有私有配对评估或受控 live Fleet 评估的合格回执。候选尚未合进 `main`、打 tag 或发布。最近一次打标签的版本仍是 **v0.5.0**。本候选包含 16 个会话 reader；0.7.0 的历史测试记录和 0.8.0 的当前验证状态分别见 [`docs/testing/0.7.0.md`](docs/testing/0.7.0.md) 与 [`docs/testing/0.8.0.md`](docs/testing/0.8.0.md)。逐条变更见 [`CHANGELOG.md`](CHANGELOG.md)。
+本分支是 0.8.1 候选。本地已知标签包括 **v0.8.0** 和 **v0.5.0**。是否合入、打标签或发布，由发布时决定，不在本文件里写死。本候选包含 16 个会话 reader；0.7.0 的历史测试记录和 0.8.0 的验证记录分别见 [`docs/testing/0.7.0.md`](docs/testing/0.7.0.md) 与 [`docs/testing/0.8.0.md`](docs/testing/0.8.0.md)。逐条变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 各版本加了什么、`main` 上已有什么、接下来做什么，见[迭代](#-迭代)。
 

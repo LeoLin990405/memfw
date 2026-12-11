@@ -119,8 +119,10 @@ conversations:
   cloud: true                 # required: the adapter is not local
   backfill_days: 30           # optional; see "Re-runs" below
   replan_limit: 1000          # optional; see "Re-runs" below
-  options:                    # optional; every key has a default
-    model: deepseek-chat
+  options:                    # same shape as docs/examples/conversations-deepseek.example.yaml
+    model: deepseek-flash
+    max_output_tokens: 1024
+    reasoning: disabled
     max_run_tokens: 400000
     max_run_cost_usd: 0.50
     price_in_per_mtok: 0.28   # PLACEHOLDER: set the provider's real price
@@ -133,8 +135,44 @@ the wheel without dependencies:
 
 ```sh
 uv build --wheel --package memfw-adapter-deepseek -o dist/
-<memfw venv>/bin/python -m pip install --no-deps dist/memfw_adapter_deepseek-0.1.2-py3-none-any.whl
+<memfw venv>/bin/python -m pip install --no-deps dist/memfw_adapter_deepseek-0.1.5-py3-none-any.whl
 ```
+
+A default `uv venv` does not include pip, so that command exits with
+`No module named pip` and leaves the old wheel in place. Use this instead
+(`uv pip install --python <venv>/bin/python --no-deps <wheel>`):
+
+```sh
+uv pip install --python <venv>/bin/python --no-deps dist/memfw_adapter_deepseek-0.1.5-py3-none-any.whl
+```
+
+The version in that filename is the adapter release. `pip install` of 0.1.5
+replaces an installed 0.1.2 wheel. Installing another build that is still
+named 0.1.2 does not: pip reports the same version and leaves the old files
+in place, so `reasoning: disabled` with `max_output_tokens: 1024` stays
+`bad_option` on the old adapter.
+
+The explicit wheel release gate is
+[`release_gates/test_conv_trunc_r3_i5_upgrade.py`](../release_gates/test_conv_trunc_r3_i5_upgrade.py).
+It has run only when `test_documented_upgrade_loads_the_new_adapter` passed.
+A skip is not a pass. Prepare these inputs first, or the test exits non-zero
+before it can pass:
+
+- The baseline commit `f834ba61d3ad0433ce74e515925c73f261126f1f` is in this
+  clone (`git cat-file -t` prints `commit`). The gate builds the 0.1.2 wheel
+  from that tree.
+- The locked build dependency is `hatchling==1.33.0` (the adapter
+  `pyproject.toml` `[build-system]`). It has to be in the uv cache. An empty
+  cache fails the wheel build; that failure is a non-zero prerequisite, not
+  a pass.
+- The gate creates its venv with `uv venv --seed`, which installs pip. A venv
+  created without `--seed` has no pip, and the documented `python -m pip`
+  command then cannot install the wheel.
+- The gate forces `UV_OFFLINE=1`, and offline `uv venv --seed` (uv 0.13.3)
+  does not take the seed packages from the uv cache. Download the `pip`,
+  `setuptools` and `wheel` wheels into a local directory beforehand and set
+  `UV_FIND_LINKS` to that directory when running the gate (the gate passes it
+  through); without it the venv step fails before the test can pass.
 
 (Outside memfw, install the locally built `memfw-ports` wheel next to it.)
 
@@ -174,15 +212,52 @@ episodes keep their vocabulary.
   allowlist in the adapter; `base_url` may name nothing else) or, for tests,
   to plain http on a loopback address. Redirects are refused.
 - **What is sent.** One `POST https://api.deepseek.com/chat/completions` per
-  `chunk_summary` and per `session_summary` job:
-  `{"model", "messages": [{"role": "system", "content": <conv-v2
-  instructions>}, {"role": "user", "content": "<data>JSON</data>"}],
-  "response_format": {"type": "json_object"}, "max_tokens": <= 512,
-  "temperature": 0, "stream": false}`. The data is the worker's already
-  redacted input: chunk turns as `{"role", "text"}` (turns that would be
-  withheld are left out) or, for a session, the first request and the chunk
-  summaries. No session ids, paths or app names are added. Raw transcripts
-  never leave the machine.
+  `chunk_summary` and per `session_summary` job. The body is `model`,
+  `messages` (one system message with the conv-v2 instructions, one user
+  message whose content is `<data>JSON</data>`),
+  `response_format: {"type": "json_object"}`, `max_tokens`, `temperature: 0`,
+  and `stream: false`. `reasoning: default` — also what you get when
+  `reasoning` is omitted — adds no further field. `reasoning: disabled` adds
+  only `"thinking": {"type": "disabled"}`, the Chat Completions switch in
+  DeepSeek's API reference dated 2026-12-04
+  (<https://api-docs.deepseek.com/api/create-chat-completion>). Any other
+  value is a `config_error` when the backend is loaded (`load_backend`
+  reports `unavailable:config_error`), and no request is sent. `disabled`
+  is kept in the code. The planner measured it synthetically on 2026-12-04
+  with 2+2 short synthetic inputs: the server accepts it and the reasoning
+  output disappears. The effect on long inputs was not measured. The example
+  config sets it. The data is
+  the worker's already redacted input: chunk turns as `{"role", "text"}`
+  (turns that would be withheld are left out) or, for a session, the first
+  request and the chunk summaries. No session ids, paths or app names are
+  added. Raw transcripts never leave the machine.
+
+  `max_output_tokens` is the cap on one completion. The default is 512. The
+  worker passes that value to `backend.run` as `max_tokens`. When the backend
+  object does not declare `max_output_tokens`, the worker still passes 1024.
+  The adapter still sets the body's `max_tokens` to the smaller of the value
+  it was passed and `max_output_tokens`. With the default 512, a passed 1024
+  therefore still goes out as 512.
+
+  On a deployment, set `reasoning` to `disabled` and `max_output_tokens`
+  to 1024 (1024/off). The code default for `reasoning` stays `default`.
+  Prices in the example are placeholders. E1: 512/on truncated 11/50 chunks;
+  1024/off truncated 0/50, mean output about 135 tokens. At those placeholder
+  prices, 1024/off costs 21.76% less per successful item than 1024/on, and
+  36.33% less than 512/on. A 4000 cap cuts worst-case items under the 200000
+  budget from 50 to 34. E2 blind-reviewed 4000/off: 29 wins / 16 losses vs
+  1024/on, and 26 wins / 20 losses vs 4000/on. The checks cover 50 chunks,
+  one reviewer model, and deepseek-flash only. The setting must be an integer
+  from 1 to 393216;
+  anything outside that range is `bad_option` at load
+  (`unavailable:bad_option`) and no request is sent. A live `vault.yaml` is
+  left unchanged by this documentation; the operator edits that
+  deployment's own file. An existing `vault.yaml` `max_output_tokens`
+  greater than 1024 takes effect on the next worker run after upgrade, with
+  no extra config edit. Recompute the adapter reservation budget before
+  going live. Each attempt reserves `E + M` against `max_run_tokens`
+  (`E` and `M` are defined under Budget and retries; the gate refuses only
+  when the sum is greater than the limit).
 - **Privacy controls.** Apps with `conversation_share.apps.<app>.process:
   false`, hidden apps and `conversation_optout` agents are never queued, so
   never sent. `cloud` is off unless set. `memory_claims` never goes to the
@@ -198,26 +273,87 @@ episodes keep their vocabulary.
   the worker process only; do not put it in the plist.
 - **Budget and retries.** Each run (one backend instance) has a token budget
   (`max_run_tokens`, default 400000) and a cost budget (`max_run_cost_usd`,
-  default 0.50 USD). The cost is computed with `price_in_per_mtok` and
-  `price_out_per_mtok` (USD per million tokens). **Their defaults (0.28 and
-  0.42) are placeholders, not verified current prices: set both from the
-  provider's price list**, or the cost budget means nothing (cache-hit
-  discounts are ignored either way). Every attempt, retries included, must
-  fit its worst case (input estimate plus `max_tokens`); an attempt that timed
-  out or broke off is charged that worst case, since it may have been billed.
-  When the next attempt does not fit, the run stops: `stopped:
-  backend_budget`, recorded in the run row, and the job waits for the next run
-  without spending an attempt. HTTP 429 and 5xx (and network errors) are
-  retried with exponential backoff (`max_retries` 3, `backoff` 1 s, at most
-  `max_backoff` 30 s, `Retry-After` honoured up to that cap). When the
-  retries are used up, or a key is rejected (401/403), the run stops as
-  `degraded` (`stopped: backend_unavailable`, `errors: {backend_transient}` or
-  `{backend_auth}`) and the job is re-queued without spending an attempt, so an
-  outage never fails jobs; only bad output (and non-retryable errors such as
-  HTTP 400) counts against a job's 3 attempts. The worker hands the adapter
-  what is left of `max_seconds` before each call; a request or backoff that
-  would overrun it ends the run with `stopped: max_seconds`. The worker's own
-  `conversation_worker.max_tokens` budget still applies.
+  default 0.50 USD). Let `s` be the rendered system text and user text joined
+  with nothing between them. `W` is how many code points in `s` are greater
+  than `0x2E80`. The input estimate is `E = 1 + (len(s) - W) // 3 + W`. `M`
+  is `max_tokens` on the request body (the smaller of the value passed into
+  `run` and `max_output_tokens`). Before a request, the token gate refuses
+  when the tokens already counted plus `E + M` is greater than
+  `max_run_tokens`. The cost gate refuses when the ledger plus
+  `(E × price_in_per_mtok + M × price_out_per_mtok) / 1_000_000` is greater
+  than `max_run_cost_usd`. A value equal to either limit is sent. Prices, the
+  ledger and the cost limit are `Decimal` values, taken from the configuration
+  text (an integer is exact; a float uses its shortest decimal spelling, not
+  the binary expansion). `usage()` rounds `cost_usd` to 6 decimal places only
+  when it displays the ledger.
+
+  **The defaults (0.28 and 0.42) are placeholders, not verified current
+  prices: set both from the provider's price list**, or the cost budget means
+  nothing (cache-hit discounts are ignored either way). Both prices must be
+  finite and at least 0, and at most 1000 USD per million tokens. An integer
+  spelling and a float spelling of the same number mean the same thing. NaN,
+  infinities, a price above 1000 (including `10^306` and values around
+  `10^309`) are `bad_option` at load. `status` reports `unavailable:bad_option`
+  and the worker records a degraded run without failing the job.
+
+  Trusted `usage` is two JSON integer literals, with no decimal point and no
+  exponent, each in `0 .. 2^53-1`. `1.0` is not trusted. Any other usage is
+  charged the reservation `E` and `M`. The same reservation is charged when
+  the attempt timed out or broke off, when the body is over the 1 MiB read
+  cap, or when the body is not a JSON object. The 1 MiB failure's adapter
+  code is `response_too_large`, the `.code` on the adapter exception. The
+  worker still records that attempt as its own task error. The attempt does
+  not stop the run; the next attempt stops only when it no longer fits.
+  Raising the reserved cap from 1024 to 4000 makes each reservation larger,
+  so the same `max_run_tokens` has room for fewer calls. When the next attempt
+  does not fit, the run stops: `stopped: backend_budget`, recorded in the run
+  row, and the job waits for the next run without spending an attempt. HTTP
+  429 and 5xx (and network errors) are retried with exponential backoff
+  (`max_retries` 3, `backoff` 1 s, at most `max_backoff` 30 s, `Retry-After`
+  honoured up to that cap). When the retries are used up, or a key is rejected
+  (401/403), the run stops as `degraded` (`stopped: backend_unavailable`,
+  `errors: {backend_transient}` or `{backend_auth}`) and the job is re-queued
+  without spending an attempt, so an outage never fails jobs; only bad output
+  (and non-retryable errors such as HTTP 400) counts against a job's 3
+  attempts. The worker hands the adapter what is left of `max_seconds` before
+  each call; a request or backoff that would overrun it ends the run with
+  `stopped: max_seconds`.
+
+  These are two budgets. The adapter's `max_run_tokens` (default 400000) is
+  the one that reserves `M`: before the call it holds back `E + M`, and it
+  refuses only when that sum is greater than the limit. The worker's own
+  `conversation_worker.max_tokens` (default 200000) is a pre-call input gate,
+  not a hard cap on the whole run's actual tokens. It is applied in the worker
+  before `backend.run`. That check compares `E` for this call (added to tokens
+  already counted in the run) with 200000. It does not reserve `M`. Tokens
+  actually used by the call are added only after the call returns, so one call
+  that has already started can carry the counted total past 200000; the next
+  call is what the gate stops. Changing `conversation_worker.max_tokens`
+  leaves the adapter reservation on the same `E` and `M`.
+- **Truncation.** `memfw conversations status` prints the worker status JSON.
+  A completion whose `finish_reason` is `length` is recorded as the
+  output-issue code `truncated` (even when the text parses, and also when
+  the content is an empty string or JSON null; the reply text stays out of
+  the report). The count of those codes in the recent-run window is
+  `recent_runs.reasons.truncated` (the key is absent when zero).
+  Output-issue codes, `truncated` included, are the numerator of
+  `bad_output_share` for that same window; the denominator adds the chunk
+  and session summaries stored on those runs. Over the window of
+  `memfw conversations status --runs N`, the truncation rate is T / (B + S).
+  T is the truncated count in that same batch of run reports
+  (`recent_runs.reasons.truncated`, absent when zero). B is the count of all
+  output-issue codes in that window (the numerator of `bad_output_share`).
+  Sum T and B from the `errors` object on each run report in that batch.
+  S is the number of completed chunk and session summaries in that window
+  (`chunk_summary:done` + `session_summary:done`). Take S from the `jobs`
+  object on each run report in that same batch of worker JSON. Do not
+  use the top-level `jobs` map: that map is every job in the state file, so a
+  short window can mix in older successes. The same figures are inside
+  `runs.report` when those rows are read with
+  `ORDER BY started_at DESC LIMIT N`: `errors` for T and B, `jobs` for S.
+  When B + S is 0, the truncation rate is `n/a`. `bad_output_share` must not
+  be used directly as the truncation rate, because B includes every
+  output-issue code, not only `truncated`.
 - **Re-runs, no silent backfill.** Jobs carry the backend's prompt version
   (`jobs.prompt_version`, existing rows are `conv-v1`). Under `conv-v2` the
   worker plans sessions it never planned, sessions that changed, and

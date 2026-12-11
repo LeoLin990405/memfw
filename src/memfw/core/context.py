@@ -105,6 +105,10 @@ class RepositoryHost(Protocol):
 
     def _reconcile_proposal_objects(self, events: builtins.list[Any]) -> None: ...
 
+    def _retry_finished_private_indexes(self) -> None:
+        """Drop finished private attachment indexes. A host without them no-ops."""
+        ...
+
     def read_config(self) -> dict[str, Any]: ...
 
     def _erase_target_proposals(

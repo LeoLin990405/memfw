@@ -31,7 +31,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import threading
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -470,15 +473,340 @@ def proxy_index_file(root: Path, *, home: Path | None = None) -> Path:
     return projection_file(root, PROXY_INDEX_KIND, home=home)
 
 
+_private_index_lock = threading.Lock()
+_live_private_indexes: set[str] = set()
+
+
+# ``secrets.token_hex(8)`` is 16 lowercase hex digits. Markdown sidecars and
+# other scratch files in the same directory do not use this shape.
+_UNPUBLISHED_INDEX_TOKEN = re.compile(r"^[0-9a-f]{16}$")
+
+
+def private_index_paths(shared: Path) -> list[Path]:
+    """Request-private proxy indexes beside ``shared``.
+
+    A file retracted after publish ends in ``.private``. An unpublished build
+    that outlived its request is ``.{name}.{16 hex}.tmp``. Other ``*.tmp``
+    names, including markdown sidecars, are not indexes.
+    """
+
+    parent = shared.parent
+    if not parent.is_dir():
+        return []
+    found = list(parent.glob(f".{shared.name}.*.private"))
+    prefix = f".{shared.name}."
+    for path in parent.glob(f".{shared.name}.*.tmp"):
+        token = path.name[len(prefix) :].removesuffix(".tmp")
+        if _UNPUBLISHED_INDEX_TOKEN.fullmatch(token):
+            found.append(path)
+    return sorted(found)
+
+
+# A second process cannot see ``_live_private_indexes``. The on-disk mark is
+# ``<index>.live`` (pid plus a newline, mode 0600). Freshness is the file
+# mtime. An empty or corrupt mark counts as in use until it is older than one
+# hour. A mark that cannot be read counts as in use while the file exists.
+# A new builder may replace a mark whose pid is dead, whose mtime is older
+# than two minutes, or whose body is not a pid line.
+_LIVE_LEASE_STALE_S = 120.0
+_GARBAGE_LIVE_LEASE_STALE_S = 3600.0
+_LIVE_LEASE_SUFFIX = ".live"
+_PID_LINE = re.compile(rb"^[0-9]+\n$")
+
+
+def _live_lease_path(index: Path) -> Path:
+    return index.with_name(index.name + _LIVE_LEASE_SUFFIX)
+
+
+def _read_live_lease(lease: Path) -> tuple[int, float] | None:
+    try:
+        body = lease.read_bytes()
+        started = lease.stat().st_mtime
+    except OSError:
+        return None
+    if _PID_LINE.fullmatch(body) is None:
+        return None
+    return int(body[:-1]), started
+
+
+def _write_live_lease(lease: Path, pid: int) -> None:
+    payload = f"{pid}\n".encode("ascii")
+    fd = os.open(lease, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if os.write(fd, payload) != len(payload):
+            raise OSError("short lease write")
+    finally:
+        os.close(fd)
+    os.chmod(lease, 0o600)
+
+
+def _lease_holder_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # The process exists, but it is not ours to signal.
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _private_index_in_use(path: Path) -> bool:
+    with _private_index_lock:
+        return str(path) in _live_private_indexes
+
+
+def private_index_in_use(path: Path) -> bool:
+    """True when this process, or a live unexpired ``.live`` mark, owns ``path``.
+
+    An empty or corrupt mark stays in use until its mtime is older than one
+    hour. A mark this process cannot read stays in use while the file exists.
+    """
+
+    if _private_index_in_use(path):
+        return True
+    lease = _live_lease_path(path)
+    holder = _read_live_lease(lease)
+    if holder is None:
+        try:
+            lease.read_bytes()
+            started = lease.stat().st_mtime
+        except OSError:
+            try:
+                lease.stat()
+            except OSError:
+                return False
+            return True
+        if time.time() - started > _GARBAGE_LIVE_LEASE_STALE_S:
+            return False
+        return True
+    pid, started = holder
+    age_s = time.time() - started
+    return _lease_holder_alive(pid) and age_s <= _LIVE_LEASE_STALE_S
+
+
+def try_claim_private_index(path: Path) -> bool:
+    """Own ``path`` for this process. False when another live owner is still fresh."""
+
+    key = str(path)
+    with _private_index_lock:
+        if key in _live_private_indexes:
+            return True
+    lease = _live_lease_path(path)
+    pid = os.getpid()
+
+    def _own() -> None:
+        with _private_index_lock:
+            _live_private_indexes.add(key)
+
+    payload = f"{pid}\n".encode("ascii")
+    for _ in range(2):
+        try:
+            fd = os.open(lease, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            holder = _read_live_lease(lease)
+            if holder is not None and holder[0] == pid:
+                _write_live_lease(lease, pid)
+                _own()
+                return True
+            if (
+                holder is not None
+                and _lease_holder_alive(holder[0])
+                and (time.time() - holder[1]) <= _LIVE_LEASE_STALE_S
+            ):
+                return False
+            try:
+                lease.unlink()
+            except OSError:
+                return False
+            continue
+        else:
+            try:
+                if os.write(fd, payload) != len(payload):
+                    raise OSError("short lease write")
+            except OSError:
+                os.close(fd)
+                try:
+                    lease.unlink()
+                except OSError:
+                    return False
+                return False
+            os.close(fd)
+            try:
+                os.chmod(lease, 0o600)
+            except OSError:
+                try:
+                    lease.unlink()
+                except OSError:
+                    return False
+                return False
+            _own()
+            return True
+    return False
+
+
+def refresh_private_index_lease(path: Path) -> None:
+    """Bump the mtime of a ``.live`` mark this process owns."""
+
+    lease = _live_lease_path(path)
+    holder = _read_live_lease(lease)
+    if holder is None or holder[0] != os.getpid():
+        return
+    os.utime(lease, None)
+
+
+def register_live_private_index(path: Path) -> bool:
+    """Mark ``path`` in use. False when another live process already holds it."""
+
+    return try_claim_private_index(path)
+
+
+def release_live_private_index(path: Path) -> None:
+    """Drop this process's mark. A ``.live`` file owned by another pid stays."""
+
+    key = str(path)
+    with _private_index_lock:
+        _live_private_indexes.discard(key)
+    lease = _live_lease_path(path)
+    holder = _read_live_lease(lease)
+    if holder is not None and holder[0] != os.getpid():
+        return
+    try:
+        lease.unlink()
+    except OSError:
+        return
+
+
+_SQLITE_SIDE_SUFFIXES: Final = ("-wal", "-shm", "-journal")
+
+
+def _owner_of_private_sidecar(shared: Path, filename: str) -> str | None:
+    """Private or unpublished index name that owns this WAL, SHM, or journal."""
+
+    prefix = f".{shared.name}."
+    if not filename.startswith(prefix):
+        return None
+    rest = filename[len(prefix) :]
+    owner_rest: str | None = None
+    for suffix in _SQLITE_SIDE_SUFFIXES:
+        if rest.endswith(suffix):
+            owner_rest = rest[: -len(suffix)]
+            break
+    if owner_rest is None:
+        return None
+    if owner_rest.endswith(".private"):
+        token = owner_rest[: -len(".private")]
+        if token == "":
+            return None
+        return prefix + owner_rest
+    if owner_rest.endswith(".tmp"):
+        token = owner_rest[: -len(".tmp")]
+        if _UNPUBLISHED_INDEX_TOKEN.fullmatch(token):
+            return prefix + owner_rest
+    return None
+
+
+def _unlink_ok(path: Path) -> bool:
+    """True when ``path`` is gone. False when this attempt failed."""
+
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return not path.exists() and not path.is_symlink()
+
+
+def orphan_private_sidecars(shared: Path) -> list[Path]:
+    """WAL, SHM, or journal files whose private index is already gone.
+
+    A fresh ``.live`` lease keeps its sidecars out of this list. The shared
+    index's own side files do not use a private name, so they are not included.
+    """
+
+    parent = shared.parent
+    if not parent.is_dir():
+        return []
+    found: list[Path] = []
+    protected: set[Path] = set()
+    for suffix in _SQLITE_SIDE_SUFFIXES:
+        for sidecar in parent.glob(f".{shared.name}.*{suffix}"):
+            owner_name = _owner_of_private_sidecar(shared, sidecar.name)
+            if owner_name is None:
+                continue
+            owner = parent / owner_name
+            if owner.is_file() or owner.is_symlink():
+                continue
+            if owner in protected or private_index_in_use(owner):
+                protected.add(owner)
+                continue
+            if sidecar.is_file() or sidecar.is_symlink():
+                found.append(sidecar)
+    return sorted(set(found))
+
+
+def _delete_finished_private_index(private: Path) -> None:
+    """Delete sidecars first. Keep ``private`` until every sidecar unlink works."""
+
+    if private_index_in_use(private):
+        return
+    for suffix in _SQLITE_SIDE_SUFFIXES:
+        if not _unlink_ok(Path(f"{private}{suffix}")):
+            return
+    if not _unlink_ok(private):
+        return
+    _unlink_ok(_live_lease_path(private))
+
+
+def retry_abandoned_private_indexes(shared: Path) -> None:
+    """Delete private indexes whose request has finished. Leave a live one alone.
+
+    The primary name is the ownership record: it stays until the WAL, SHM, and
+    journal unlinks have all succeeded. A sidecar whose primary is already gone
+    is still deleted, unless a fresh ``.live`` lease names that index. The
+    shared index is not touched.
+    """
+
+    for private in private_index_paths(shared):
+        _delete_finished_private_index(private)
+    parent = shared.parent
+    if not parent.is_dir():
+        return
+    seen: set[Path] = set()
+    for suffix in _SQLITE_SIDE_SUFFIXES:
+        for sidecar in parent.glob(f".{shared.name}.*{suffix}"):
+            owner_name = _owner_of_private_sidecar(shared, sidecar.name)
+            if owner_name is None:
+                continue
+            owner = parent / owner_name
+            if owner in seen or owner.is_file() or owner.is_symlink():
+                continue
+            seen.add(owner)
+            _delete_finished_private_index(owner)
+
+
 def drop_proxy_index_file(root: Path, *, home: Path | None = None) -> bool:
     """Delete the proxy search index and its SQLite side files; ``True`` when one existed.
 
-    The next search rebuilds it from the proxies that remain.
+    The next search rebuilds it from the proxies that remain. Finished
+    requests' private indexes are included; one still serving a request is not.
+    Sidecars of the shared index go before the shared file itself.
     """
 
     path = proxy_index_file(root, home=home)
-    existed = path.exists()
-    for suffix in ("", "-wal", "-shm", "-journal"):
+    existed = (
+        path.exists()
+        or any(
+            private.is_file() and not private_index_in_use(private)
+            for private in private_index_paths(path)
+        )
+        or bool(orphan_private_sidecars(path))
+    )
+    retry_abandoned_private_indexes(path)
+    for suffix in (*_SQLITE_SIDE_SUFFIXES, ""):
         Path(f"{path}{suffix}").unlink(missing_ok=True)
     return existed
 
@@ -511,7 +839,12 @@ def proxy_purge_residue(
         for proxy_id, owner in log.attachments.items()
         if owner == attachment_id and _proxy_path(host, proxy_id).exists()
     ]
-    if proxy_index_file(host.root).exists():
+    index_path = proxy_index_file(host.root)
+    private_left = any(
+        private.is_file() and not private_index_in_use(private)
+        for private in private_index_paths(index_path)
+    )
+    if index_path.exists() or private_left or orphan_private_sidecars(index_path):
         left.append(PROXY_INDEX_KIND)
     return left
 

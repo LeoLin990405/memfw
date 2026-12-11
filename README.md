@@ -12,14 +12,14 @@ Markdown is the source of truth · hash-linked JSONL events · rebuildable FTS5 
 
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License"></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+"></a>
-<a href="#-status-and-boundaries"><img src="https://img.shields.io/badge/candidate-v0.8.0-2563EB?style=flat-square" alt="0.8.0 candidate"></a>
+<a href="#-status-and-boundaries"><img src="https://img.shields.io/badge/candidate-v0.8.1-2563EB?style=flat-square" alt="0.8.1 candidate"></a>
 <a href="#-mcp-tools"><img src="https://img.shields.io/badge/MCP-15_tools_(%2B3_opt--in),_3_resources_(%2B1_opt--in)-8B5CF6?style=flat-square" alt="15 MCP tools (+3 opt-in), 3 resources (+1 opt-in)"></a>
 <a href="#-conversation-store-every-agent-one-place"><img src="https://img.shields.io/badge/agent_readers-16-10B981?style=flat-square" alt="16 agent readers"></a>
 <a href="#-architecture-layers-and-ports"><img src="https://img.shields.io/badge/ports-13-0EA5E9?style=flat-square" alt="13 ports"></a>
 <a href="#-optional-adapters"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#evaluation"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>This isolated 0.8.0 preview remains on HOLD. Local validation results are in <a href="docs/testing/0.8.0.md">the 0.8.0 test record</a>. Measured 0.7.0 results are in <a href="docs/testing/0.7.0.md">the 0.7.0 test record</a>. The latest tagged release remains v0.5.0. This candidate has not been published.</sub>
+<sub>This branch is the 0.8.1 candidate. Local tags include v0.8.0 and v0.5.0. Publication is decided at release time, not by this file. Historical 0.8.0 validation notes are in <a href="docs/testing/0.8.0.md">the 0.8.0 test record</a>.</sub>
 
 </div>
 
@@ -75,7 +75,7 @@ agent CLIs / apps ──readers──► conversation store (local, redacted)
                                 read-only; they do not write the vault
 ```
 
-**On this branch (0.8.0 candidate), one line each:**
+**On this branch (0.8.1 candidate), one line each:**
 
 - The bounded recall kernel calls only the providers the boundary names. `Runtime.build_recall_kernel()` builds it. Default search stays `hybrid`.
 - `RecallProvider` adapters sit on that kernel. FTS and the conversation store are built in; QMD, bm25s, Qdrant, and remote run only when configured.
@@ -129,8 +129,12 @@ uv venv .venv && uv sync --frozen --extra dev   # or: python -m venv .venv && pi
 . .venv/bin/activate
 ```
 
+A default `uv venv` does not include pip. Where a doc installs a wheel with
+`--no-deps`, that environment uses
+`uv pip install --python <venv>/bin/python --no-deps <wheel>`.
+
 This installs two commands: `memfw` (CLI) and `memfw-mcp` (stdio MCP server).
-`memfw --version` prints the installed version (`memfw 0.6.0` on this branch); the release smoke test checks it.
+`memfw --version` prints the installed version (`memfw 0.8.1` on this branch); the release smoke test checks it.
 `memfw --help` groups the commands into Daily, Approval, Ops and Export panels.
 
 Create a vault, add a memory and search it:
@@ -210,7 +214,7 @@ rebuild: it detects the missing tables and degrades instead (no temporal filteri
 | Typed-edge graph | `graph rebuild`, `graph match --from X --path "about>broader*1..2><about" [--acyclic]` |
 | Privacy | `add --privacy LEVEL`, `update --privacy LEVEL`, `privacy legacy-default [LEVEL]`, `privacy new-default [LEVEL]` (levels `public`, `shared`, `local-private`) |
 | Review gate | `candidates`, `candidate-apply [--apply]`, `candidates-expire` (30-day TTL, never deletes), `record-proposal`, `approve-proposal`, `review` |
-| Retention | `budget`, `forget` (`fifo`, `lru`, `decay`, `salience`, `consolidate_then_forget`), `forget requests` (deletion requests staged over HTTP), `forget residue ID` (read-only: is a forgotten memory gone from every projection?), `tiers` / `tier` (hot and cold), `cold-archive`, `cold-restore`, `layer` / `layer-set`, `consolidate` |
+| Retention | `budget`, `forget` (`fifo`, `lru`, `decay`, `salience`, `consolidate_then_forget`), `forget requests` (deletion requests staged over HTTP), `forget residue ID` (read-only: is a forgotten memory gone from every projection?), `tiers` / `tiers plan` / `tier` (hot and cold), `cold-archive`, `cold-restore`, `layer` / `layer-set`, `consolidate` |
 | Related memories | `memory-related-build`, `memory-related` |
 | Projections | `okf export` / `okf validate` / `okf import` ([OKF v0.2](https://github.com/GoogleCloudPlatform/open-knowledge-format) bundles), `projection export` (files for an external recall backend such as QMD), `project obsidian` (a read-only Obsidian board), `notes` (a Markdown notes index), `code` (local code retrieval) |
 | Evaluation | `eval context SNAPSHOT` (context-pack coverage, waste, latency and token cost on a read-only snapshot), `eval causal` |
@@ -223,6 +227,32 @@ unless `MEMFW_EMBEDDING_ALLOW_REMOTE=1` (or `runtime.embedding.allow_remote: tru
 `--help`; global `--now` and `--id-seed` make runs deterministic for tests. Which capability is
 reachable from the CLI, MCP and HTTP (and why a gap is there) is in
 [`docs/cli-mcp-parity.md`](docs/cli-mcp-parity.md).
+
+### Optional tier decay
+
+`tier_decay` in `vault.yaml` is optional and off by default. Absent, or `enabled: false`, keeps current behavior.
+
+sample, not a default
+
+```yaml
+tier_decay:
+  enabled: true
+  by_type:
+    decision:         {half_life_days: 180, idle_days: 150}
+    preference:       {half_life_days: 180, idle_days: 150}
+    lesson:           {half_life_days: 90,  idle_days: 90}
+    experience-point: {half_life_days: 90,  idle_days: 90}
+    open-question:    {half_life_days: 14,  idle_days: 14}
+  by_epistemic: {}
+```
+
+Lookup order: anchor exempt, then type (case-sensitive exact), then epistemic (`experience` | `fact` | `judgment` | `inference`), then global (idle 30, strength 0.25, half-life 30, score 0.20).
+
+`memfw tiers run --idle-days` changes only the global idle days. Half-life is used only when the user sets `forget_policy: decay`.
+
+`memfw tiers plan --json [--table FILE] [--idle-days N]` is read-only: no vault writes, JSON counts and ids only, no body, title, or path.
+
+Illegal tables fail config loading the same way other illegal `vault.yaml` values do. Validate a file with `--table` before putting it in `vault.yaml`.
 
 ### Knowing what is not known
 
@@ -594,7 +624,8 @@ order and scores are unchanged). An empty answer says which kind of empty it is
   `legacy_privacy_default` when it is missing, `local-private` when that is unset), `privacy:`
   and `sensitivity:` tags and a top-level `sensitivity:` key; an unrecognised value is never
   admitted. A clearance is opt-in on every exit: the HTTP service (`MEMFW_READONLY_CLEARANCE`),
-  `okf export --clearance`, the notes server and the memfw MCP server (`MEMFW_MCP_CLEARANCE`).
+  `okf export --clearance`, the notes server, the memfw MCP server (`MEMFW_MCP_CLEARANCE`) and
+  `memfw memory-related` (`MEMFW_MCP_CLEARANCE`, judged against the vault at `--root`).
   Writes keep the level, and only a person may loosen it.
 - **No silent model calls.** Every model hook (`--backend`, `--summarize`, `--judge`,
   `--drafter`) is off by default, and a non-local one needs `--allow-cloud`; a non-local
@@ -623,9 +654,21 @@ order and scores are unchanged). An empty answer says which kind of empty it is
   with `mcp.attachments: true`.
 - **Forgetting is a request, then a check.** `memfw-http/3` `POST /forget` only stages a
   request for a person; hidden and missing targets answer the same 404, also on replay after
-  deletion. `memfw forget residue ID` checks, read-only, that a forgotten memory is gone from
-  the FTS index and the related, corroboration, usage and (optionally) entity projections, and names the
-  rebuild for each store that still has it.
+  deletion. A hard delete (`memfw delete --apply`, `forget run --action hard --apply`, an
+  approved delete proposal via `approve-proposal` or `review`) also removes the memory from
+  the related projection (with its vectors), the catalog (including its `meta` input row), the
+  bm25s adapter's builds and the corroboration and usage projections, and marks pending
+  Markdown and JSON candidates that reference it `target-deleted` (vault switch `delete:
+  {cascade_derived: false}` turns this off; a step that fails prints one stderr line, and
+  `memfw recover` replays the cascade after an interrupted delete). `memfw forget residue ID`
+  checks, read-only, that a forgotten memory is gone from the FTS index, those projections,
+  the staged candidates and (optionally) the entity projection, a handoff directory
+  (`--handoff-dir`) and OKF exports (`--okf-export`), and names the remedy for each store that
+  still has it; a store it cannot inspect (a directory it may not search, a symlink where a
+  store belongs, an unreadable registry) is `unverified` with a fixed `reason`
+  (`permission_denied`, `os_error`, `parse_error`; one stderr line names them, no path),
+  never clean; a conversation worker state
+  (`--worker-state`) whose summaries mention it is reported as `retained`, not residue.
 - **Human gate.** `permissions: propose_then_confirm` is the vault default: agents propose, a
   person applies (`candidate-apply`, `update`, `supersede`).
 - **Fail closed.** Under the `strict` policy, privacy (`privacy:`, `sensitivity:`) and
@@ -820,8 +863,8 @@ only as staged candidates or an explicit `attach proxy import`.
 
 | Adapter (wheel version) | Port | What it does | Status |
 |---|---|---|---|
-| `memfw-adapter-deepseek` (0.1.2) | `ModelBackend` | `conv-v2` summary and tags for the conversations worker; needs `conversations.cloud: true` and `DEEPSEEK_API_KEY` | merged |
-| `memfw-adapter-bm25s` (0.1.2) | `RecallProvider` | in-process bm25s 0.3.16 ranking with jieba; indexes only its `clearance` (default `public,shared`), hashed tokens outside the vault; `memfw-adapter-bm25s build` | merged |
+| `memfw-adapter-deepseek` (0.1.5) | `ModelBackend` | `conv-v2` summary and tags for the conversations worker; needs `conversations.cloud: true` and `DEEPSEEK_API_KEY` | merged |
+| `memfw-adapter-bm25s` (0.1.3) | `RecallProvider` | in-process bm25s 0.3.16 ranking with jieba; indexes only its `clearance` (default `public,shared`), hashed tokens outside the vault; `memfw-adapter-bm25s build` | merged |
 | `memfw-adapter-qdrant` (0.1.3) | `RecallProvider` | semantic recall over a Qdrant v1.20.x service (REST, stdlib); loopback unless `allow_remote: true`; `memfw-adapter-qdrant sync` sends only `public` / `shared` memories and stores no text | merged |
 | `memfw-adapter-qmd` (0.1.2) | `RecallProvider` ×2 | `qmd` (memory projections → memory ids) and `qmd-notes` (notes → `kh:` refs) over a running QMD 2.5.3 MCP server; never returns `local-private` or `unknown` | merged |
 | `memfw-adapter-pageindex` (0.1.2) | `RecallProvider` | PageIndex-style tree search over long documents (`kh:` and `att:…#page=` refs); `mode: titles` needs no model; `memfw-pageindex build-md \| import-tree \| list` | merged |
@@ -1017,14 +1060,9 @@ Full evidence and limits: [`docs/evaluation.md`](docs/evaluation.md).
 
 ## 📍 Status and boundaries
 
-The provisional 0.8.0 candidate on `codex/release-080-preview` remains on
-**HOLD**. The Python 3.11 full run has only the registered B2 timing failure.
-The Python 3.14 full run passed. The exact B2 node passed isolated reruns on
-both Python versions. Gitea run 305 completed 3/6 checks. The 0.7.0 recheck
-(run 306) completed 4/6. No qualifying receipts are available for the private
-paired evaluation or controlled live Fleet evaluation on this candidate.
-This candidate is not merged to `main`, tagged, or published. The latest tagged
-release is still **v0.5.0** (2026-11-20). The license is Apache-2.0. It runs
+This branch is the 0.8.1 candidate. Locally known tags include **v0.8.0** and
+**v0.5.0**. Whether it is merged, tagged, or published is a release decision
+and is not fixed here. The license is Apache-2.0. It runs
 offline on one machine. The product includes the vault and hash-linked event
 log, retention and the `10MB` budget, the disposable FTS5 index and the read
 path (per-term matching, concept aliases, multi-hop),

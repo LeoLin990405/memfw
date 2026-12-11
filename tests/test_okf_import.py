@@ -175,6 +175,149 @@ def test_foreign_concept_maps_type_and_keeps_unknown_fields(tmp_path: Path) -> N
     assert any("non-scalar tag" in warning for warning in result.warnings)
 
 
+def test_versionless_bundle_keeps_verified_in_unknown_fields(tmp_path: Path) -> None:
+    """A bundle with no okf_version keeps verified bytes on the candidate."""
+
+    bundle = tmp_path / "legacy"
+    bundle.mkdir()
+    (bundle / "one.md").write_text(
+        "---\n"
+        "type: Memory\n"
+        "title: t\n"
+        "description: d\n"
+        "verified: true\n"
+        "memfw:\n"
+        "  id: legacy-one\n"
+        "  privacy: public\n"
+        "---\n"
+        "\n"
+        "body\n",
+        encoding="utf-8",
+    )
+    (bundle / "false.md").write_text(
+        "---\n"
+        "type: Memory\n"
+        "title: f\n"
+        "verified: false\n"
+        "memfw:\n"
+        "  id: legacy-false\n"
+        "  privacy: public\n"
+        "---\n"
+        "\n"
+        "body false\n",
+        encoding="utf-8",
+    )
+    (bundle / "text.md").write_text(
+        "---\n"
+        "type: Memory\n"
+        "title: s\n"
+        "verified: kept-as-text\n"
+        "memfw:\n"
+        "  id: legacy-text\n"
+        "  privacy: public\n"
+        "---\n"
+        "\n"
+        "body text\n",
+        encoding="utf-8",
+    )
+    (bundle / "manifest.json").write_text(
+        json.dumps({"concept_count": 3, "generator": "synthetic"}),
+        encoding="utf-8",
+    )
+    result = import_okf(bundle, _vault(tmp_path / "vault").root, dry_run=False)
+    by_concept = {item.concept: item for item in result.items}
+    assert by_concept["one.md"].unknown_fields == ["verified"]
+    assert by_concept["false.md"].unknown_fields == ["verified"]
+    assert by_concept["text.md"].unknown_fields == ["verified"]
+    true_extra = read_candidate(str(by_concept["one.md"].candidate)).frontmatter["okf_import"]
+    false_extra = read_candidate(str(by_concept["false.md"].candidate)).frontmatter["okf_import"]
+    text_extra = read_candidate(str(by_concept["text.md"].candidate)).frontmatter["okf_import"]
+    assert true_extra["unknown_fields"]["verified"] is True
+    assert false_extra["unknown_fields"]["verified"] is False
+    assert text_extra["unknown_fields"]["verified"] == "kept-as-text"
+    assert "verified" not in true_extra
+
+    versioned = _bundle(tmp_path / "versioned")
+    _concept(
+        versioned,
+        "checked.md",
+        "type: Note\ntitle: Checked\nverified: true",
+        "A versioned concept does not move verified into unknown_fields.",
+    )
+    checked_result = import_okf(versioned, _vault(tmp_path / "versioned-vault").root, dry_run=False)
+    checked = next(row for row in checked_result.items if row.concept == "checked.md")
+    assert checked.status == "staged"
+    assert "verified" not in checked.unknown_fields
+
+
+def test_versionless_bundle_keeps_superseded_by_in_unknown_fields(tmp_path: Path) -> None:
+    """A bundle with no okf_version keeps superseded_by bytes on the candidate."""
+
+    bundle = tmp_path / "legacy"
+    bundle.mkdir()
+    (bundle / "source.md").write_text(
+        "---\n"
+        "type: Memory\n"
+        "title: old source\n"
+        "status: deprecated\n"
+        'superseded_by: "/wiki/sources/Heron Gateway Spec v2 Summary.md"\n'
+        "memfw:\n"
+        "  id: legacy-source\n"
+        "  privacy: public\n"
+        "---\n"
+        "\n"
+        "old source body\n",
+        encoding="utf-8",
+    )
+    (bundle / "concept.md").write_text(
+        "---\n"
+        "type: Memory\n"
+        "title: old concept\n"
+        "status: deprecated\n"
+        'superseded_by: "/wiki/concepts/Heron Default Port 8443.md"\n'
+        "memfw:\n"
+        "  id: legacy-concept\n"
+        "  privacy: public\n"
+        "---\n"
+        "\n"
+        "old concept body\n",
+        encoding="utf-8",
+    )
+    (bundle / "manifest.json").write_text(
+        json.dumps({"concept_count": 2, "generator": "synthetic"}),
+        encoding="utf-8",
+    )
+    result = import_okf(bundle, _vault(tmp_path / "vault").root, dry_run=False)
+    by_concept = {item.concept: item for item in result.items}
+    assert by_concept["source.md"].unknown_fields == ["superseded_by"]
+    assert by_concept["concept.md"].unknown_fields == ["superseded_by"]
+    source_extra = read_candidate(str(by_concept["source.md"].candidate)).frontmatter["okf_import"]
+    concept_path = str(by_concept["concept.md"].candidate)
+    concept_extra = read_candidate(concept_path).frontmatter["okf_import"]
+    assert source_extra["unknown_fields"]["superseded_by"] == (
+        "/wiki/sources/Heron Gateway Spec v2 Summary.md"
+    )
+    assert concept_extra["unknown_fields"]["superseded_by"] == (
+        "/wiki/concepts/Heron Default Port 8443.md"
+    )
+    assert source_extra["status"] == "deprecated"
+    assert "superseded_by" not in source_extra
+
+    versioned = _bundle(tmp_path / "versioned")
+    _concept(
+        versioned,
+        "checked.md",
+        'type: Note\ntitle: Checked\nsuperseded_by: "/wiki/concepts/Heron Default Port 8443.md"',
+        "A versioned concept keeps superseded_by as a standard field.",
+    )
+    checked_result = import_okf(versioned, _vault(tmp_path / "versioned-vault").root, dry_run=False)
+    checked = next(row for row in checked_result.items if row.concept == "checked.md")
+    assert checked.status == "staged"
+    assert "superseded_by" not in checked.unknown_fields
+    checked_extra = read_candidate(str(checked.candidate)).frontmatter["okf_import"]
+    assert checked_extra["superseded_by"] == "/wiki/concepts/Heron Default Port 8443.md"
+
+
 def test_untrusted_frontmatter_cannot_break_out_of_the_candidate(tmp_path: Path) -> None:
     bundle = _bundle(tmp_path)
     _concept(

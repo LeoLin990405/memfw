@@ -72,7 +72,7 @@ do not contain `memfw/__init__.py`, so this does not affect them.
 - **memfw does not depend on the wheels.** It still ships `src/memfw/ports` and
   `src/memfw/recall` itself; `import memfw.ports` and every memfw output are unchanged. Making
   memfw depend on `memfw-ports` (and re-export it) is a later step (architecture section 6).
-- **Versions.** Both wheels carry `memfw.ports.PORTS_API_VERSION` (semver, `0.4.0` since W1-1 added `EntailmentChecker`, the wiki formats and `Citation.ref`; `0.3.0` was K3's `ProjectionStore` and MM2a's `memfw.ports.proxies`), and
+- **Versions.** Both wheels carry `memfw.ports.PORTS_API_VERSION` (semver, `0.5.0` since adding `WorkingGraphStore` and the `file:` / `exp:` evidence ref parsers; `0.4.0` was W1-1's `EntailmentChecker`, the wiki formats and `Citation.ref`; `0.3.0` was K3's `ProjectionStore` and MM2a's `memfw.ports.proxies`), and
   `memfw-recall` pins `memfw-ports` to it; a test keeps the three equal. Bump it with every
   change to the ports API (major for a breaking one). The members pin their build backend
   (`hatchling==1.33.0`) and ship memfw's `LICENSE` and `NOTICE` (symlinks in each package
@@ -88,23 +88,24 @@ do not contain `memfw/__init__.py`, so this does not affect them.
 <!-- port-versions:start -->
 | Package | Version | Port | PORT_VERSION |
 |---|---|---|---|
-| `memfw-ports` | 0.4.0 | `RecallProvider` | 1 |
-| `memfw-ports` | 0.4.0 | `Projector` | 1 |
-| `memfw-ports` | 0.4.0 | `Ingestor` | 1 |
-| `memfw-ports` | 0.4.0 | `Deriver` | 1 |
-| `memfw-ports` | 0.4.0 | `Clock` | 1 |
-| `memfw-ports` | 0.4.0 | `IdGen` | 1 |
-| `memfw-ports` | 0.4.0 | `ClaimVerifier` | 1 |
-| `memfw-ports` | 0.4.0 | `ClaimStager` | 1 |
-| `memfw-ports` | 0.4.0 | `ContextSlotProvider` | 1 |
-| `memfw-ports` | 0.4.0 | `UsageSink` | 1 |
-| `memfw-ports` | 0.4.0 | `ModelBackend` | 1 |
-| `memfw-ports` | 0.4.0 | `ProjectionStore` | 1 |
-| `memfw-ports` | 0.4.0 | `EntailmentChecker` | 1 |
-| `memfw-recall` | 0.4.0 | `RecallProvider` | 1 |
+| `memfw-ports` | 0.5.0 | `RecallProvider` | 1 |
+| `memfw-ports` | 0.5.0 | `Projector` | 1 |
+| `memfw-ports` | 0.5.0 | `Ingestor` | 1 |
+| `memfw-ports` | 0.5.0 | `Deriver` | 1 |
+| `memfw-ports` | 0.5.0 | `Clock` | 1 |
+| `memfw-ports` | 0.5.0 | `IdGen` | 1 |
+| `memfw-ports` | 0.5.0 | `ClaimVerifier` | 1 |
+| `memfw-ports` | 0.5.0 | `ClaimStager` | 1 |
+| `memfw-ports` | 0.5.0 | `ContextSlotProvider` | 1 |
+| `memfw-ports` | 0.5.0 | `UsageSink` | 1 |
+| `memfw-ports` | 0.5.0 | `ModelBackend` | 1 |
+| `memfw-ports` | 0.5.0 | `ProjectionStore` | 1 |
+| `memfw-ports` | 0.5.0 | `EntailmentChecker` | 1 |
+| `memfw-ports` | 0.5.0 | `WorkingGraphStore` | 1 |
+| `memfw-recall` | 0.5.0 | `RecallProvider` | 1 |
 | `memfw-pipeline` | 0.1.0 | `Clock` | 1 |
-| `memfw-adapter-deepseek` | 0.1.2 | `ModelBackend` | 1 |
-| `memfw-adapter-bm25s` | 0.1.2 | `RecallProvider` | 1 |
+| `memfw-adapter-deepseek` | 0.1.5 | `ModelBackend` | 1 |
+| `memfw-adapter-bm25s` | 0.1.3 | `RecallProvider` | 1 |
 | `memfw-adapter-qdrant` | 0.1.3 | `RecallProvider` | 1 |
 | `memfw-adapter-qmd` | 0.1.2 | `RecallProvider` | 1 |
 | `memfw-adapter-remote` | 0.1.0 | `RecallProvider` | 1 |
@@ -130,7 +131,7 @@ scores come from the caller's own checker).
 <!-- ports-api-pins:start -->
 | Package | Version | memfw-ports | Uses |
 |---|---|---|---|
-| `memfw-wiki-gate` | 0.1.0 | 0.4.0 | `memfw.ports.wiki` formats, `Citation`, privacy levels |
+| `memfw-wiki-gate` | 0.1.0 | 0.5.0 | `memfw.ports.wiki` formats, `Citation`, privacy levels |
 <!-- ports-api-pins:end -->
 
 Standalone catalog packages (these are not ports API consumers):
@@ -138,9 +139,18 @@ Standalone catalog packages (these are not ports API consumers):
 <!-- catalog-packages:start -->
 | Package | Version | Direct dependencies |
 |---|---|---|
-| `memfw-catalog` | 0.1.0 | `memfw-catalog-contract==0.1.0` |
+| `memfw-catalog` | 0.2.0 | `memfw-catalog-contract==0.1.0` |
 | `memfw-catalog-contract` | 0.1.0 | none |
 <!-- catalog-packages:end -->
+
+Standalone MCP stdio & staged OCR ingest packages (these are not ports API consumers):
+
+<!-- standalone-packages:start -->
+| Package | Version | Direct dependencies |
+|---|---|---|
+| `memfw-mcp-stdio` | 0.1.0 | none |
+| `memfw-adapter-ocr-ingest` | 0.1.0 | `memfw-mcp-stdio==0.1.0`, `PyYAML==6.0.3` |
+<!-- standalone-packages:end -->
 
 - **Wheels only.** `uv build --wheel --package memfw-ports` (and `memfw-recall`). An sdist is
   not supported because the sources live outside the package directory. Editable installs of
@@ -780,6 +790,11 @@ index and builds the rows.
   their output is byte-identical; without a visible open question `two_stage` is too. An open
   question is itself recalled like any memory, with `type: open-question`. The tool
   description tells agents that either signal means "unknown: say so, don't guess".
+  With `mcp.fleet_recall_labels: true` (off by default), Fleet `recall` adds the same
+  open-question labels to its memory rows after fusion, so
+  they change no rank. Its question filter is the Fleet row admission without `since`.
+  Without the key, or with any other value, its reply is unlabelled (see
+  [local-ops-config.md](local-ops-config.md)).
 - **Payload.** `mode: "two_stage"`, `policy`, `errors` and `ambiguity` (from the answering
   providers' pages, as `fts` reports them), `recall` (`RecallLabels.as_dict()`) and
   `recall_metrics` (`RecallMetrics.as_dict()`). `recall` and `recall_metrics` never contain
@@ -812,7 +827,10 @@ runtime:
 
 - **Loading** (`memfw.runtime.recall_adapters`, used by `Runtime.recall_adapters`). The
   runtime imports each configured `module:factory` when a request first uses that
-  configuration. It calls the factory with a copy of `options` and injects `vault`
+  configuration. An omitted `options` and an empty mapping are the default.
+  An explicit null, like any other non-mapping value, is `bad_options` and the
+  factory is not called. v0.8.0 treated that null as an empty mapping.
+  It calls the factory with a copy of `options` and injects `vault`
   (the vault root) and `embedder` (the runtime's provider or `None`). The result must
   satisfy `RecallProvider` and have a unique name. A runtime can load up to eight adapters.
   It reuses providers for requests that accept the same `vault.yaml` generation. A
@@ -828,8 +846,18 @@ runtime:
   configuration before index or service work. These behaviors apply to the
   adapter wheels built from this release tree.
 - **Fail closed.** A malformed section or entry, a module that cannot be imported, a factory
-  that raises, a result that is not a provider or a taken name raise `RecallAdapterError`
-  (a `ValueError`) with one fixed code: `bad_config`, `bad_entry`, `bad_factory`,
+  that raises, a result that is not a provider or a taken name raise `RecallAdapterError`.
+  Importing the module, reading the factory attribute, or reading the provider name turns ordinary exceptions, including
+  `RuntimeError`, `SyntaxError`, `ImportError` and `OSError`, into `not_importable` or `not_a_provider`.
+  `KeyboardInterrupt` and `SystemExit` still propagate. Public entries show `config_error`
+  and omit the module text and the traceback. A successful `memory_status` still
+  reports `recall_adapter_error:bad_config` for an unacceptable factory or module.
+  That health label is the exception to the `config_error` query envelope, and it
+  does not echo the configuration value. Fleet recall `since` does not filter the
+  remote notes source: the gateway call has only `query` and `limit`. That filter,
+  the OKF case-insensitive volume collision, and the four script-path exemptions
+  stay on the 0.8.2 backlog. `RecallAdapterError` is a `ValueError`
+  with one fixed code: `bad_config`, `bad_entry`, `bad_factory`,
   `bad_options`, `reserved_option`, `bad_weight`, `bad_timeout`, `not_importable`,
   `factory_error`, `not_a_provider`, `duplicate_name`. An unreadable `vault.yaml` or one
   above 1,048,576 bytes reports `config_error`. An out-of-range adapter timeout reports
@@ -857,8 +885,11 @@ runtime:
 
 ### 4.1c Lifecycle source and notes index (`runtime.recall`)
 
-Two more `runtime.recall` keys wire production paths in (`memfw.runtime.recall_wiring`, read
-once per Runtime by `Runtime.recall_wiring`). Without them every output is unchanged
+Two more `runtime.recall` keys wire production paths in (`memfw.runtime.recall_wiring`).
+The next request reads the current `vault.yaml` generation. A restart is required only
+after changing `runtime.usage.enabled`, `runtime.search.record_access`,
+`runtime.context.current`, or `runtime.context.current_ttl_days`. Without the
+lifecycle and notes keys every output is unchanged
 (`tests/test_runtime_recall_wiring.py`, byte-identical to the base ref with
 `MEMFW_ARCH_BASE_REF`):
 

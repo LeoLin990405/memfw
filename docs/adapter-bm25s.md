@@ -1,6 +1,6 @@
 # bm25s recall adapter
 
-`packages/adapters/memfw-adapter-bm25s` (import `memfw_adapter_bm25s`, version 0.1.2) is a
+`packages/adapters/memfw-adapter-bm25s` (import `memfw_adapter_bm25s`, version 0.1.3) is a
 `RecallProvider` (see [Ports and the recall coordinator](ports-and-recall.md)) that ranks a
 vault's memories with [bm25s](https://github.com/xhluca/bm25s) inside the memfw process. It is
 a second lexical provider next to the built-in FTS: it returns `memory_id` refs, scores and
@@ -31,8 +31,12 @@ runtime:
 ```
 
 The MCP `memory_search` `mode=two_stage` coordinator then runs it beside FTS (and hybrid when
-an embedder is set) and fuses the lists. Every other mode is unchanged. The setting is read on
-the first `two_stage` call and kept until the server restarts. A malformed entry, or a factory
+an embedder is set) and fuses the lists. Every other mode is unchanged. The next request
+reads the current `vault.yaml` generation, so changing this setting does not require a
+restart. A restart is still required after changing `runtime.usage.enabled`,
+`runtime.search.record_access`, `runtime.context.current`, or
+`runtime.context.current_ttl_days`: a Runtime keeps the first successful read of those four.
+A malformed entry, or a factory
 that fails, makes `two_stage` return `config_error` rather than run
 without it; see [§4.1b in Ports and the recall coordinator](ports-and-recall.md#41b-operator-configured-recall-adapters).
 

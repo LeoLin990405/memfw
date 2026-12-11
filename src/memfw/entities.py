@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections.abc import Iterable
+from contextlib import closing
 from pathlib import Path
 
 from .core.repository import Repository
@@ -53,6 +54,17 @@ def load_dictionary(path: Path | str | None) -> tuple[str, ...]:
     )
 
 
+def _has_active_sqlite_sidecar(path: Path) -> bool:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                return True
+        except OSError:
+            return True
+    return False
+
+
 class EntityIndex:
     def __init__(self, path: Path | str, *, dictionary: Iterable[str] = ()) -> None:
         self.path = Path(path)
@@ -80,20 +92,40 @@ class EntityIndex:
         temporary.replace(self.path)
         return count
 
-    def search(self, query: str, *, limit: int = 50) -> list[str]:
-        if not self.path.exists():
+    def search(self, query: str, *, limit: int = 50, read_only: bool = False) -> list[str]:
+        if read_only:
+            if (
+                self.path.is_symlink()
+                or not self.path.is_file()
+                or _has_active_sqlite_sidecar(self.path)
+            ):
+                return []
+        elif not self.path.exists():
             return []
         entities = sorted(extract_entities(query, self.dictionary))
         if not entities:
             return []
+        placeholders = ",".join("?" for _ in entities)
+        sql = (
+            f"SELECT memory_id, COUNT(*) AS n FROM entities "
+            f"WHERE entity IN ({placeholders}) GROUP BY memory_id "
+            "ORDER BY n DESC, memory_id LIMIT ?"
+        )
+        params = (*[item.lower() for item in entities], limit)
+        if read_only:
+            try:
+                with closing(
+                    sqlite3.connect(
+                        f"{self.path.resolve().as_uri()}?mode=ro&immutable=1", uri=True
+                    )
+                ) as connection:
+                    connection.execute("PRAGMA query_only = ON")
+                    rows = connection.execute(sql, params).fetchall()
+            except (OSError, sqlite3.Error):
+                return []
+            return [str(row[0]) for row in rows]
         with sqlite3.connect(self.path) as connection:
-            placeholders = ",".join("?" for _ in entities)
-            rows = connection.execute(
-                f"SELECT memory_id, COUNT(*) AS n FROM entities "
-                f"WHERE entity IN ({placeholders}) GROUP BY memory_id "
-                "ORDER BY n DESC, memory_id LIMIT ?",
-                (*[item.lower() for item in entities], limit),
-            ).fetchall()
+            rows = connection.execute(sql, params).fetchall()
         return [str(row[0]) for row in rows]
 
 

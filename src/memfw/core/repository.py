@@ -29,6 +29,7 @@ from ..ports.privacy import (
     PRIVACY_LEVELS,
     legacy_default_from_config,
 )
+from ..ports.vault_yaml_io import MONEY_REJECT_TOKEN
 from ..storage.evidence import gate_evidence_classes
 from ..storage.markdown import MarkdownStorageMixin
 from ..storage.operations import MemoryOperationsMixin, lookup_current
@@ -100,6 +101,27 @@ _PROPOSAL_FIELDS = frozenset(
 )
 
 
+# Conversation prices and the run cost cap. ``Repository.read_config`` returns
+# the constructed value. The conversation service reads money spellings from the
+# same vault.yaml snapshot (``VaultYamlSnapshot.money_overrides``). The refusal
+# token is not written back: :meth:`Repository.configure` refuses it on the
+# three money keys only.
+_SENTINEL_MESSAGE = "bad_option: sentinel_value"
+_MONEY_KEYS = frozenset({"price_in_per_mtok", "price_out_per_mtok", "max_run_cost_usd"})
+
+
+def _money_sentinel(config: dict[str, Any]) -> bool:
+    """True when a conversation money key is still the refusal token."""
+
+    conversations = config.get("conversations")
+    if not isinstance(conversations, dict):
+        return False
+    options = conversations.get("options")
+    if not isinstance(options, dict):
+        return False
+    return any(options.get(key) == MONEY_REJECT_TOKEN for key in _MONEY_KEYS)
+
+
 class Repository(
     MarkdownStorageMixin,
     TransactionMixin,
@@ -146,25 +168,30 @@ class Repository(
     def init(self, /) -> None:
         self._init_data_layout()
         if not self.config_path.exists():
-            self.config_path.write_text(
-                "schema_version: 1\n"
-                "content_format: markdown-frontmatter\n"
-                "default_layer: current\n"
-                "default_tier: hot\n"
-                "permissions: propose_then_confirm\n"
-                "history_keep: 2\n"
-                "archive_keep_history: 1\n"
-                "log_keep_recent: 100\n"
-                "budget_level: 10MB\n"
-                "budget_mode: body\n"
-                "budget_scope: hot\n"
-                "anchor_always_hot: true\n"
-                "keyness_enabled: false\n"
-                "keyness_window: 20\n"
-                "keyness_top_k: 5\n"
-                "knowledge_protection_boost: 1.0\n"
-                "auto_enforce_on_write: false\n",
-                encoding="utf-8",
+            # Temp file, fsync, then os.replace. write_text truncates this inode
+            # first, so a reader that does not hold the lock can see a partial
+            # document. @_serialized already holds the vault lock; reuse it.
+            self._atomic_write(
+                self.config_path,
+                (
+                    b"schema_version: 1\n"
+                    b"content_format: markdown-frontmatter\n"
+                    b"default_layer: current\n"
+                    b"default_tier: hot\n"
+                    b"permissions: propose_then_confirm\n"
+                    b"history_keep: 2\n"
+                    b"archive_keep_history: 1\n"
+                    b"log_keep_recent: 100\n"
+                    b"budget_level: 10MB\n"
+                    b"budget_mode: body\n"
+                    b"budget_scope: hot\n"
+                    b"anchor_always_hot: true\n"
+                    b"keyness_enabled: false\n"
+                    b"keyness_window: 20\n"
+                    b"keyness_top_k: 5\n"
+                    b"knowledge_protection_boost: 1.0\n"
+                    b"auto_enforce_on_write: false\n"
+                ),
             )
 
     def ensure_legacy_search_layout(self) -> None:
@@ -229,7 +256,10 @@ class Repository(
 
     def read_config(self) -> dict[str, Any]:
         """Read and validate YAML configuration without silently changing defaults."""
-        return self._validate_config_mapping(read_vault_yaml(self.root).checked_config())
+        try:
+            return self._validate_config_mapping(read_vault_yaml(self.root).checked_config())
+        except RecursionError as exc:
+            raise IntegrityError("嵌套过深") from exc
 
     def legacy_privacy_default(self) -> str:
         """Level of memories with no ``privacy`` field (``legacy_privacy_default``).
@@ -260,6 +290,11 @@ class Repository(
         """``write.tombstone_check``. Absent or invalid → on."""
 
         return self._config_flag("write", "tombstone_check", default=True)
+
+    def read_context_bytes(self, memory_id: str) -> bytes:
+        """Read the current Markdown snapshot used by the core context pack."""
+
+        return (self.memories_dir / f"{memory_id}.md").read_bytes()
 
     def new_privacy_default(self) -> str | None:
         """Level stamped on new memories that set none (``new_privacy_default``).
@@ -307,9 +342,12 @@ class Repository(
             raise IntegrityError("history_keep must be greater than zero")
         if "log_keep_recent" in raw and raw["log_keep_recent"] == 0:
             raise IntegrityError("log_keep_recent must be greater than zero")
-        if raw.get("budget_mode", "body") not in {"body", "total"}:
+        # Check the type first: a list or a mapping cannot be looked up in a set.
+        budget_mode = raw.get("budget_mode", "body")
+        if not isinstance(budget_mode, str) or budget_mode not in {"body", "total"}:
             raise IntegrityError("budget_mode must be body or total")
-        if raw.get("budget_scope", "hot") not in {"hot", "all"}:
+        budget_scope = raw.get("budget_scope", "hot")
+        if not isinstance(budget_scope, str) or budget_scope not in {"hot", "all"}:
             raise IntegrityError("budget_scope must be hot or all")
         if not isinstance(raw.get("auto_enforce_on_write", False), bool):
             raise IntegrityError("auto_enforce_on_write must be boolean")
@@ -332,7 +370,13 @@ class Repository(
             raise IntegrityError("knowledge_protection_boost must be a non-negative finite number")
         import math
 
-        if not math.isfinite(protection_boost):
+        try:
+            finite = math.isfinite(protection_boost)
+        except OverflowError:
+            # An integer past the float range has no finite float value
+            # (the same rule as memfw.tiers.table._is_finite_number).
+            finite = False
+        if not finite:
             raise IntegrityError("knowledge_protection_boost must be a non-negative finite number")
         for privacy_key in (LEGACY_PRIVACY_KEY, NEW_PRIVACY_KEY):
             configured = raw.get(privacy_key)
@@ -345,6 +389,11 @@ class Repository(
             raise IntegrityError("keyness_reference_path must be a string or null")
         validate_attachment_config(raw)
         validate_proxy_config(raw)
+        if "tier_decay" in raw:
+            # Local import: tiers sits below the vault facade. Absent key is a no-op.
+            from memfw.tiers.table import parse_tier_table
+
+            parse_tier_table(raw["tier_decay"])
         return raw
 
     @_serialized
@@ -352,6 +401,8 @@ class Repository(
         """Atomically replace validated config and record only old/new config hashes."""
         if not isinstance(config, dict):
             raise IntegrityError("Vault configuration must be a YAML mapping")
+        if _money_sentinel(config):
+            raise IntegrityError(_SENTINEL_MESSAGE)
         candidate = yaml.safe_dump(config, allow_unicode=True, sort_keys=False).encode("utf-8")
         if len(candidate) > MAX_VAULT_YAML_BYTES:
             raise VaultYamlReadError("config_too_large")

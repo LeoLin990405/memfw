@@ -80,6 +80,7 @@ from .conversations import (
     FIELD_CHARS,
     SUMMARY_CHARS,
     TEXT_CHARS,
+    _sync_sessions,
     store_writer_lock,
     turn_digest,
 )
@@ -442,6 +443,8 @@ def _pass(
                 else set()
             )
             if write:
+                if table == TURNS_TABLE:
+                    _sync_sessions(connection)
                 connection.execute("COMMIT")
         except BaseException:
             if write and connection.in_transaction:

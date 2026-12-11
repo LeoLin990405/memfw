@@ -35,7 +35,13 @@ from ._ports import (
 
 
 def vault_key(root: Path | str) -> str:
-    """The first 24 hex digits of sha256 of the vault's resolved path (as memfw's usage store)."""
+    """The first 24 hex digits of sha256 of the vault's resolved path, as spelled.
+
+    This is memfw's earlier usage key; memfw's own key now uses the stored
+    letter case while the delete-cascade switch is on, so the two differ for
+    a vault named in another case. The delete cascade does not use this key
+    (``forget residue`` reads Qdrant through its manifest).
+    """
 
     resolved = str(Path(root).expanduser().resolve())
     return hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:24]

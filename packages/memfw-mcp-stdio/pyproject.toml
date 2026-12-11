@@ -1,0 +1,23 @@
+# memfw-mcp-stdio: hardened, standard-library-only MCP stdio client shared by
+# memfw adapters. Runs a configured MCP server as a child process over
+# stdin/stdout with bounded I/O queues, scrubbed child environment, process-group
+# cleanup, and closed-vocabulary errors.
+#
+# Build a wheel:  uv build --wheel --package memfw-mcp-stdio
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "memfw-mcp-stdio"
+version = "0.1.0"
+description = "Hardened standard-library-only MCP stdio client for memfw adapters"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+# Symlinks to memfw's own LICENSE and NOTICE (one copy of the text).
+license-files = ["LICENSE", "NOTICE"]
+dependencies = []
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/memfw_mcp_stdio"]

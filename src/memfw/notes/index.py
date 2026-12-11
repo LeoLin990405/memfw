@@ -34,10 +34,17 @@ from typing import Any, Final, Protocol, TypedDict
 
 import yaml
 
-from ..index.fts_terms import MAX_TERMS, query_terms, short_terms_clause, split_short_terms
-from ..note_keywords import plan_note_query, record_note_keywords
+from ..index.fts_terms import (
+    MAX_TERMS,
+    has_cjk,
+    query_terms,
+    short_terms_clause,
+    split_short_terms,
+)
+from ..note_keywords import NoteQueryPlan, plan_note_query, record_note_keywords
 from ..ports.fts import run_fts_match
 from ..ports.searchable import is_change_event
+from . import cjk_scoring
 from . import http as notes_http
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -655,6 +662,8 @@ def note_file_inside_root(path: Path, root: Path) -> bool:
 
 Filters = tuple[list[str], list[object]]
 NO_FILTERS: Filters = ([], [])
+#: Temporary table of the notes ``NotesIndex.cjk_joint_admit`` admits.
+_JOINT_ADMITTED: Final = "memfw_joint_admitted_notes"
 
 
 #: The name this helper had before it was public (kept for existing callers).
@@ -729,8 +738,48 @@ def _is_change_event_sql(tags_json: object, frontmatter: object) -> int:
     return 0
 
 
+def _has_active_sqlite_sidecar(path: Path) -> bool:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+class _closing_connection:
+    """Minimal closing context manager for SQLite connections (avoids shifting line numbers)."""
+
+    __slots__ = ("_conn",)
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self._conn
+
+    def __exit__(self, *_exc: object) -> None:
+        self._conn.close()
+
+
 class NotesIndex:
     """SQLite-backed section index. All writes are explicit; search is read-only."""
+
+    diagnostic = False
+    #: Class defaults, so an instance made without ``__init__`` keeps the
+    #: original ``_fts_search`` path (``"off"``).
+    cjk_short_scoring: str = cjk_scoring.DEFAULT_CJK_SHORT_SCORING
+    cjk_short_scoring_failed: bool = False
+    cjk_short_scoring_max_sections: int = cjk_scoring.DEFAULT_MAX_SECTIONS
+    #: Why the joint scoring was last skipped (``"size"``/``"admission"``), or
+    #: ``None``; set here, reset and reported by the caller like ``_failed``.
+    cjk_short_scoring_skipped: str | None = None
+    #: The caller's admission for the joint scoring only (``note path ->
+    #: visible``), applied when the search has no ``path_admit`` of its own;
+    #: ``MemoryHybridRetriever`` sets it per search. ``None``: the filters alone.
+    cjk_joint_admit: Callable[[str], bool] | None = None
 
     def __init__(
         self,
@@ -741,9 +790,28 @@ class NotesIndex:
         allow_remote: bool | None = None,
         legacy_privacy_default: str = "local-private",
         catalog_embedder_switch: str = CATALOG_EMBEDDER_NOTES_ENV,
+        read_only: bool = False,
+        diagnostic: bool = False,
+        cjk_short_scoring: str = cjk_scoring.DEFAULT_CJK_SHORT_SCORING,
+        cjk_short_scoring_max_sections: int = cjk_scoring.DEFAULT_MAX_SECTIONS,
     ) -> None:
+        self.diagnostic = diagnostic
         self.db_path = Path(db_path)
+        self.cjk_short_scoring_max_sections = cjk_scoring.validate_max_sections(
+            cjk_short_scoring_max_sections
+        )
+        self.cjk_short_scoring_skipped = None
+        self.cjk_joint_admit = None
+        #: ``search.fts.cjk_short_scoring`` (``memfw.notes.cjk_scoring``):
+        #: ``"bm25"`` scores a query's CJK short terms together with its long
+        #: terms on a trigram index; ``"off"`` (the default) keeps the
+        #: original order. Only ``MemoryHybridRetriever`` passes it.
+        self.cjk_short_scoring = cjk_scoring.validate_cjk_short_scoring(cjk_short_scoring)
+        #: Set (never cleared here) when the joint scoring failed and the
+        #: original order was returned; the caller resets and reports it.
+        self.cjk_short_scoring_failed = False
         self.embedder = embedder
+        self.read_only = read_only
         self.catalog_embedder_switch = catalog_embedder_switch
         self.catalog_embedder_enabled = catalog_embedder_opt_in(
             switch=catalog_embedder_switch
@@ -814,7 +882,22 @@ class NotesIndex:
             self._set_tokenizer(stored)
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path)
+        if self.diagnostic:
+            uri = f"{self.db_path.absolute().as_uri()}?mode=ro&immutable=1"
+            connection = sqlite3.connect(uri, uri=True)
+            connection.execute("PRAGMA temp_store=MEMORY")
+        elif self.read_only:
+            if (
+                self.db_path.is_symlink()
+                or not self.db_path.is_file()
+                or _has_active_sqlite_sidecar(self.db_path)
+            ):
+                raise FileNotFoundError(self.db_path)
+            uri = f"{self.db_path.resolve().as_uri()}?mode=ro&immutable=1"
+            connection = sqlite3.connect(uri, uri=True)
+            connection.execute("PRAGMA query_only=ON")
+        else:
+            connection = sqlite3.connect(self.db_path)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         connection.create_function("memfw_has_tags", 3, _has_tags, deterministic=True)
@@ -894,12 +977,23 @@ class NotesIndex:
 
     def count_admitted_notes(
         self, path_admit: Callable[[str], bool], *, change_event_mode: str,
+        cap: int | None = None,
     ) -> int:
-        """Count notes in the same scope used to choose search candidates."""
+        """Count notes in the same scope used to choose search candidates.
+
+        ``cap`` stops the count once it reaches that many (``None``: count all),
+        so a caller that only compares the count with a bound does not admit
+        the rest of the vault.
+        """
 
         with closing(self._connect()) as connection:
             filters = self._filters(connection, change_event_mode=change_event_mode)
-            return sum(1 for _ in self._admitted_note_ids(connection, filters, path_admit))
+            admitted = self._admitted_note_ids(connection, filters, path_admit)
+            if cap is not None:
+                from itertools import islice  # local: keeps the module's line numbers
+
+                admitted = islice(admitted, max(0, cap))
+            return sum(1 for _ in admitted)
 
     def _load_vec(self, connection: sqlite3.Connection) -> bool:
         try:
@@ -935,8 +1029,18 @@ class NotesIndex:
         from memfw_catalog_contract.fingerprints import check_embedder
 
         stored = ""
-        if self.db_path.is_file():
-            with self._connect() as connection:
+        if self.read_only:
+            try:
+                with _closing_connection(self._connect()) as connection:
+                    if self._has_table(connection, "meta"):
+                        row = connection.execute(
+                            "SELECT value FROM meta WHERE key='embedding_fingerprint'"
+                        ).fetchone()
+                        stored = str(row[0] or "") if row is not None else ""
+            except FileNotFoundError:
+                return None
+        elif self.db_path.is_file():
+            with _closing_connection(self._connect()) as connection:
                 if self._has_table(connection, "meta"):
                     row = connection.execute(
                         "SELECT value FROM meta WHERE key='embedding_fingerprint'"
@@ -1038,6 +1142,8 @@ class NotesIndex:
         return self._segment(text)
 
     def initialize(self) -> None:
+        if self.read_only:
+            raise PermissionError("NotesIndex is read-only")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
             self._load_vec(connection)
@@ -1143,27 +1249,42 @@ class NotesIndex:
     def status(self) -> dict[str, Any]:
         if not self.db_path.exists():
             return {"exists": False, "notes": 0, "sections": 0, "vectors": 0}
-        with self._connect() as connection:
-            self._load_vec(connection)
-            self._use_stored_tokenizer(connection)
-            notes = connection.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
-            sections = connection.execute("SELECT COUNT(*) FROM sections").fetchone()[0]
-            vectors = 0
-            if self.vec_enabled:
-                try:
-                    vectors = connection.execute("SELECT COUNT(*) FROM vec_sections").fetchone()[0]
-                except sqlite3.OperationalError:
-                    vectors = 0
+        with _closing_connection(self._connect()) as connection:
+            return self.read_status(connection)
+
+    def read_status(
+        self, connection: sqlite3.Connection, *, overview: bool = False
+    ) -> dict[str, Any]:
+        """Read status from a caller-managed connection using sqlite3.Row."""
+        self._load_vec(connection)
+        self._use_stored_tokenizer(connection)
+        notes = connection.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+        sections = connection.execute("SELECT COUNT(*) FROM sections").fetchone()[0]
+        vector_table = "vec_sections" if self.vec_enabled else "section_vectors"
+        if overview:
+            if self._has_table(connection, "vec_sections"):
+                if not self.vec_enabled:
+                    from ..core.status_sqlite import StatusDatabaseUnavailable
+
+                    raise StatusDatabaseUnavailable("SQLite vector extension unavailable")
+                vector_table = "vec_sections"
             else:
-                try:
-                    vectors = connection.execute("SELECT COUNT(*) FROM section_vectors").fetchone()[
-                        0
-                    ]
-                except sqlite3.OperationalError:
-                    vectors = 0
-            meta = {
-                row["key"]: row["value"] for row in connection.execute("SELECT key,value FROM meta")
-            }
+                # A portable index can be reopened where sqlite-vec is installed.
+                vector_table = "section_vectors"
+        vectors = 0
+        pending = 0
+        if not overview or self._has_table(connection, vector_table):
+            try:
+                vectors = connection.execute(f"SELECT COUNT(*) FROM {vector_table}").fetchone()[0]
+                if overview:
+                    pending = self._pending_vectors(connection, vector_table)
+            except sqlite3.OperationalError:
+                if overview:
+                    raise
+        meta_query = "SELECT key,value FROM meta"
+        if overview:
+            meta_query += " WHERE key = 'dimension'"
+        meta = {row["key"]: row["value"] for row in connection.execute(meta_query)}
         return {
             "exists": True,
             "notes": notes,
@@ -1171,6 +1292,7 @@ class NotesIndex:
             "vectors": vectors,
             "fts_tokenizer": self.fts_tokenizer,
             "vec_enabled": self.vec_enabled,
+            **({"pending_embeddings": pending} if overview else {}),
             **meta,
         }
 
@@ -1445,14 +1567,22 @@ class NotesIndex:
 
         if self.embedder is None or not self.db_path.is_file():
             return 0
-        with self._connect() as connection:
+        if self.read_only and (
+            self.db_path.is_symlink() or _has_active_sqlite_sidecar(self.db_path)
+        ):
+            return 0
+        with _closing_connection(self._connect()) as connection:
             self._load_vec(connection)
             table = "vec_sections" if self.vec_enabled else "section_vectors"
             if not self._has_table(connection, table):
                 return 0
-            row = connection.execute(
-                f"SELECT COUNT(*) FROM sections WHERE id NOT IN (SELECT section_id FROM {table})"
-            ).fetchone()
+            return self._pending_vectors(connection, table)
+
+    @staticmethod
+    def _pending_vectors(connection: sqlite3.Connection, table: str) -> int:
+        row = connection.execute(
+            f"SELECT COUNT(*) FROM sections WHERE id NOT IN (SELECT section_id FROM {table})"
+        ).fetchone()
         return int(row[0] or 0)
 
     def _fts_terms(self, needle: str) -> list[str]:
@@ -1468,7 +1598,8 @@ class NotesIndex:
         if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
             phrase = stripped[1:-1].strip()
             return [phrase] if len(phrase) >= 2 else []
-        base = query_terms(stripped, self.fts_tokenizer)
+        tokenizer = "trigram" if self.diagnostic and stripped.isascii() else self.fts_tokenizer
+        base = query_terms(stripped, tokenizer)
         tokens: list[str] = []
         for term in base:
             tokens.append(term)
@@ -1524,6 +1655,13 @@ class NotesIndex:
             return []
         terms = self._fts_terms(needle)
         long_terms, short_terms = split_short_terms(terms, self.fts_tokenizer)
+        if self.cjk_short_scoring == "bm25" and short_terms:
+            joint = self._fts_search_cjk_joint(
+                connection, needle, long_terms, short_terms, limit, filters,
+                scoped=scoped_corpus,
+            )
+            if joint is not None:
+                return joint
         rows: list[sqlite3.Row] = []
         if long_terms:
             expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in long_terms)
@@ -1579,6 +1717,95 @@ class NotesIndex:
             rows = _substring_rows(connection, needle, limit, filters)
         return [(int(row["id"]), float(row["score"])) for row in rows[:limit]]
 
+    def _fts_search_cjk_joint(
+        self,
+        connection: sqlite3.Connection,
+        needle: str,
+        long_terms: list[str],
+        short_terms: list[str],
+        limit: int,
+        filters: Filters,
+        *,
+        scoped: bool = False,
+    ) -> list[tuple[int, float]] | None:
+        """Joint BM25 ranking (``memfw.notes.cjk_scoring``), or ``None`` for the original path.
+
+        ``None`` unless the index is trigram, the query is not a quoted
+        phrase and a short term contains a CJK character; also ``None``
+        when nothing matched (the original path then probes by substring),
+        on a database error (``cjk_short_scoring_failed`` is set), when
+        ``cjk_joint_admit`` raised, or when the sections the call can see
+        (filters and admission) outnumber the cap (``cjk_short_scoring_skipped``).
+
+        Candidates and statistics use only the sections the filters keep
+        and, when the search is not already ``scoped`` by ``path_admit``,
+        the notes ``cjk_joint_admit`` admits: a section the caller cannot
+        see never changes a visible section's score.
+        """
+
+        if self.fts_tokenizer != "trigram":
+            return None
+        if len(needle) >= 2 and needle[0] == '"' and needle[-1] == '"':
+            return None
+        if not any(has_cjk(term) for term in short_terms):
+            return None
+        suffix, parameters = _where(filters)
+        try:
+            admit = None if scoped else self.cjk_joint_admit
+            if admit is not None:
+                if not self._joint_admission_table(connection, filters, admit):
+                    self.cjk_short_scoring_skipped = cjk_scoring.SKIPPED_ADMISSION
+                    return None
+                suffix += f" AND n.id IN (SELECT id FROM {_JOINT_ADMITTED})"
+            # The cap counts only the sections this call can see (after the
+            # admission; ``scoped`` filters already hold ``path_admit``), so
+            # hidden memories never decide whether the joint scoring runs.
+            in_scope = connection.execute(
+                "SELECT count(*) FROM sections s JOIN notes n ON n.id=s.note_id WHERE 1" + suffix,
+                parameters,
+            ).fetchone()
+            if int(in_scope[0] or 0) > self.cjk_short_scoring_max_sections:
+                self.cjk_short_scoring_skipped = cjk_scoring.SKIPPED_SIZE
+                return None
+            ranked = cjk_scoring.joint_search(
+                connection,
+                long_terms=long_terms,
+                short_terms=short_terms,
+                where_suffix=suffix,
+                where_parameters=parameters,
+                limit=limit,
+                run_match=run_fts_match,
+                short_clause=short_terms_clause,
+            )
+        except sqlite3.Error:
+            self.cjk_short_scoring_failed = True
+            return None
+        return ranked or None
+
+    def _joint_admission_table(
+        self, connection: sqlite3.Connection, filters: Filters, admit: Callable[[str], bool],
+    ) -> bool:
+        """Fill the temporary table of notes ``admit`` keeps (once per connection).
+
+        ``False`` when ``admit`` raised: no table is made and the caller keeps
+        the original order rather than score over unadmitted notes.
+        """
+
+        if connection.execute(
+            "SELECT 1 FROM sqlite_temp_master WHERE name=?", (_JOINT_ADMITTED,)
+        ).fetchone():
+            return True
+        try:
+            admitted = list(self._admitted_note_ids(connection, filters, admit))
+        except sqlite3.Error:
+            raise
+        except Exception:  # noqa: BLE001 - a caller admission that fails admits nothing
+            return False
+        connection.execute("PRAGMA temp_store=MEMORY")
+        connection.execute(f"CREATE TEMP TABLE {_JOINT_ADMITTED}(id INTEGER PRIMARY KEY)")
+        connection.executemany(f"INSERT INTO {_JOINT_ADMITTED}(id) VALUES (?)", admitted)
+        return True
+
     def _vector_search(
         self,
         connection: sqlite3.Connection,
@@ -1595,8 +1822,12 @@ class NotesIndex:
         try:
             vector = _embed(self.embedder, [query], role="query")[0]
         except Exception:  # noqa: BLE001 - degrade to FTS
+            if self.diagnostic:
+                raise
             return []
         if len(vector) != self._dimension():
+            if self.diagnostic:
+                raise ValueError("invalid query vector")
             return []
         stored = (
             connection.execute("SELECT value FROM meta WHERE key='embedding_identity'").fetchone()
@@ -1604,6 +1835,8 @@ class NotesIndex:
             else None
         )
         if stored is not None and str(stored[0]) != self._embedder_identity():
+            if self.diagnostic:
+                raise EmbedderMismatchError()
             return []  # vectors from another embedder; reindex rebuilds them
         allowed: set[int] | None = None
         suffix, filter_parameters = _where(filters)
@@ -1636,8 +1869,12 @@ class NotesIndex:
                     ).fetchall()
                 return [(int(row["section_id"]), float(row["distance"])) for row in rows]
             except sqlite3.OperationalError:
+                if self.diagnostic:
+                    raise
                 return []
         if not self._has_table(connection, "section_vectors"):
+            if self.diagnostic:
+                raise ValueError("vector projection unavailable")
             return []
         rows = connection.execute("SELECT section_id,dim,data FROM section_vectors").fetchall()
         scored: list[tuple[int, float]] = []
@@ -1709,7 +1946,12 @@ class NotesIndex:
                 )
                 filters[0].append("n.id IN (SELECT id FROM memfw_admitted_notes)")
             lexical_mode = mode in {"fts", "hybrid"}
-            plan = plan_note_query(query) if lexical_mode else None
+            plan = None
+            if lexical_mode:
+                plan = (
+                    NoteQueryPlan("off", query, "", "")
+                    if self.diagnostic else plan_note_query(query)
+                )
             lexical_options = {"scoped_corpus": True} if path_admit is not None else {}
             lexical = (
                 self._fts_search(connection, plan.search_text, candidate_limit, filters,
@@ -1719,6 +1961,9 @@ class NotesIndex:
             )
             if plan is not None and plan.shadow_text:
                 started = time.perf_counter()
+                # The shadow query never reports for the primary one: its
+                # joint-scoring flags are dropped (fix-cjk-short-term-scoring).
+                primary_flags = (self.cjk_short_scoring_failed, self.cjk_short_scoring_skipped)
                 try:
                     shadow_rows = self._fts_search(
                         connection, plan.shadow_text, candidate_limit, filters,
@@ -1734,6 +1979,15 @@ class NotesIndex:
                         shadow_hits=len(shadow_rows),
                         elapsed_ms=elapsed_ms,
                     )
+                finally:
+                    if self.cjk_short_scoring_failed and not primary_flags[0]:
+                        # Fixed text, no query: the shadow log only.
+                        import logging
+
+                        logging.getLogger(__name__).info(
+                            "note_keywords_shadow %s", cjk_scoring.CJK_SHORT_SCORING_FAILED,
+                        )
+                    self.cjk_short_scoring_failed, self.cjk_short_scoring_skipped = primary_flags
             elif plan is not None and plan.reason:
                 record_note_keywords(plan.reason)
             semantic = (

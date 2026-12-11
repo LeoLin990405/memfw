@@ -34,6 +34,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from yaml.events import AliasEvent
+from yaml.nodes import Node
 
 from memfw.core.errors import MemfwError
 from memfw.core.repository import Repository
@@ -68,6 +70,7 @@ from .profile import (
     OKF_STANDARD_KEYS,
     OKF_V03_VERSION,
     NoAliasLoader,
+    declared_okf_version,
     is_absent,
     is_valid_date_or_offset_datetime,
     normalize_tags_value,
@@ -91,7 +94,11 @@ KNOWN_FIELDS = frozenset(
 )
 _TITLE_MAX = 200
 #: v0.8.0 kept these when the key was present, even if the value was empty.
-_LEGACY_EMPTY_PROVENANCE = frozenset({"resource", "sources"})
+_LEGACY_EMPTY_PROVENANCE = frozenset({
+    "description", "resource", "status", "sources", "generated",
+})
+#: v0.8.0 stored these as unknown bytes on a versionless bundle.
+_LEGACY_UNKNOWN_STANDARD = frozenset({"superseded_by", "verified", "stale_after"})
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
@@ -308,14 +315,29 @@ def check_bundle_paths(bundle: Path | str) -> list[str]:
     return _snapshot(bundle).errors
 
 
-def _parse_concept(rel: str, data: bytes) -> tuple[dict[str, Any], str]:
+class _LegacyNoAliasLoader(yaml.SafeLoader):
+    """Unversioned bundles keep the v0.8.0 scalar rendering, including timestamps."""
+
+    def compose_node(self, parent: Node | None, index: Any) -> Node | None:
+        if self.check_event(AliasEvent):
+            raise yaml.YAMLError("YAML aliases are not accepted in OKF frontmatter")
+        event = self.peek_event()  # type: ignore[no-untyped-call]
+        if getattr(event, "anchor", None) is not None:
+            raise yaml.YAMLError("YAML anchors are not accepted in OKF frontmatter")
+        return super().compose_node(parent, index)
+
+
+def _parse_concept(
+    rel: str, data: bytes, *, legacy: bool = False,
+) -> tuple[dict[str, Any], str]:
     """Frontmatter and body of one concept, re-checked on the bytes read."""
     text = data.decode("utf-8")
     match = FRONTMATTER_RE.match(text)
     if match is None:
         raise OkfImportError(f"{rel}: missing YAML frontmatter")
+    loader = _LegacyNoAliasLoader if legacy else _NoAliasLoader
     try:
-        front = yaml.load(match.group(1), Loader=_NoAliasLoader) or {}  # noqa: S506
+        front = yaml.load(match.group(1), Loader=loader) or {}  # noqa: S506
     except (yaml.YAMLError, ValueError) as exc:
         raise OkfImportError(f"{rel}: invalid YAML: {exc}") from exc
     except RecursionError as exc:
@@ -352,12 +374,22 @@ def _bundle_id(base: Path, manifest: dict[str, Any]) -> str:
     return f"name:{base.name}"
 
 
-def _tags(front: dict[str, Any], concept_type: str, warnings: list[str], rel: str) -> list[str]:
+def _tags(
+    front: dict[str, Any], concept_type: str, warnings: list[str], rel: str, *,
+    legacy: bool = False,
+) -> list[str]:
     raw = front.get("tags")
     tags: list[str] = []
+    if legacy:
+        # v0.8.0 kept a scalar tags value out of the candidate and warned.
+        if isinstance(raw, list):
+            pass
+        elif raw is not None:
+            warnings.append(f"{rel}: tags is not a list; ignored")
+            raw = None
     if is_absent(raw):
         pass
-    elif isinstance(raw, (str, int, float)) and not isinstance(raw, bool):
+    elif not legacy and isinstance(raw, (str, int, float)) and not isinstance(raw, bool):
         text = str(raw).strip()
         if text and "\n" not in text:
             tags.append(text)
@@ -545,12 +577,6 @@ def _imported_privacy(raw_memfw: Any, front: dict[str, Any] | None = None) -> st
     return max(resolved_levels, key=lambda lvl: _PRIVACY_STRICTNESS.get(lvl, 2))
 
 
-def _declared_okf_version(value: Any) -> str | None:
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    return None
-
-
 def _explicit_okf_version(files: dict[str, bytes]) -> str | None:
     """Version written in this snapshot, or None when nothing declares one.
 
@@ -563,7 +589,7 @@ def _explicit_okf_version(files: dict[str, bytes]) -> str | None:
         manifest = parse_bundle_manifest(files.get("manifest.json"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         manifest = {}
-    manifest_version = _declared_okf_version(manifest.get("okf_version"))
+    manifest_version = declared_okf_version(manifest.get("okf_version"))
     if manifest_version is not None:
         versions.append(manifest_version)
     index = files.get("index.md")
@@ -572,7 +598,7 @@ def _explicit_okf_version(files: dict[str, bytes]) -> str | None:
             front, _, _ = parse_frontmatter(index.decode("utf-8"))
         except UnicodeDecodeError:
             front = None
-        index_version = _declared_okf_version(front.get("okf_version") if front else None)
+        index_version = declared_okf_version(front.get("okf_version") if front else None)
         if index_version is not None:
             versions.append(index_version)
     if OKF_V03_VERSION in versions:
@@ -595,7 +621,7 @@ def _render(
     keep_explicit_empty: bool = False,
     vault: Path | None = None,
 ) -> tuple[str, tuple[str, ...], dict[str, Any]]:
-    tags = _tags(front, concept_type, warnings, rel)
+    tags = _tags(front, concept_type, warnings, rel, legacy=keep_explicit_empty)
     provenance: dict[str, Any] = {
         "bundle": bundle_name,
         "bundle_key": bundle_key,
@@ -604,16 +630,15 @@ def _render(
         "type": concept_type,
         "untrusted": True,
     }
-    for key in (
-        "description",
-        "resource",
-        "status",
-        "sources",
-        "generated",
-        "verified",
-        "superseded_by",
-        "stale_after",
-    ):
+    provenance_keys = (
+        ("description", "resource", "status", "sources", "generated")
+        if keep_explicit_empty
+        else (
+            "description", "resource", "status", "sources", "generated",
+            "verified", "superseded_by", "stale_after",
+        )
+    )
+    for key in provenance_keys:
         if key not in front:
             continue
         if is_absent(front[key]) and not (
@@ -686,16 +711,15 @@ def import_okf(
     parse_errors: list[str] = []
     for rel in snapshot.concepts(include_dot_prefix=legacy):
         try:
-            parsed[rel] = _parse_concept(rel, snapshot.files[rel])
+            parsed[rel] = _parse_concept(rel, snapshot.files[rel], legacy=legacy)
         except OkfImportError as exc:
             parse_errors.append(str(exc))
-    if parse_errors:
-        raise OkfImportError("bundle refused: OKF validation failed", parse_errors)
     validation, manifest = _validate_bundle_snapshot(
         snapshot.files, require_index=False, include_dot_prefix=legacy,
     )
-    if not validation.valid:
-        raise OkfImportError("bundle refused: OKF validation failed", validation.errors)
+    refused = [*parse_errors, *(validation.errors if not validation.valid else ())]
+    if refused:
+        raise OkfImportError("bundle refused: OKF validation failed", refused)
 
     repository = Repository(Path(root))
     if not repository.events_path.exists() and not repository.config_path.exists():
@@ -729,6 +753,8 @@ def import_okf(
         memfw_block: dict[str, Any] = raw_memfw if isinstance(raw_memfw, dict) else {}
         doc_id = (
             _text(front.get("x-memfw-id"))
+            or _text(front.get("oid"))
+            or _text(front.get("id"))
             or _text(memfw_block.get("id"))
             or rel.removesuffix(".md")
         )
@@ -736,7 +762,8 @@ def import_okf(
         unknown = sorted(
             str(key)
             for key in front
-            if key not in KNOWN_FIELDS and not is_absent(front[key])
+            if (key not in KNOWN_FIELDS or (legacy and key in _LEGACY_UNKNOWN_STANDARD))
+            and (legacy or not is_absent(front[key]))
         )
         item = OkfImportItem(
             concept=rel,
