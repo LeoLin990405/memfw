@@ -101,6 +101,7 @@ Not fixing these keeps private body leaks open in `projection export`, `handoff`
 | `tests/test_privacy_missing_unified.py::test_only_a_real_false_turns_a_switch_off` | Expect `ConfigFlagError("config_error")` on non-boolean switch values instead of `True` | `planner-rulings-082-audit-batch1-20261208.md:91-93`; `agy-083-slicea-r8.md` Q1/Q2 |
 | `tests/test_projection.py` (`PROJECTED`, `test_export_counts_on_synthetic_vault`, `test_export_manifest_meta_carries_lifecycle_privacy_validity`, `test_export_skip_privacy_opt_in`) | Remove `privacy_unknown` from default `PROJECTED` (`14` → `13`, `skipped["privacy"] == 1`) under QMD=0 + `missing_default_unified: true` | Audit #2 M13 (`claude-082-audit-slicea.review.md:191`); Ruling `:62` (`meta` `unknown` fails closed in QMD=0 default) |
 | `tests/test_sliceA_r6_projection.py::test_skip_and_off_host_failures_stay_switch_gated` | Expect per-item `export-failures.jsonl` lines when `missing_default_unified: false`, even with `--skip-privacy` or `off_host=True` | Audit #2 M2; Ruling `:61` (`export-failures.jsonl` tied strictly to switch) |
+| `tests/test_gemini3_070_projection_export_privacy.py::test_b1_control_empty_or_absent_meta_privacy_remains_admitted_off_host[meta-empty-0/1]` | Expect `meta_privacy=""` to be withheld (`projected == 0, skipped["privacy"] == 1`) under `off_host=True` & default `missing_default_unified: true`, while `meta-null`/`meta-absent` remain admitted | Audit #2 I1/I2/M13 (`claude-082-audit-slicea.review.md:191`); Ruling `:62` (`meta` `""` → `local-private`) |
 
 ---
 

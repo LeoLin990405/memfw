@@ -3345,9 +3345,8 @@ class FleetCompatEngine:
             live_title = str(live.frontmatter.get("title") or "")
             raw_row_title = row.get("title")
             raw_row_summary = row.get("summary")
-            row_stale = (
-                bool(row.get("stale"))
-                or (bool(raw_row_hash) and raw_row_hash.removeprefix("sha256:") != live_hex)
+            hash_or_text_mismatch = (
+                (bool(raw_row_hash) and raw_row_hash.removeprefix("sha256:") != live_hex)
                 or (bool(raw_proj_hash) and raw_proj_hash.removeprefix("sha256:") != live_hex)
                 or (
                     idx_ver not in (None, "")
@@ -3357,14 +3356,15 @@ class FleetCompatEngine:
                 or (raw_row_title is not None and str(raw_row_title) != live_title)
                 or (raw_row_summary is not None and str(raw_row_summary) != _live_summary(live))
             )
+            # Adapter/semantic rows built live by two_stage carry stale=True and
+            # index_version="" because they have no SQLite index row; do not force
+            # a lexical substring match unless the row content itself is stale.
+            lexical_row = row.get("why") not in ("semantic", "related")
             needs_live_query_check = (
                 from_probe
-                or row_stale
-                or (
-                    mode in ("fts", "hybrid")
-                    and row.get("why") not in ("semantic", "related")
-                    and not base_payload.get("ambiguity")
-                )
+                or hash_or_text_mismatch
+                or (bool(row.get("stale")) and (mode != "two_stage" or lexical_row))
+                or (mode in ("fts", "hybrid") and lexical_row and not base_payload.get("ambiguity"))
             )
             if needs_live_query_check and not _live_matches_query(live, query):
                 return

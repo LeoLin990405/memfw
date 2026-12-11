@@ -785,6 +785,12 @@ def test_b1_control_empty_or_absent_meta_privacy_remains_admitted_off_host(
         off_host=True,
     )
     _assert_projection_accounting(exported)
+    # Audit #2 M13 & Ruling :62: present empty meta privacy "" is local-private
+    # under missing_default_unified=true, so off_host withholds it; null/absent stay admitted.
+    if meta_privacy == "":
+        assert exported["counts"]["projected"] == 0
+        assert exported["counts"]["skipped"]["privacy"] == 1
+        return
     assert exported["counts"]["projected"] == 1
     assert exported["counts"]["skipped"]["privacy"] == 0
     manifest = json.loads(Path(exported["manifest_path"]).read_text(encoding="utf-8"))
