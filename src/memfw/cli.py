@@ -118,6 +118,7 @@ from .policies import PolicyName
 from .ports.privacy import (
     LEGACY_PRIVACY_KEY,
     NEW_PRIVACY_KEY,
+    ConfigFlagError,
     clearance_is_valid,
     privacy_value,
 )
@@ -1116,7 +1117,7 @@ def _candidate_rejection_details(
     if redact:
         details.pop("body", None)
         details.pop("title", None)
-    _drop_deleted_suggestion_titles(repository, details)
+        _drop_deleted_suggestion_titles(repository, details)
     return details
 
 
@@ -1245,11 +1246,13 @@ def candidate_apply(
     )
 
     repository = _repo(root, allow_pending=not dry_run)
+    try:
+        tombstone_enabled = repository.tombstone_check_enabled()
+    except ConfigFlagError as exc:
+        _fail_config_error(exc)
 
     def rejection_details(staged: Candidate) -> dict[str, Any]:
-        return _candidate_rejection_details(
-            repository, staged, redact=repository.tombstone_check_enabled()
-        )
+        return _candidate_rejection_details(repository, staged, redact=tombstone_enabled)
 
     def refuse_hash(staged: Candidate, details: dict[str, Any], *, body_matches: bool) -> None:
         if staged.content_hash is None or staged.content_hash == "":
@@ -1297,18 +1300,15 @@ def candidate_apply(
         details = rejection_details(staged)
         refuse_hash(staged, details, body_matches=body_matches)
         refuse_related(staged, details, body_matches=body_matches)
-        typer.echo(
-            json.dumps(
-                {
-                    **candidate_dict(staged),
-                    "dry_run": True,
-                    "writes": False,
-                    "authority": False,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        payload = {
+            **candidate_dict(staged),
+            "dry_run": True,
+            "writes": False,
+            "authority": False,
+        }
+        if tombstone_enabled:
+            _drop_deleted_suggestion_titles(repository, payload)
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
         return
 
     with repository._locked():
@@ -1842,9 +1842,7 @@ def memory_related(
     )
 
 
-def _cleared_memory_related(
-    root: Path, related_db: Path, memory_id: str, limit: int
-) -> str | None:
+def _cleared_memory_related(root: Path, related_db: Path, memory_id: str, limit: int) -> str | None:
     """``memory-related`` under a clearance, serialized; fail closed, no path in any error.
 
     Returns ``None`` when the switch ``privacy.related_clearance: false`` (a
@@ -2047,6 +2045,8 @@ def _resolve_open_question(root: Path, memory_id: str, answer_id: str, *, dry_ru
             return
         repository.resolve_open_question(memory_id, answer_id)
         _enforce_after_write(repository)
+    except ConfigFlagError as exc:
+        _fail_config_error(exc)
     except MemfwError as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(f"Resolved {memory_id} by {answer_id}")
@@ -2307,6 +2307,7 @@ def add(
             vault_exists = root.exists() and (root / "vault.yaml").exists()
             if vault_exists:
                 repository = _repo(root)
+                repository.tombstone_check_enabled()
                 if memory_id is not None:
                     repository._check_id(memory_id)
                     if any(event.memory_id == memory_id for event in repository.events()):
@@ -2359,6 +2360,7 @@ def add(
             typer.echo(json.dumps(summary))
             return
         repository = _repo(root)
+        repository.tombstone_check_enabled()
         from .core.content_tombstone import TombstoneUnreadable, is_tombstoned
 
         try:
@@ -2389,6 +2391,8 @@ def add(
             privacy=privacy,
         )
         _enforce_after_write(repository)
+    except ConfigFlagError as exc:
+        _fail_config_error(exc)
     except MemfwError as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(doc.id)
@@ -2585,6 +2589,8 @@ def update(
             return
         repository.update(memory_id, **changes)
         _enforce_after_write(repository)
+    except ConfigFlagError as exc:
+        _fail_config_error(exc)
     except MemfwError as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(f"Updated {memory_id}")
@@ -2599,6 +2605,7 @@ def delete(
     """Hard delete content and retain a hash-only tombstone event."""
     try:
         repository = _repo(root)
+        repository.tombstone_check_enabled()
         if dry_run:
             current = repository.get(memory_id)
             typer.echo(
@@ -2615,6 +2622,8 @@ def delete(
         with _delete_cascade_warning():
             repository.delete(memory_id)
             typer.echo(f"Deleted {memory_id}; rollback is unavailable")
+    except ConfigFlagError as exc:
+        _fail_config_error(exc)
     except MemfwError as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -3374,6 +3383,10 @@ def forget_run(
     """Plan policy-driven forgetting; applying soft or hard action is explicit."""
     repository = _repo(root)
     action = {"cold": "soft", "delete": "hard"}.get(action, action)
+    try:
+        repository.tombstone_check_enabled()
+    except ConfigFlagError as exc:
+        _fail_config_error(exc)
     with _delete_cascade_warning():
         try:
             result = run_forget(
@@ -3386,6 +3399,8 @@ def forget_run(
                 dry_run=dry_run,
                 actor="human",
             )
+        except ConfigFlagError as exc:
+            _fail_config_error(exc)
         except (IntegrityError, ValueError) as exc:
             raise typer.BadParameter(str(exc)) from exc
         typer.echo(json.dumps(result.as_dict(), ensure_ascii=False, sort_keys=True, indent=2))
@@ -3489,6 +3504,10 @@ def tier_status(root: Annotated[Path, typer.Option("--root", "-r")] = Path("."))
     from .stats import tier_status_metrics
 
     repository = _repo(root)
+    try:
+        repository.privacy_missing_unified()
+    except ConfigFlagError as exc:
+        _fail_config_error(exc)
     typer.echo(json.dumps(tier_status_metrics(repository), sort_keys=True, indent=2))
 
 
@@ -3586,15 +3605,11 @@ def _tier_plan_payload(
     if table is None:
         current = baseline
     else:
-        current = BudgetAwareTierPolicy(
-            idle_days=idle_days, table=table, use_table=True
-        ).plan(
+        current = BudgetAwareTierPolicy(idle_days=idle_days, table=table, use_table=True).plan(
             repository, now=now, limits=limits, documents=documents, access=access
         )
     hot = [doc for doc in documents if doc.tier == Tier.HOT and not doc.is_stub]
-    anchors = sorted(
-        doc.id for doc in hot if doc.layer == Layer.ANCHOR or bool(doc.anchor)
-    )
+    anchors = sorted(doc.id for doc in hot if doc.layer == Layer.ANCHOR or bool(doc.anchor))
     anchor_ids = set(anchors)
     cooled = [memory_id for memory_id in current.cooled_ids if memory_id not in anchor_ids]
     baseline_cooled = [
@@ -3602,11 +3617,7 @@ def _tier_plan_payload(
     ]
     cooled_ids = set(cooled)
     baseline_ids = set(baseline_cooled)
-    kept = [
-        doc.id
-        for doc in hot
-        if doc.id not in anchor_ids and doc.id not in cooled_ids
-    ]
+    kept = [doc.id for doc in hot if doc.id not in anchor_ids and doc.id not in cooled_ids]
     buckets: dict[str, list[int]] = {}
     for doc in hot:
         if doc.id in anchor_ids:
@@ -3742,6 +3753,10 @@ layer_alias_app.command("set")(layer_set)
 def stats(root: Annotated[Path, typer.Option("--root", "-r")] = Path(".")) -> None:
     """Emit JSON physical and logical vault statistics."""
     repository = _repo(root)
+    try:
+        repository.privacy_missing_unified()
+    except ConfigFlagError as exc:
+        _fail_config_error(exc)
     typer.echo(
         json.dumps(
             measure_runtime(repository, now=repository._now()).as_dict(), sort_keys=True, indent=2
@@ -4086,6 +4101,8 @@ def okf_export(
             okf_version=okf_version,
             clearance=clearance,
         )
+    except ConfigFlagError as exc:
+        _fail_config_error(exc)
     except (FileExistsError, ValueError, MemfwError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     payload: dict[str, Any] = {
@@ -4145,6 +4162,10 @@ def privacy_audit(
     from .core.privacy_audit import audit_report
 
     repository = _repo(root)
+    try:
+        repository.privacy_missing_unified()
+    except ConfigFlagError as exc:
+        _fail_config_error(exc)
     typer.echo(
         json.dumps(
             audit_report(repository.root, repository.legacy_privacy_default()),
@@ -4244,6 +4265,7 @@ def okf_import(
             )
 
     try:
+        Repository(Path(root)).tombstone_check_enabled()
         if gate_config_error is not None:
             raise gate_config_error
         result = import_okf(
@@ -4253,6 +4275,8 @@ def okf_import(
             tenant=tenant,
             write_gate_hook=gate_hook,
         )
+    except ConfigFlagError as exc:
+        _fail_config_error(exc)
     except OkfImportError as exc:
         if json_output:
             # Same shape and exit code as ``okf validate`` on an invalid bundle.
@@ -4354,6 +4378,13 @@ def okf_normalize(
         raise typer.Exit(code=1)
 
 
+def _fail_config_error(exc: ConfigFlagError) -> NoReturn:
+    """Emit the single-line config_error contract and exit 2 without writing."""
+
+    typer.echo(f"error: {exc}", err=True)
+    raise typer.Exit(code=2) from exc
+
+
 def _projection_fail(exc: Exception) -> None:
     """One stderr line and exit 2: projection callers must fail closed."""
 
@@ -4413,7 +4444,7 @@ def projection_export(
             previous=previous,
             now=invocation.injected_now(),
         )
-    except (MemfwError, OSError) as exc:
+    except (ConfigFlagError, MemfwError, OSError) as exc:
         _projection_fail(exc)
         return
     typer.echo(json.dumps(result, ensure_ascii=False))
@@ -4447,7 +4478,7 @@ def resolve_command(
             policy=load_policy(policy, version=policy_version),
             max_lines=max_lines,
         )
-    except (MemfwError, OSError) as exc:
+    except (ConfigFlagError, MemfwError, OSError) as exc:
         _projection_fail(exc)
         return
     typer.echo(json.dumps(payload, ensure_ascii=False))
@@ -5020,7 +5051,9 @@ def _status_argument_error(code: str) -> NoReturn:
 #: them a usage error keeps the v0.8.0 Click rendering byte for byte.
 _STATUS_FULL_OPTIONS = ("--full", "--probe", "--watch", "--deadline-ms", "--runs")
 _STATUS_NUMERIC_OPTIONS = {
-    "--deadline-ms": "invalid_deadline_ms", "--runs": "invalid_runs", "--watch": "invalid_watch",
+    "--deadline-ms": "invalid_deadline_ms",
+    "--runs": "invalid_runs",
+    "--watch": "invalid_watch",
 }
 
 
@@ -5075,7 +5108,8 @@ class _StatusCommand(TyperCommand):
                 raise
             name = exc.param.name if isinstance(exc, typer.BadParameter) and exc.param else None
             codes = {
-                "deadline_ms": "invalid_deadline_ms", "runs": "invalid_runs",
+                "deadline_ms": "invalid_deadline_ms",
+                "runs": "invalid_runs",
                 "watch": "invalid_watch",
             }
             code = codes.get(name or "", "invalid_status_arguments")
@@ -5150,8 +5184,12 @@ def status_command(
 
             def draw() -> int:
                 overview, code = collect_overview(
-                    root, probe=probe, deadline_ms=deadline_ms or 5_000, runs=runs or 20,
-                    now=invocation.injected_now(), **guarded,
+                    root,
+                    probe=probe,
+                    deadline_ms=deadline_ms or 5_000,
+                    runs=runs or 20,
+                    now=invocation.injected_now(),
+                    **guarded,
                 )
                 if as_json:
                     separators = (",", ":") if watch is not None else None
@@ -5164,7 +5202,10 @@ def status_command(
                         os.getcwd()
                     )
                     render_overview(
-                        overview, stream=stream, custom_root=custom_root, watch=watch is not None,
+                        overview,
+                        stream=stream,
+                        custom_root=custom_root,
+                        watch=watch is not None,
                     )
                     stream.flush()
                 return code
@@ -5173,7 +5214,7 @@ def status_command(
                 from .runtime.status_overview_watch import watch_overview
 
                 watch_overview(watch, draw, signals)
-            elif (code := draw()):
+            elif code := draw():
                 raise typer.Exit(code)
         finally:
             if signals is not None:

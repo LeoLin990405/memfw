@@ -108,7 +108,8 @@ def _sidecar_append_fd(root: Path) -> int:
         dir_fd = _sidecar_dir_fd(root_fd)
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | _NOFOLLOW
         file_fd = os.open(SIDECAR_NAME, flags, 0o644, dir_fd=dir_fd)
-        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+        info = os.fstat(file_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise TombstoneUnreadable()
         owned = file_fd
         file_fd = -1
@@ -143,7 +144,8 @@ def ensure_sidecar_append_safe(root: Path) -> None:
             file_fd = os.open(SIDECAR_NAME, os.O_RDONLY | _NOFOLLOW, dir_fd=dir_fd)
         except FileNotFoundError:
             return
-        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+        info = os.fstat(file_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise TombstoneUnreadable()
     except TombstoneUnreadable:
         raise
