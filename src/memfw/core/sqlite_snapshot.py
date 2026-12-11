@@ -312,7 +312,10 @@ def _read_verified_file(
         data = handle.read(read_size)
         if probe_write_lock and _sqlite_write_lock_held(descriptor):
             raise _SnapshotChanged
-        if len(data) != read_size or _file_version(os.fstat(descriptor), anchored=anchored) != version:
+        if (
+            len(data) != read_size
+            or _file_version(os.fstat(descriptor), anchored=anchored) != version
+        ):
             raise _SnapshotChanged
     return data, opened
 
@@ -341,7 +344,9 @@ def _snapshot_bytes(
                     info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077
                 ):
                     raise sqlite3.OperationalError("snapshot source is not private")
-        before = tuple(_file_version(info, anchored=anchored) for info in (main_info, wal_info, journal_info))
+        before = tuple(
+            _file_version(info, anchored=anchored) for info in (main_info, wal_info, journal_info)
+        )
         try:
             database, snapshot_info = _read_verified_file(
                 path,
@@ -387,7 +392,9 @@ def _snapshot_bytes(
             if header[0] != (65536 if database_page_size == 1 else database_page_size):
                 raise sqlite3.OperationalError("WAL page size does not match database")
         if header is not None and not wal_mode and _wal_has_committed_frame(wal, header):
-            raise sqlite3.OperationalError("committed WAL frames on a database that is not in WAL mode")
+            raise sqlite3.OperationalError(
+                "committed WAL frames on a database that is not in WAL mode"
+            )
         if wal and (not database or wal_mode):
             database = _apply_wal(database, wal)
     if database.startswith(_SQLITE_HEADER) and len(database) >= 100:

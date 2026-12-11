@@ -238,7 +238,8 @@ def test_wg_anchored_snapshot_forwards_remaining_deadline_budget(
 
     def spy_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
         timeout_arg = kwargs.get("timeout")
-        recorded_timeouts.append(float(timeout_arg) if isinstance(timeout_arg, (int, float)) else None)
+        val = float(timeout_arg) if isinstance(timeout_arg, (int, float)) else None
+        recorded_timeouts.append(val)
         return real_run(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr("memfw.core.sqlite_snapshot.subprocess.run", spy_run)
@@ -268,7 +269,9 @@ def test_anchored_snapshot_nonpositive_timeout_does_not_spawn_subprocess(
     fd = os.open(store.path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         st = os.stat(store.path, follow_symlinks=False)
-        timeout_exc = getattr(sqlite_snapshot, "SqliteSnapshotTimeoutError", sqlite3.OperationalError)
+        timeout_exc = getattr(
+            sqlite_snapshot, "SqliteSnapshotTimeoutError", sqlite3.OperationalError
+        )
         with pytest.raises(timeout_exc):
             open_sqlite_snapshot(
                 Path(store.path.name),
@@ -306,7 +309,9 @@ def test_wg_anchored_snapshot_timeout_maps_to_working_timeout_error(
     store = _create_wal_working_store(tmp_path)
     real_run = subprocess.run
 
-    def slow_child_run(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+    def slow_child_run(
+        cmd: list[str], *args: object, **kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
         slow_cmd = [sys.executable, "-c", "import time; time.sleep(3.0)"]
         return real_run(slow_cmd, *args, **kwargs)  # type: ignore[arg-type]
 

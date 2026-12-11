@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from memfw.core.repository import Repository
 from memfw.core import sqlite_snapshot
+from memfw.core.repository import Repository
 from memfw.graph_health.projections import (
     load_related_projection,
     open_projection_sqlite_readonly,
