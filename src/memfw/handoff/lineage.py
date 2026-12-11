@@ -23,6 +23,7 @@ from memfw.core.repository import Repository
 from memfw.history.transcripts import safe_text
 from memfw.ports.privacy import (
     LEGACY_PRIVACY_FALLBACK,
+    ConfigFlagError,
     admits,
     inherited_privacy,
     parse_clearance,
@@ -149,9 +150,7 @@ def annotate_pack(
     grams = _grams(resolved.withheld)
     window_hit = bool(grams) and _mask_windows_in(pack, grams)
     forced = resolved.short_withheld or _leaks(pack, needles) or window_hit
-    pack["privacy"] = _label(
-        included, resolved.withheld_levels, cited=cited, forced=forced
-    )
+    pack["privacy"] = _label(included, resolved.withheld_levels, cited=cited, forced=forced)
     _budget(
         pack,
         pack.get("max_bytes"),
@@ -199,6 +198,8 @@ def _switch(vault: Path | None) -> tuple[bool, Repository | None, str]:
             repository,
             repository.legacy_privacy_default(),
         )
+    except ConfigFlagError:
+        raise
     except (MemfwError, OSError, ValueError, TypeError):
         return True, None, LEGACY_PRIVACY_FALLBACK
 
@@ -237,9 +238,7 @@ def _resolve(blob: str, repository: Repository, legacy: str) -> _Resolved:
             continue
         title, _title_secret = safe_text(document.title or "")
         shown, _body_secret = safe_text(body)
-        included.append(
-            {"id": document.id, "privacy": level, "title": title, "body": shown}
-        )
+        included.append({"id": document.id, "privacy": level, "title": title, "body": shown})
     return _Resolved(included, withheld, withheld_levels, short_withheld)
 
 
@@ -280,13 +279,9 @@ def _budget(
     while measure(pack) > cap and included:
         included.pop()
         pack["memories"] = included
-        pack["privacy"] = _label(
-            included, withheld_levels, cited=cited, forced=forced
-        )
+        pack["privacy"] = _label(included, withheld_levels, cited=cited, forced=forced)
     if measure(pack) > cap:
-        raise HandoffError(
-            EXIT_USAGE, "pack_too_large", f"the pack does not fit in {cap} bytes"
-        )
+        raise HandoffError(EXIT_USAGE, "pack_too_large", f"the pack does not fit in {cap} bytes")
 
 
 def _shrink_forced(
@@ -299,9 +294,7 @@ def _shrink_forced(
     while measure(pack) > cap and memories:
         memories.pop()
     if measure(pack) > cap:
-        raise HandoffError(
-            EXIT_USAGE, "pack_too_large", f"the pack does not fit in {cap} bytes"
-        )
+        raise HandoffError(EXIT_USAGE, "pack_too_large", f"the pack does not fit in {cap} bytes")
 
 
 def _needles(bodies: list[str]) -> list[str]:

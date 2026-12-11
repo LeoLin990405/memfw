@@ -223,6 +223,7 @@ def build_pack(
     loader: Callable[..., Any] | None = None,
     git_runner: Callable[..., Any] | None = None,
     text_rewrite: Callable[[str], str] | None = None,
+    loaded_session: StoredSession | None = None,
 ) -> dict[str, Any]:
     """The pack for ``agent``/``session_id``; :class:`HandoffError` when there is none.
 
@@ -234,7 +235,7 @@ def build_pack(
     if not 1 <= int(recent) <= MAX_RECENT:
         raise HandoffError(EXIT_USAGE, message=f"--recent must be 1..{MAX_RECENT}")
     name = tools_map.canonical_agent(agent)
-    session = load_session(db, name, session_id)
+    session = loaded_session if loaded_session is not None else load_session(db, name, session_id)
     if session is None:
         raise HandoffError(EXIT_NOT_INDEXED)
     if text_rewrite is not None:
