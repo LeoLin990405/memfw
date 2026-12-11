@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from memfw.core.repository import Repository
-from memfw.graph_health import _sqlite_snapshot
+from memfw.core import sqlite_snapshot
 from memfw.graph_health.projections import (
     load_related_projection,
     open_projection_sqlite_readonly,
@@ -334,10 +334,10 @@ def test_rollback_header_with_uncommitted_wal_of_other_page_size_is_unavailable(
     assert image[18:20] == b"\x01\x01"
     assert int.from_bytes(image[16:18], "big") == 4096
     wal = _uncommitted_wal(512, frames=2)
-    header = _sqlite_snapshot._valid_wal_header(wal)
+    header = sqlite_snapshot._valid_wal_header(wal)
     assert header is not None
     assert header[0] == 512
-    assert not _sqlite_snapshot._wal_has_committed_frame(wal, header)
+    assert not sqlite_snapshot._wal_has_committed_frame(wal, header)
     database.with_name(database.name + "-wal").write_bytes(wal)
 
     before = _fingerprint(tmp_path)
