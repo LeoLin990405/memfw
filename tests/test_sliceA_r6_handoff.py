@@ -54,9 +54,7 @@ def _store(tmp: Path, rows: list[Any], *, origin: str = "worker", session: str =
     db = tmp / "data" / "conversations.sqlite"
     root = tmp / "roots"
     root.mkdir(parents=True, exist_ok=True)
-    ConversationStore(db).ingest(
-        ListReader("claude", {session: rows}), [StoreRoot(root, origin)]
-    )
+    ConversationStore(db).ingest(ListReader("claude", {session: rows}), [StoreRoot(root, origin)])
     return db
 
 
@@ -136,9 +134,7 @@ def test_citation_in_a_turn_dropped_by_recent_still_scrubs(
         ],
     )
     monkeypatch.setenv("MEMFW_MCP_CLEARANCE", "public,shared")
-    result = _invoke(
-        repository.root, db, "--format", "json", "--no-save", "--recent", "1"
-    )
+    result = _invoke(repository.root, db, "--format", "json", "--no-save", "--recent", "1")
     pack = _pack(result)
     assert pack["privacy"] == "local-private"
     assert private not in result.stdout
@@ -237,9 +233,7 @@ def test_max_bytes_keeps_privacy_and_memories(tmp_path: Path) -> None:
         assert len(result.stdout.encode()) <= cap
         assert pack["memories"] == []
         assert pack["privacy"] == "local-private"
-    roomy = _invoke(
-        repository.root, db, "--format", "json", "--no-save", "--max-bytes", "65536"
-    )
+    roomy = _invoke(repository.root, db, "--format", "json", "--no-save", "--max-bytes", "65536")
     wide = _pack(roomy)
     assert wide["privacy"] == "public"
     assert wide["memories"][0]["body"] == "B" * 20000
@@ -271,9 +265,7 @@ def test_cap_that_cannot_hold_lineage_keys_is_pack_too_large(
         "reason": "pack_too_large",
     }
     monkeypatch.setattr("memfw.handoff.cli.json_size", real)
-    roomy = _invoke(
-        repository.root, db, "--format", "json", "--no-save", "--max-bytes", "4096"
-    )
+    roomy = _invoke(repository.root, db, "--format", "json", "--no-save", "--max-bytes", "4096")
     pack = _pack(roomy)
     assert "privacy" in pack and "memories" in pack
     assert pack["memories"] == []
@@ -301,9 +293,7 @@ def test_switch_off_matches_build_pack(tmp_path: Path) -> None:
     )
     result = _invoke(repository.root, db, "--format", "json", "--no-save")
     pack = _pack(result)
-    direct = build_pack(
-        db, "claude", "s1", git=False, max_bytes=DEFAULT_BYTES, saved_as=None
-    )
+    direct = build_pack(db, "claude", "s1", git=False, max_bytes=DEFAULT_BYTES, saved_as=None)
     assert pack == direct
     assert "privacy" not in pack and "memories" not in pack
     assert private in result.stdout

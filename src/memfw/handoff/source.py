@@ -176,7 +176,5 @@ def load_session(db: Path | str, agent: str, session_id: str) -> StoredSession |
         first_user=goal_text([str(row["text"] or "") for row in first_rows]),
         tail=[_turn(row) for row in reversed(tail_rows)],
         calls=calls,
-        citations="\n".join(
-            text for row in cite_rows if (text := str(row["text"] or "").strip())
-        ),
+        citations="\n".join(text for row in cite_rows if (text := str(row["text"] or "").strip())),
     )

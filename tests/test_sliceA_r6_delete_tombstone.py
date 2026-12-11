@@ -225,9 +225,7 @@ def test_catalog_without_writer_aborts_before_delete(
     _no_pending(repository)
 
 
-def test_catalog_writer_records_the_row(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_catalog_writer_records_the_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repository = _vault(tmp_path)
     document = repository.add("Synthetic", BODY, memory_id="cat3", privacy="public")
     database = _catalog_db(tmp_path)

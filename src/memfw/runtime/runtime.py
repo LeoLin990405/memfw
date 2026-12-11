@@ -951,14 +951,9 @@ class Runtime:
     ) -> bool:
         """Whether the clearance admits ``document`` (always, without a clearance)."""
 
-        if self.clearance is None:
-            return True
-        legacy = (
-            self.legacy_privacy()
-            if vault_yaml is None or self._legacy_privacy_snapshot is not None
-            else legacy_default_from_config(vault_yaml.checked_config())
-        )
         if self._preserve_privacy_presence:
+            if self.clearance is None:
+                return True
             raw = document.privacy
             present: bool | None = "privacy" in document.model_fields_set
             unified = False
@@ -968,10 +963,17 @@ class Runtime:
                 snapshot = self.vault_yaml_snapshot()
                 config = None if snapshot.error_code else snapshot.config
             unified = config_flag(config, "privacy", "missing_default_unified", default=True)
+            if self.clearance is None:
+                return True
             if unified:
                 raw, present = privacy_inputs(document)
             else:
                 raw, present = document.privacy, None
+        legacy = (
+            self.legacy_privacy()
+            if vault_yaml is None or self._legacy_privacy_snapshot is not None
+            else legacy_default_from_config(vault_yaml.checked_config())
+        )
         try:
             from memfw.core.catalog_admit import admit_document_privacy
         except ImportError:

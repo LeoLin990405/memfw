@@ -267,6 +267,9 @@ def test_r8_config_error_all_remaining_cli_and_mcp_entries(
     r_priv = Repository(v_priv)
     r_priv.init()
     r_priv.add("Pub", "SYNTH_ALL_BODY", memory_id="m-pub", privacy="public")
+    from memfw.index import MemoryIndex
+
+    MemoryIndex(r_priv.index_path).rebuild(r_priv)
     meta = tmp_path / "meta.json"
     meta.write_text(
         json.dumps(
@@ -371,6 +374,7 @@ def test_r8_config_error_all_remaining_cli_and_mcp_entries(
     for gw in (Gateway(v_priv), Gateway(v_priv, fleet_compat=True)):
         for tool_name, args in (
             ("memory_search", {"query": "SYNTH_ALL_BODY", "mode": "two_stage"}),
+            ("memory_get", {"memory_id": "m-pub"}),
             ("recall", {"query": "SYNTH_ALL_BODY"}),
             ("memory_context", {"query": "SYNTH_ALL_BODY"}),
         ):
@@ -394,3 +398,8 @@ def test_r8_config_error_all_remaining_cli_and_mcp_entries(
                 tool_name,
                 reply[0],
             )
+
+    from memfw.index.readonly import ServiceError, search_vault
+
+    with pytest.raises(ServiceError, match="config_error"):
+        search_vault(v_priv, "SYNTH_ALL_BODY")

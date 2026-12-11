@@ -73,9 +73,7 @@ def _stage(
         lines.extend(f"  - {item}" for item in related)
     if metadata_tombstoned is not None:
         lines.append("metadata:")
-        lines.append(
-            "  tombstoned: true" if metadata_tombstoned else "  tombstoned: false"
-        )
+        lines.append("  tombstoned: true" if metadata_tombstoned else "  tombstoned: false")
     lines.extend(["---", "", body])
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path

@@ -27,9 +27,7 @@ def bind_privacy_snapshot(
     raw = metadata.get("privacy") if present else None
     object.__setattr__(document, _PRESENT, present)
     object.__setattr__(document, _RAW, raw)
-    object.__setattr__(
-        document, _DIGEST, hashlib.sha256(source.encode("utf-8")).hexdigest()
-    )
+    object.__setattr__(document, _DIGEST, hashlib.sha256(source.encode("utf-8")).hexdigest())
     return document
 
 

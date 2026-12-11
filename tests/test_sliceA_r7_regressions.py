@@ -66,9 +66,7 @@ def _handoff_turns(total: int) -> list:
         turns.append(record("grok", "long", 2 + index, role, f"filler {index} question"))
     quote_at = 2 + fillers
     turns.append(record("grok", "long", quote_at, "user", "quoted: " + PRIV_BODY))
-    turns.append(
-        record("grok", "long", quote_at + 1, "assistant", "ok, also see mem:m-pub")
-    )
+    turns.append(record("grok", "long", quote_at + 1, "assistant", "ok, also see mem:m-pub"))
     assert len(turns) == total
     return turns
 
@@ -314,9 +312,7 @@ def test_missing_newest_history_does_not_fall_back_to_public(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     memory_id = "mem-r7-missing-newest"
-    repository, newest = _write_private_then_delete(
-        tmp_path, memory_id=memory_id, mode="schema3"
-    )
+    repository, newest = _write_private_then_delete(tmp_path, memory_id=memory_id, mode="schema3")
     directory = repository.history_dir / memory_id
     removed = 0
     for path in directory.iterdir():

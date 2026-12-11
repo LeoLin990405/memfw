@@ -73,9 +73,7 @@ def test_i7_bare_id_is_not_a_source(tmp_path: Path) -> None:
 
 
 def test_m2_fixed_privacy_survives_a_colliding_lexicon() -> None:
-    step = VerifiedStep(
-        key="s1", signature="cmd:pytest", sessions=2, refs=["r1"], position=0.0
-    )
+    step = VerifiedStep(key="s1", signature="cmd:pytest", sessions=2, refs=["r1"], position=0.0)
     procedure = Procedure(
         episodes=[],
         steps=[step],

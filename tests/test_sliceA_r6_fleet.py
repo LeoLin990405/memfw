@@ -165,8 +165,7 @@ def _write_private_then_delete(
     elif mode == "same-mtime":
         decoy = repository.history_dir / memory_id / f"{'f' * 64}.md"
         decoy.write_text(
-            "---\nprivacy: public\ntitle: Decoy Public r6\n---\n"
-            f"body {PUBLIC_SNIPPET}\n",
+            f"---\nprivacy: public\ntitle: Decoy Public r6\n---\nbody {PUBLIC_SNIPPET}\n",
             encoding="utf-8",
         )
         stamp = time.time()
@@ -199,9 +198,7 @@ def _stub_search(monkeypatch: pytest.MonkeyPatch, gateway: Gateway, memory_id: s
     monkeypatch.setattr(gateway.runtime, "search", search)
 
 
-def _stub_recall_hit(
-    monkeypatch: pytest.MonkeyPatch, gateway: Gateway, memory_id: str
-) -> None:
+def _stub_recall_hit(monkeypatch: pytest.MonkeyPatch, gateway: Gateway, memory_id: str) -> None:
     original = gateway.runtime.build_recall_kernel
 
     def build(*args: Any, **kwargs: Any) -> Any:
@@ -394,14 +391,8 @@ def test_notes_null_stays_hidden_and_memory_null_uses_legacy(
 
         def read(self, path: str) -> str:
             if path == NULL_NOTE_PATH:
-                return (
-                    "---\nprivacy: null\n---\n"
-                    f"# {NULL_NOTE_TITLE}\n\n{NULL_NOTE_SNIPPET}\n"
-                )
-            return (
-                "---\nprivacy: public\n---\n"
-                f"# {SHOWN_NOTE_TITLE}\n\n{SHOWN_NOTE_SNIPPET}\n"
-            )
+                return f"---\nprivacy: null\n---\n# {NULL_NOTE_TITLE}\n\n{NULL_NOTE_SNIPPET}\n"
+            return f"---\nprivacy: public\n---\n# {SHOWN_NOTE_TITLE}\n\n{SHOWN_NOTE_SNIPPET}\n"
 
     notes_root = tmp_path / "notes-vault"
     repository = Repository(notes_root)
