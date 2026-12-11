@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Mapping
+from contextlib import AbstractContextManager, closing
 from datetime import datetime
 from importlib import import_module
 from pathlib import Path
@@ -152,7 +153,33 @@ def object_record_from_metadata(
     )
 
 
-def active_tombstones(database: str | Path) -> dict[str, Tombstone]:
+def catalog_database_path(database: str | Path) -> Path:
+    """The catalog file a configured ``MEMFW_CATALOG_DB`` value names.
+
+    ``~`` is expanded, a relative value is taken against the current directory
+    and symlinks are resolved. Every reader of the catalog's tombstones and
+    every cache keyed on that catalog (``memfw.cjk_joint_admission``) goes
+    through this one resolver, so the file a cache watches is the file the
+    admission opens.
+    """
+
+    return Path(database).expanduser().resolve()
+
+
+def _has_active_sqlite_sidecar(path: Path) -> bool:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def active_tombstones(
+    database: str | Path, *, strict_readonly: bool = False, diagnostic: bool = False,
+) -> dict[str, Tombstone]:
     """Read the catalog's active tombstones without opening a writable database.
 
     The catalog stores only active markers in ``tombstones``. Multiple historical
@@ -160,13 +187,39 @@ def active_tombstones(database: str | Path) -> dict[str, Tombstone]:
     error is propagated so the caller can fail closed.
     """
 
-    uri = Path(database).expanduser().resolve().as_uri() + "?mode=ro"
-    connection = sqlite3.connect(uri, uri=True, timeout=5)
-    try:
+    raw_path = Path(database).expanduser()
+    reader: AbstractContextManager[sqlite3.Connection]
+    if diagnostic:
+        # The status overview's guarded opener (status add-status-overview).
+        from memfw.core.status_sqlite import open_status_database
+
+        reader = open_status_database(raw_path)
+    else:
+        if strict_readonly:
+            try:
+                if (
+                    raw_path.is_symlink()
+                    or not raw_path.is_file()
+                    or _has_active_sqlite_sidecar(raw_path)
+                ):
+                    raise sqlite3.OperationalError("strict_readonly_refused_catalog")
+                db_path = catalog_database_path(database)
+                if _has_active_sqlite_sidecar(db_path):
+                    raise sqlite3.OperationalError("strict_readonly_refused_catalog")
+            except OSError as exc:
+                raise sqlite3.OperationalError("strict_readonly_refused_catalog") from exc
+            uri = f"{db_path.as_uri()}?mode=ro&immutable=1"
+        else:
+            # fix-cjk r4: the one resolver the joint-admission cache also signs.
+            db_path = catalog_database_path(database)
+            suffix = (
+                "?mode=ro&immutable=1" if not _has_active_sqlite_sidecar(db_path) else "?mode=ro"
+            )
+            uri = f"{db_path.as_uri()}{suffix}"
+        reader = closing(sqlite3.connect(uri, uri=True, timeout=5))
+    with reader as connection:
         connection.execute("PRAGMA query_only=ON")
         rows = connection.execute("SELECT ref, reason, time FROM tombstones").fetchall()
-    finally:
-        connection.close()
     latest: dict[str, Tombstone] = {}
     for ref, reason, stamp in rows:
         marker = Tombstone(ref=ref, reason=reason, time=stamp)
@@ -367,6 +420,7 @@ def admit_document_privacy(
     *,
     clearance: frozenset[str] | None,
     legacy_privacy: str,
+    present: bool | None = None,
 ) -> bool:
     """Judge one memory document's privacy through ``memfw_catalog_contract.admit()``."""
 
@@ -376,6 +430,7 @@ def admit_document_privacy(
         clearance=clearance,
         legacy_privacy=legacy_privacy,
         sensitivity=document.top_level_sensitivity,
+        present=present,
     )
 
 
@@ -436,8 +491,14 @@ def vault_content_head(root: Path) -> str:
     return str(_contract.authority_content_head(files, "unavailable"))
 
 
-def registered_projection_health(database: str | Path) -> list[dict[str, Any]]:
+def registered_projection_health(
+    database: str | Path, *, strict_readonly: bool = False
+) -> list[dict[str, Any]]:
     """Load registered projection health without coupling the runtime to the catalog package."""
 
     registration = import_module("memfw_catalog.registration")
+    if strict_readonly:
+        return list(
+            registration.retrieval_health(database, include_placement=False, strict_readonly=True)
+        )
     return list(registration.retrieval_health(database, include_placement=False))

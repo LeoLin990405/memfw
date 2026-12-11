@@ -39,6 +39,8 @@ from memfw.core.errors import IntegrityError
 
 #: ``vault.yaml`` key: ``{name: absolute or ~-prefixed directory}``.
 ROOTS_KEY: Final = "attachments_roots"
+#: ``memfw.attachments.store.BLOB_ROOT_KEY`` (that module imports this one).
+_BLOB_ROOT_KEY: Final = "attachments_blob_root"
 _ROOT_NAME_RE: Final = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 #: Names that would read as another kind of reference (or a URL scheme).
 RESERVED_ROOT_NAMES: Final = frozenset(
@@ -52,14 +54,62 @@ class LocationError(IntegrityError):
     """A location or path that is refused (outside the roots, a symlink, malformed)."""
 
 
+def _shown_name(name: Any) -> str:
+    """``repr(name)``; an integer too long for decimal text is shown in hexadecimal.
+
+    Python refuses the decimal text of an integer past
+    ``sys.get_int_max_str_digits()`` (ValueError); hexadecimal has no such limit.
+    ``vault.yaml`` can hold one as a long hexadecimal key.
+    """
+
+    try:
+        return repr(name)
+    except ValueError:
+        return hex(name)
+
+
 def _check_root_name(name: Any) -> str:
     if not isinstance(name, str) or not _ROOT_NAME_RE.fullmatch(name):
         raise IntegrityError(
-            f"{ROOTS_KEY}: root name {name!r} must match [a-z][a-z0-9_-]* (at most 32)"
+            f"{ROOTS_KEY}: root name {_shown_name(name)} must match [a-z][a-z0-9_-]* (at most 32)"
         )
     if name in RESERVED_ROOT_NAMES:
         raise IntegrityError(f"{ROOTS_KEY}: root name {name!r} is reserved")
     return name
+
+
+def expand_configured_path(path: Path) -> Path | None:
+    """A configured path with ``~`` expanded; ``None`` when the path itself cannot be.
+
+    ``~<unknown user>`` raises RuntimeError, a NUL or a lone surrogate in
+    ``~<name>`` ValueError. ``~`` and ``~/...`` fail only on a host without a
+    home directory: that is not the path's error and propagates.
+    """
+
+    try:
+        return path.expanduser()
+    except RuntimeError:
+        if path.parts[:1] == ("~",):
+            raise
+        return None
+    except ValueError:
+        return None
+
+
+def _resolved(path: Path) -> Path | None:
+    """A configured path expanded and resolved; ``None`` when the path itself cannot be.
+
+    Resolving raises ValueError for a NUL or a lone surrogate, and RuntimeError for
+    a symlink loop on Python 3.11 and 3.12 (on 3.11 also for a chain too deep).
+    """
+
+    expanded = expand_configured_path(path)
+    if expanded is None:
+        return None
+    try:
+        return expanded.resolve()
+    except (RuntimeError, ValueError):
+        return None
 
 
 def validate_roots_config(
@@ -85,7 +135,9 @@ def validate_roots_config(
             raise IntegrityError(f"{ROOTS_KEY}.{name} must be an absolute or ~-prefixed path")
         if ".." in PurePosixPath(directory).parts:
             raise IntegrityError(f"{ROOTS_KEY}.{name} must not contain '..'")
-        root = Path(directory).expanduser().resolve()
+        root = _resolved(Path(directory))
+        if root is None:
+            raise IntegrityError(f"{ROOTS_KEY}.{name} must be an absolute or ~-prefixed path")
         if root == Path(root.anchor) or root == Path.home().resolve():
             raise IntegrityError(f"{ROOTS_KEY}.{name} must not be / or the home directory")
         if vault is not None:
@@ -95,7 +147,13 @@ def validate_roots_config(
             if root in vault_root.parents:
                 raise IntegrityError(f"{ROOTS_KEY}.{name} must not contain the vault")
         if blob_root is not None:
-            blobs = blob_root.expanduser().resolve()
+            if _BLOB_ROOT_KEY in raw:
+                blobs = _resolved(blob_root)
+                if blobs is None:
+                    raise IntegrityError(f"{_BLOB_ROOT_KEY} must be an absolute or ~-prefixed path")
+            else:
+                # The default root is under the home directory, not set by the file.
+                blobs = blob_root.expanduser().resolve()
             if root == blobs or root in blobs.parents:
                 raise IntegrityError(f"{ROOTS_KEY}.{name} must not contain the blob root")
 

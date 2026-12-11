@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "memfw"
-version = "0.8.1"
+version = "0.8.2"
 description = "A local-first, event-backed Markdown memory vault for long-lived AI agents"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -37,7 +37,7 @@ test = ["bm25s==0.3.16", "ranx==0.3.21"]
 ranx = ["ranx==0.3.21"]
 
 [project.scripts]
-memfw = "memfw.cli:app"
+memfw = "memfw.entrypoint:main"
 memfw-mcp = "memfw.mcp.server:main"
 
 [tool.hatch.build.targets.wheel]
@@ -47,6 +47,7 @@ artifacts = ["src/memfw/agents/prompts/*.txt", "src/memfw/eval_data/**/*.json"]
 [tool.hatch.build.targets.wheel.force-include]
 "scripts/memfw_readonly_service.py" = "memfw/memfw_readonly_service.py"
 "licenses/gitleaks-LICENSE" = "memfw/licenses/gitleaks-LICENSE"
+"packages/memfw-catalog/src/memfw_catalog/status_reader.py" = "memfw/core/_catalog_status_reader.py"
 # The core CLI uses catalog admission without installing the standalone wheel.
 "packages/memfw-catalog-contract/src/memfw_catalog_contract/__init__.py" = "memfw/_catalog_contract/__init__.py"
 "packages/memfw-catalog-contract/src/memfw_catalog_contract/admission.py" = "memfw/_catalog_contract/admission.py"
@@ -61,7 +62,8 @@ artifacts = ["src/memfw/agents/prompts/*.txt", "src/memfw/eval_data/**/*.json"]
 # src/memfw/recall itself. memfw-pipeline (the Stage runner, docs/pipeline.md),
 # memfw-wiki-gate (the wiki page checks, docs/wiki-gate.md) and the adapters
 # (packages/adapters/*) are separate distributions memfw does not import today;
-# the operator installs and enables them.
+# the operator installs and enables them. The native agent adapter builds
+# directly from its package directory and is loaded by the hook tools.
 [tool.uv.workspace]
 members = [
     "packages/memfw-ports",
@@ -70,12 +72,14 @@ members = [
     "packages/memfw-catalog-contract",
     "packages/memfw-pipeline",
     "packages/memfw-wiki-gate",
+    "packages/memfw-mcp-stdio",
     "packages/adapters/memfw-adapter-deepseek",
     "packages/adapters/memfw-adapter-bm25s",
     "packages/adapters/memfw-adapter-qdrant",
     "packages/adapters/memfw-adapter-qmd",
     "packages/adapters/memfw-adapter-remote",
     "packages/adapters/memfw-adapter-ocr",
+    "packages/adapters/memfw-adapter-ocr-ingest",
     "packages/adapters/memfw-adapter-pageindex",
     "packages/adapters/memfw-adapter-langextract",
     "packages/adapters/memfw-adapter-lightrag",
@@ -87,6 +91,9 @@ members = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "load_sensitive: timing test that cannot tell red from green on a heavily loaded host (rerun alone)",
+]
 
 [tool.ruff]
 line-length = 100
@@ -94,6 +101,12 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+# Frozen, MANIFEST-pinned independent acceptance suites: the suite authors own
+# their style, so lint findings there are waived instead of editing them
+# (0.8.2 release audit I-2).
+"tests/acceptance/**" = ["F811", "E501", "I001", "B010", "F401", "UP035", "UP037"]
 
 [tool.mypy]
 python_version = "3.11"

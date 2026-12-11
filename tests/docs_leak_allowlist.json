@@ -3,7 +3,7 @@
   "entries": [
     {
       "path": "CHANGELOG.md",
-      "line": 585,
+      "line": 1675,
       "rule": "tailnet_domain",
       "sha256_prefix": "34945e50e15c",
       "reason": "Release notes describing Tailscale MagicDNS domain redaction behavior"
@@ -136,7 +136,7 @@
     },
     {
       "path": "packages/adapters/memfw-adapter-deepseek/src/memfw_adapter_deepseek/backend.py",
-      "line": 181,
+      "line": 213,
       "rule": "secret_bearer",
       "sha256_prefix": "86e7cc88cfba",
       "reason": "Production HTTP Authorization header builder formatting runtime token"
@@ -402,7 +402,7 @@
     },
     {
       "path": "src/memfw/attachments/locations.py",
-      "line": 187,
+      "line": 245,
       "rule": "private_tmp",
       "sha256_prefix": "230c7dac38a9",
       "reason": "Docstring explaining macOS temp directory symlink resolution"
@@ -640,7 +640,7 @@
     },
     {
       "path": "src/memfw/notes/index.py",
-      "line": 239,
+      "line": 246,
       "rule": "secret_bearer",
       "sha256_prefix": "01cbc7519cf0",
       "reason": "Production HTTP Authorization header builder using configured runtime API key"
@@ -658,6 +658,41 @@
       "rule": "private_tmp",
       "sha256_prefix": "dbea8ff5feff",
       "reason": "Docstring explains the generic macOS temporary directory alias for OKF bundles"
+    },
+    {
+      "path": "tests/acceptance/add-native-hooks/test_t0_golden_closed_state.py",
+      "line": 87,
+      "rule": "home_path",
+      "sha256_prefix": "3c153faf36e6",
+      "reason": "Acceptance test asserting no home path appears in output (literal pattern)"
+    },
+    {
+      "path": "tests/acceptance/add-native-hooks/test_t6_device_selfcheck.py",
+      "line": 824,
+      "rule": "home_path",
+      "sha256_prefix": "2019db1a9144",
+      "reason": "Acceptance test asserting no home path appears in output (literal pattern)"
+    },
+    {
+      "path": "tests/acceptance/delete_cascade/README.md",
+      "line": 457,
+      "rule": "private_tmp",
+      "sha256_prefix": "60528490f946",
+      "reason": "Acceptance README naming the synthetic fixed sandbox path of a key-comparison probe"
+    },
+    {
+      "path": "tests/acceptance/delete_cascade/delete_cascade_support.py",
+      "line": 633,
+      "rule": "private_ipv4",
+      "sha256_prefix": "f63e208e63a6",
+      "reason": "Docstring naming the reserved CGNAT range used by the synthetic status export"
+    },
+    {
+      "path": "tests/acceptance/delete_cascade/delete_cascade_support.py",
+      "line": 651,
+      "rule": "private_ipv4",
+      "sha256_prefix": "f2338a9c4cb1",
+      "reason": "Synthetic Tailscale status export fixture address in the reserved CGNAT range"
     },
     {
       "path": "tests/acceptance/eval_tool_080/test_by_source.py",
@@ -843,35 +878,35 @@
     },
     {
       "path": "tests/test_adapter_deepseek.py",
-      "line": 79,
+      "line": 80,
       "rule": "secret_sk",
       "sha256_prefix": "924c49eb0fac",
       "reason": "Synthetic dummy API key fixture in DeepSeek adapter unit test"
     },
     {
       "path": "tests/test_adapter_deepseek.py",
-      "line": 231,
+      "line": 232,
       "rule": "secret_bearer",
       "sha256_prefix": "7a98197980a3",
       "reason": "Synthetic Authorization header assertion in DeepSeek adapter unit test"
     },
     {
       "path": "tests/test_adapter_deepseek.py",
-      "line": 458,
+      "line": 471,
       "rule": "secret_private_key",
       "sha256_prefix": "b163473f877e",
       "reason": "Synthetic PEM header fixture in DeepSeek adapter unit test"
     },
     {
       "path": "tests/test_adapter_deepseek.py",
-      "line": 479,
+      "line": 492,
       "rule": "home_path",
       "sha256_prefix": "734264e5d240",
       "reason": "Synthetic fake home path fixture in DeepSeek adapter unit test"
     },
     {
       "path": "tests/test_adapter_deepseek.py",
-      "line": 571,
+      "line": 584,
       "rule": "home_path",
       "sha256_prefix": "5e5b67cfcf98",
       "reason": "Synthetic fake home path fixture in DeepSeek adapter unit test"
@@ -1389,7 +1424,7 @@
     },
     {
       "path": "tests/test_conv_v2_independent_20261121.py",
-      "line": 581,
+      "line": 583,
       "rule": "secret_sk",
       "sha256_prefix": "0713c912813e",
       "reason": "Synthetic dummy API key fixture in conversation worker test"
@@ -1984,140 +2019,140 @@
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 295,
+      "line": 296,
       "rule": "tailnet_domain",
       "sha256_prefix": "949b94e69640",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 385,
+      "line": 387,
       "rule": "tailnet_domain",
       "sha256_prefix": "949b94e69640",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 461,
+      "line": 464,
       "rule": "tailnet_domain",
       "sha256_prefix": "949b94e69640",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 515,
+      "line": 518,
       "rule": "tailnet_domain",
       "sha256_prefix": "d58f7226eaf9",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 516,
+      "line": 519,
       "rule": "tailnet_domain",
       "sha256_prefix": "e0beae2552a7",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 530,
+      "line": 533,
       "rule": "tailnet_domain",
       "sha256_prefix": "04b3d65cbbff",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 593,
+      "line": 597,
       "rule": "tailnet_domain",
       "sha256_prefix": "949b94e69640",
-      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
-    },
-    {
-      "path": "tests/test_remote_isolation_060.py",
-      "line": 681,
-      "rule": "tailnet_domain",
-      "sha256_prefix": "ac807b8934c5",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
       "line": 685,
       "rule": "tailnet_domain",
-      "sha256_prefix": "27213107b3e8",
-      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
-    },
-    {
-      "path": "tests/test_remote_isolation_060.py",
-      "line": 686,
-      "rule": "tailnet_domain",
-      "sha256_prefix": "ca4f19873d06",
+      "sha256_prefix": "ac807b8934c5",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
       "line": 689,
       "rule": "tailnet_domain",
-      "sha256_prefix": "f5dba20d8da2",
+      "sha256_prefix": "27213107b3e8",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
       "line": 690,
       "rule": "tailnet_domain",
+      "sha256_prefix": "ca4f19873d06",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 693,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "f5dba20d8da2",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 694,
+      "rule": "tailnet_domain",
       "sha256_prefix": "3f7677e1bf12",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 703,
+      "line": 707,
       "rule": "tailnet_domain",
       "sha256_prefix": "c59fa41993da",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 710,
+      "line": 714,
       "rule": "tailnet_domain",
       "sha256_prefix": "7b6ea4882c76",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 767,
+      "line": 772,
       "rule": "tailnet_domain",
       "sha256_prefix": "949b94e69640",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 863,
+      "line": 869,
       "rule": "tailnet_domain",
       "sha256_prefix": "949b94e69640",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 886,
+      "line": 892,
       "rule": "tailnet_domain",
       "sha256_prefix": "6f67f7937ede",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 887,
+      "line": 893,
       "rule": "tailnet_domain",
       "sha256_prefix": "7a06039d9eb2",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 888,
+      "line": 894,
       "rule": "tailnet_domain",
       "sha256_prefix": "da80a346fcea",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
     },
     {
       "path": "tests/test_remote_isolation_060.py",
-      "line": 901,
+      "line": 907,
       "rule": "tailnet_domain",
       "sha256_prefix": "1238e03199eb",
       "reason": "Synthetic example Tailscale domain fixture in remote isolation test"

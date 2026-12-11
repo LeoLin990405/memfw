@@ -72,7 +72,7 @@ do not contain `memfw/__init__.py`, so this does not affect them.
 - **memfw does not depend on the wheels.** It still ships `src/memfw/ports` and
   `src/memfw/recall` itself; `import memfw.ports` and every memfw output are unchanged. Making
   memfw depend on `memfw-ports` (and re-export it) is a later step (architecture section 6).
-- **Versions.** Both wheels carry `memfw.ports.PORTS_API_VERSION` (semver, `0.4.0` since W1-1 added `EntailmentChecker`, the wiki formats and `Citation.ref`; `0.3.0` was K3's `ProjectionStore` and MM2a's `memfw.ports.proxies`), and
+- **Versions.** Both wheels carry `memfw.ports.PORTS_API_VERSION` (semver, `0.5.0` since adding `WorkingGraphStore` and the `file:` / `exp:` evidence ref parsers; `0.4.0` was W1-1's `EntailmentChecker`, the wiki formats and `Citation.ref`; `0.3.0` was K3's `ProjectionStore` and MM2a's `memfw.ports.proxies`), and
   `memfw-recall` pins `memfw-ports` to it; a test keeps the three equal. Bump it with every
   change to the ports API (major for a breaking one). The members pin their build backend
   (`hatchling==1.33.0`) and ship memfw's `LICENSE` and `NOTICE` (symlinks in each package
@@ -88,23 +88,24 @@ do not contain `memfw/__init__.py`, so this does not affect them.
 <!-- port-versions:start -->
 | Package | Version | Port | PORT_VERSION |
 |---|---|---|---|
-| `memfw-ports` | 0.4.0 | `RecallProvider` | 1 |
-| `memfw-ports` | 0.4.0 | `Projector` | 1 |
-| `memfw-ports` | 0.4.0 | `Ingestor` | 1 |
-| `memfw-ports` | 0.4.0 | `Deriver` | 1 |
-| `memfw-ports` | 0.4.0 | `Clock` | 1 |
-| `memfw-ports` | 0.4.0 | `IdGen` | 1 |
-| `memfw-ports` | 0.4.0 | `ClaimVerifier` | 1 |
-| `memfw-ports` | 0.4.0 | `ClaimStager` | 1 |
-| `memfw-ports` | 0.4.0 | `ContextSlotProvider` | 1 |
-| `memfw-ports` | 0.4.0 | `UsageSink` | 1 |
-| `memfw-ports` | 0.4.0 | `ModelBackend` | 1 |
-| `memfw-ports` | 0.4.0 | `ProjectionStore` | 1 |
-| `memfw-ports` | 0.4.0 | `EntailmentChecker` | 1 |
-| `memfw-recall` | 0.4.0 | `RecallProvider` | 1 |
+| `memfw-ports` | 0.5.0 | `RecallProvider` | 1 |
+| `memfw-ports` | 0.5.0 | `Projector` | 1 |
+| `memfw-ports` | 0.5.0 | `Ingestor` | 1 |
+| `memfw-ports` | 0.5.0 | `Deriver` | 1 |
+| `memfw-ports` | 0.5.0 | `Clock` | 1 |
+| `memfw-ports` | 0.5.0 | `IdGen` | 1 |
+| `memfw-ports` | 0.5.0 | `ClaimVerifier` | 1 |
+| `memfw-ports` | 0.5.0 | `ClaimStager` | 1 |
+| `memfw-ports` | 0.5.0 | `ContextSlotProvider` | 1 |
+| `memfw-ports` | 0.5.0 | `UsageSink` | 1 |
+| `memfw-ports` | 0.5.0 | `ModelBackend` | 1 |
+| `memfw-ports` | 0.5.0 | `ProjectionStore` | 1 |
+| `memfw-ports` | 0.5.0 | `EntailmentChecker` | 1 |
+| `memfw-ports` | 0.5.0 | `WorkingGraphStore` | 1 |
+| `memfw-recall` | 0.5.0 | `RecallProvider` | 1 |
 | `memfw-pipeline` | 0.1.0 | `Clock` | 1 |
-| `memfw-adapter-deepseek` | 0.1.2 | `ModelBackend` | 1 |
-| `memfw-adapter-bm25s` | 0.1.2 | `RecallProvider` | 1 |
+| `memfw-adapter-deepseek` | 0.1.5 | `ModelBackend` | 1 |
+| `memfw-adapter-bm25s` | 0.1.3 | `RecallProvider` | 1 |
 | `memfw-adapter-qdrant` | 0.1.3 | `RecallProvider` | 1 |
 | `memfw-adapter-qmd` | 0.1.2 | `RecallProvider` | 1 |
 | `memfw-adapter-remote` | 0.1.0 | `RecallProvider` | 1 |
@@ -130,7 +131,7 @@ scores come from the caller's own checker).
 <!-- ports-api-pins:start -->
 | Package | Version | memfw-ports | Uses |
 |---|---|---|---|
-| `memfw-wiki-gate` | 0.1.0 | 0.4.0 | `memfw.ports.wiki` formats, `Citation`, privacy levels |
+| `memfw-wiki-gate` | 0.1.0 | 0.5.0 | `memfw.ports.wiki` formats, `Citation`, privacy levels |
 <!-- ports-api-pins:end -->
 
 Standalone catalog packages (these are not ports API consumers):
@@ -138,9 +139,18 @@ Standalone catalog packages (these are not ports API consumers):
 <!-- catalog-packages:start -->
 | Package | Version | Direct dependencies |
 |---|---|---|
-| `memfw-catalog` | 0.1.0 | `memfw-catalog-contract==0.1.0` |
+| `memfw-catalog` | 0.2.0 | `memfw-catalog-contract==0.1.0` |
 | `memfw-catalog-contract` | 0.1.0 | none |
 <!-- catalog-packages:end -->
+
+Standalone MCP stdio & staged OCR ingest packages (these are not ports API consumers):
+
+<!-- standalone-packages:start -->
+| Package | Version | Direct dependencies |
+|---|---|---|
+| `memfw-mcp-stdio` | 0.1.0 | none |
+| `memfw-adapter-ocr-ingest` | 0.1.0 | `memfw-mcp-stdio==0.1.0`, `PyYAML==6.0.3` |
+<!-- standalone-packages:end -->
 
 - **Wheels only.** `uv build --wheel --package memfw-ports` (and `memfw-recall`). An sdist is
   not supported because the sources live outside the package directory. Editable installs of
@@ -780,6 +790,11 @@ index and builds the rows.
   their output is byte-identical; without a visible open question `two_stage` is too. An open
   question is itself recalled like any memory, with `type: open-question`. The tool
   description tells agents that either signal means "unknown: say so, don't guess".
+  With `mcp.fleet_recall_labels: true` (off by default), Fleet `recall` adds the same
+  open-question labels to its memory rows after fusion, so
+  they change no rank. Its question filter is the Fleet row admission without `since`.
+  Without the key, or with any other value, its reply is unlabelled (see
+  [local-ops-config.md](local-ops-config.md)).
 - **Payload.** `mode: "two_stage"`, `policy`, `errors` and `ambiguity` (from the answering
   providers' pages, as `fts` reports them), `recall` (`RecallLabels.as_dict()`) and
   `recall_metrics` (`RecallMetrics.as_dict()`). `recall` and `recall_metrics` never contain

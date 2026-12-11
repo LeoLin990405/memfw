@@ -14,4 +14,6 @@ conversations:
     model: deepseek-flash
     price_in_per_mtok: 0.28
     price_out_per_mtok: 0.42
-    max_output_tokens: 2048
+    max_output_tokens: 1024
+    # Deploy advice from E1/E2: reasoning off, cap 1024. Code default stays default.
+    reasoning: disabled

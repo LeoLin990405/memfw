@@ -1,0 +1,1 @@
+│ health    Read-only health report of the memory graph across related and typed-edge projections.                                                             │

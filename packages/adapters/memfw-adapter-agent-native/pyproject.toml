@@ -1,0 +1,16 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "memfw-adapter-agent-native"
+version = "0.1.0"
+description = "Agent hook capability declarations and configuration examples for memfw"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+dependencies = ["PyYAML==6.0.3"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/memfw_adapter_agent_native"]

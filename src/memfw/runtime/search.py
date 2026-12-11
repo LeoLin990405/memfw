@@ -20,7 +20,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from memfw.core.errors import MemfwError
+from memfw.core.errors import MemfwError, SearchIndexUnavailableError
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
 from memfw.index import readonly
@@ -36,6 +36,7 @@ from memfw.searchable import (
     validate_searchable_scope,
 )
 
+from .index import is_search_index_fresh
 from .recall_adapters import RecallConfigError
 
 if TYPE_CHECKING:
@@ -766,8 +767,32 @@ def _alias_candidates(
     return rows, ambiguities, None
 
 
+def _privacy_admit_key(runtime: Runtime, vault_yaml: VaultYamlSnapshot) -> Any:
+    """What ``runtime.privacy_admits`` decides by, besides the document; ``None``: unknown.
+
+    The clearance and the legacy privacy default of this ``vault.yaml``
+    (``privacy_admits`` reads both), and the method itself. ``None`` when
+    ``privacy_admits`` is not the class's own method (replaced on the
+    instance) or ``vault.yaml`` cannot be read: the CJK joint admission is
+    then computed for every search instead of reused per vault generation.
+    """
+
+    if runtime.clearance is None:
+        return None
+    method = getattr(runtime.privacy_admits, "__func__", None)
+    if method is None or getattr(runtime.privacy_admits, "__self__", None) is not runtime:
+        return None
+    try:
+        legacy = legacy_default_from_config(vault_yaml.checked_config())
+        clearance = frozenset(runtime.clearance)
+    except Exception:  # noqa: BLE001 - an unreadable setting gets no cache
+        return None
+    return ("privacy_admits", method, clearance, legacy)
+
+
 def _retriever(
     runtime: Runtime, repository: Repository, vault_yaml: VaultYamlSnapshot,
+    *, read_only: bool = False,
 ) -> MemoryHybridRetriever:
     # ``record_access`` off (session-safe, C6): no memory_access event, no warming.
     record = runtime.record_access(vault_yaml=vault_yaml)
@@ -787,8 +812,14 @@ def _retriever(
             None if runtime.clearance is None
             else partial(runtime.privacy_admits, vault_yaml=vault_yaml)
         ),
+        admit_key=_privacy_admit_key(runtime, vault_yaml),
         embedding_allow_remote=runtime.embedding_allow_remote(repository, vault_yaml=vault_yaml),
         legacy_privacy_default=legacy_default_from_config(vault_yaml.config),
+        read_only=read_only,
+        cjk_short_scoring=runtime.cjk_short_scoring(repository, vault_yaml=vault_yaml),
+        cjk_short_scoring_max_sections=runtime.cjk_short_scoring_max_sections(
+            repository, vault_yaml=vault_yaml,
+        ),
     )
 
 
@@ -1031,8 +1062,10 @@ def _fts_raw(
     include_change_events: bool | None,
     client_message: ClientMessage,
     cjk_short_admission: readonly.CjkShortAdmission | None = None,
+    read_only: bool = False,
 ) -> dict[str, Any]:
-    runtime.ensure_index(repository)
+    if not read_only:
+        runtime.ensure_index(repository)
     # With an allow-list and no explicit source, ask the shared reader
     # once per allowed source so the SQL filters by source before the
     # page cap: filtering one capped page afterwards could return
@@ -1056,6 +1089,8 @@ def _fts_raw(
         extra_kwargs["include_change_events"] = include_change_events
     if cjk_short_admission is not None:
         extra_kwargs["cjk_short_admission"] = cjk_short_admission
+    if read_only and _supports_kwarg(readonly.search_vault, "immutable"):
+        extra_kwargs["immutable"] = True
     for each in dict.fromkeys(sources):
         payload = readonly.search_vault(
             repository.root,
@@ -1131,6 +1166,7 @@ def _single_mode_channel(
     include_change_events: bool,
     client_message: ClientMessage,
     cjk_short_admission: readonly.CjkShortAdmission | None = None,
+    read_only: bool = False,
 ) -> tuple[
     dict[str, Any], list[dict[str, Any]], list[Any], str | None, list[dict[str, Any]] | None
 ]:
@@ -1167,6 +1203,7 @@ def _single_mode_channel(
             include_change_events=include_arg,
             client_message=client_message,
             cjk_short_admission=cjk_short_admission,
+            read_only=read_only,
         )
         rows = _build_rows(repository, result["results"], why="lexical")
         rows = _cleared_rows(runtime, repository, rows, vault_yaml=vault_yaml)
@@ -1193,6 +1230,7 @@ def _single_mode_channel(
                     include_change_events=None,
                     client_message=client_message,
                     cjk_short_admission=cjk_short_admission,
+                    read_only=read_only,
                 )["results"]
             built_events = _build_rows(repository, raw_events, why="lexical")
             cleared_events = _cleared_rows(runtime, repository, built_events, vault_yaml=vault_yaml)
@@ -1206,7 +1244,8 @@ def _single_mode_channel(
 
     candidate_admit = readonly.cjk_id_admission(query, cjk_short_admission)
     if mode == "multihop":
-        runtime.ensure_index(repository)
+        if not read_only:
+            runtime.ensure_index(repository)
         parsed_as_of = None
         if as_of:
             parsed_as_of = datetime.fromisoformat(as_of)
@@ -1242,7 +1281,7 @@ def _single_mode_channel(
             **extra_mh,
         )
     else:
-        retriever = _retriever(runtime, repository, vault_yaml)
+        retriever = _retriever(runtime, repository, vault_yaml, read_only=read_only)
         extra_hr: dict[str, Any] = {}
         if candidate_admit is not None:
             extra_hr["cjk_admit"] = candidate_admit
@@ -1333,6 +1372,7 @@ def _single_mode_channel(
             include_change_events=None,
             client_message=client_message,
             cjk_short_admission=cjk_short_admission,
+            read_only=read_only,
         )
         rows = _build_rows(repository, fts_events["results"], why="lexical")
         rows = _cleared_rows(runtime, repository, rows, vault_yaml=vault_yaml)
@@ -1376,6 +1416,7 @@ def memory_search(
     shadow_keep: Callable[[MemoryDocument], bool] | None = None,
     shadow_event_keep: Callable[[MemoryDocument], bool] | None = None,
     shadow_log_runner: Any | None = None,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     """One ``memory_search`` call on the caller's open vault.
 
@@ -1387,6 +1428,13 @@ def memory_search(
 
     doc_scope, ontology_scope = resolve_scopes(scope, search_scope)
     vault_yaml = runtime.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
+    # A bad ``search.fts.cjk_short_scoring`` value is a configuration error
+    # in every mode, not only where the setting applies (never silently off).
+    # A ``search``/``search.fts`` that is not a mapping is refused only by
+    # ``_retriever``, which applies the setting; other modes ignore it, as
+    # 0.8.1 did.
+    runtime.cjk_short_scoring(repository, vault_yaml=vault_yaml, strict=False)
+    runtime.cjk_short_scoring_max_sections(repository, vault_yaml=vault_yaml, strict=False)
     if mode == "two_stage":
         if vault_yaml.error_code:
             raise RecallConfigError("bad_config", diagnostic=vault_yaml.error_code)
@@ -1411,6 +1459,7 @@ def memory_search(
             vault_yaml=vault_yaml,
             shadow_keep=shadow_keep,
             shadow_log_runner=shadow_log_runner,
+            read_only=read_only,
         )
         if _is_fatal_embedder_mismatch(two_stage_payload):
             _attach_scope_rows(two_stage_payload, doc_scope, None)
@@ -1437,6 +1486,7 @@ def memory_search(
                 vault_yaml=vault_yaml,
                 shadow_keep=shadow_event_keep if shadow_event_keep is not None else shadow_keep,
                 shadow_log_runner=shadow_log_runner,
+                read_only=read_only,
             )
             if _is_fatal_embedder_mismatch(events_payload):
                 two_stage_payload["results"] = []
@@ -1467,6 +1517,8 @@ def memory_search(
                 _corroborate(
                     repository, two_stage_payload["events"], app=app, vault_yaml=vault_yaml,
                 )
+        if runtime.diagnostic_recall:
+            return two_stage_payload
         return _knowledge_features(runtime, repository, two_stage_payload, query, vault_yaml)
 
     vault_yaml.checked_config()
@@ -1490,6 +1542,7 @@ def memory_search(
         include_change_events=main_include,
         client_message=client_message,
         cjk_short_admission=cjk_short_admission,
+        read_only=read_only,
     )
     if "embedder_mismatch" in result.get("errors", []):
         # A closed semantic projection has no page to supplement. In particular,
@@ -1520,6 +1573,7 @@ def memory_search(
             ),
             scope=ontology_scope,
             vault_yaml=vault_yaml,
+            strict_readonly=read_only,
         )
         for row in rows:
             row["recall_labels"] = list(found.get(str(row["id"]), ()))
@@ -1560,6 +1614,7 @@ def memory_search(
                 include_change_events=True,
                 client_message=client_message,
                 cjk_short_admission=cjk_short_admission,
+                read_only=read_only,
             )
             if "embedder_mismatch" in evt_res.get("errors", []):
                 return {
@@ -1634,6 +1689,7 @@ def _search_two_stage(
     cjk_short_admission: readonly.CjkShortAdmission | None = None,
     shadow_keep: Callable[[MemoryDocument], bool] | None = None,
     shadow_log_runner: Any | None = None,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     """``mode=two_stage``: recall through the coordinator, then build rows.
 
@@ -1663,7 +1719,11 @@ def _search_two_stage(
         datetime.fromisoformat(readonly.normalise_as_of(as_of)) if as_of is not None else None
     )
     # Before the coordinator starts its deadline: a rebuild may take a while.
-    runtime.ensure_index(repository)
+    if read_only:
+        if not is_search_index_fresh(repository, strict_readonly=True):
+            raise SearchIndexUnavailableError("search index missing or stale")
+    elif not runtime.diagnostic_recall:
+        runtime.ensure_index(repository)
     recall_kwargs: dict[str, Any] = {}
     if _supports_kwarg(runtime.recall, "change_event_mode"):
         recall_kwargs["change_event_mode"] = change_event_mode
@@ -1675,6 +1735,8 @@ def _search_two_stage(
         recall_kwargs["shadow_keep"] = shadow_keep
     if shadow_log_runner is not None:
         recall_kwargs["shadow_log_runner"] = shadow_log_runner
+    if read_only and _supports_kwarg(runtime.recall, "read_only"):
+        recall_kwargs["read_only"] = True
     outcome = runtime.recall(
         repository,
         query,

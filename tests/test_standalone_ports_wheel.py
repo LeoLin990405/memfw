@@ -77,7 +77,7 @@ def test_model_reply_finish_reason_is_optional_at_ports_0_4_0() -> None:
     """``finish_reason`` is on ``ModelReply`` and defaults to empty.
 
     Positional ``ModelReply(text, tokens_in, tokens_out)`` still builds.
-    ``PORTS_API_VERSION`` stays ``0.4.0`` and ``MODELS_PORT_VERSION`` stays 1:
+    ``PORTS_API_VERSION`` is ``0.5.0`` and ``MODELS_PORT_VERSION`` stays 1:
     the field does not break that call, and the standalone wheel copies this
     module as it is. A bump would move every adapter pin.
     """
@@ -85,7 +85,7 @@ def test_model_reply_finish_reason_is_optional_at_ports_0_4_0() -> None:
     from memfw.ports import PORTS_API_VERSION
     from memfw.ports.models import MODELS_PORT_VERSION, ModelReply
 
-    assert PORTS_API_VERSION == "0.4.0"
+    assert PORTS_API_VERSION == "0.5.0"
     assert MODELS_PORT_VERSION == 1
     reply = ModelReply("ok", 3, 4)
     assert reply.finish_reason == ""
@@ -109,12 +109,14 @@ MEMBERS = (
     "memfw-catalog-contract",
     "memfw-pipeline",
     "memfw-wiki-gate",
+    "memfw-mcp-stdio",
     "adapters/memfw-adapter-deepseek",
     "adapters/memfw-adapter-bm25s",
     "adapters/memfw-adapter-qdrant",
     "adapters/memfw-adapter-qmd",
     "adapters/memfw-adapter-remote",
     "adapters/memfw-adapter-ocr",
+    "adapters/memfw-adapter-ocr-ingest",
     "adapters/memfw-adapter-pageindex",
     "adapters/memfw-adapter-langextract",
     "adapters/memfw-adapter-lightrag",
@@ -295,8 +297,8 @@ def test_wheels_install_and_pass_the_contract_kit_without_memfw(tmp_path: Path) 
     from memfw.ports import PORTS_API_VERSION as v
 
     assert wheels == [
-        "memfw_adapter_bm25s-0.1.2-py3-none-any.whl",
-        "memfw_adapter_deepseek-0.1.2-py3-none-any.whl",
+        "memfw_adapter_bm25s-0.1.3-py3-none-any.whl",
+        "memfw_adapter_deepseek-0.1.5-py3-none-any.whl",
         "memfw_adapter_graphrag-0.1.1-py3-none-any.whl",
         "memfw_adapter_langextract-0.1.1-py3-none-any.whl",
         "memfw_adapter_lightrag-0.1.1-py3-none-any.whl",

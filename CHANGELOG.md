@@ -15,6 +15,1096 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
+## [0.8.2] — 未发布
+
+Integration branch `release/0.8.2-int` on top of `v0.8.1`. New features are
+off by default. The fixes listed under "On by default" below take effect on
+upgrade, and each has a rollback switch or setting. With the new features off
+and those fixes rolled back, the CLI, MCP and HTTP answers stay byte-for-byte
+those of 0.8.1, except:
+
+- the new help rows `memfw hook`, `memfw working`, `memfw graph health`,
+  `memfw tiers plan` and `memfw eval context-usage` (`memfw eval --help`
+  realigns its command column for the longer name);
+- `memfw --version` and the MCP `initialize` `serverInfo.version` report
+  0.8.2;
+- the three new `memfw conversations handoff` options `--session-ref`,
+  `--no-working` and `--include-working` (`add-session-working-graph`,
+  conversations spec; the option table in that command's help realigns).
+  Without the working graph enabled they change no output;
+- `memfw status --help` lists `--full` and its options (`add-status-overview`);
+  `memfw status` without `--full` is unchanged;
+- `memfw memory-related --help` lists `--root` (`fix-memory-related-clearance`);
+  it is only read when `MEMFW_MCP_CLEARANCE` is set, and output without a
+  clearance is unchanged;
+- the new console script `memfw-ocr-ingest` of the separate
+  `memfw-adapter-ocr-ingest` package (`add-ocr-note-ingest`);
+- the new console script `memfw-notebook-sync` of the separate
+  `memfw-adapter-notebook-catalog` package (`add-notebook-catalog-source`);
+- the new `memfw conversations sessions` group (`rebuild`, `status`, `drop`;
+  `improve-memory-retrieval-perf`) and its row in `memfw conversations
+  --help`; nothing creates the summary until `rebuild` is run;
+- `memfw forget residue --help` lists `--worker-state`, `--handoff-dir` and
+  `--okf-export` (`fix-delete-derived-cascade`), also with the cascade rolled
+  back (they are then refused with exit 2);
+- Core Change (b) below, which has no switch: in a vault whose
+  `runtime.recall.adapters` names an external adapter that fails to load, only
+  that adapter is degraded and memory rows are returned (0.8.1 degraded
+  `memory` as a whole). Vaults without `runtime.recall.adapters` are unchanged.
+- `fix-vault-config-type-errors` (under Fixed), which has no switch: a
+  `vault.yaml` whose `budget_mode` or `budget_scope` is a list or a mapping,
+  or whose `knowledge_protection_boost` is an integer too large for a float,
+  is answered exactly as an invalid value of that key (0.8.1 raised
+  `TypeError` or `OverflowError` there), and so are an attachment path that
+  cannot be expanded or resolved and an `attachments_roots` name too long
+  to print (details under Fixed). Every other `vault.yaml` reads as before.
+
+On by default (fixes; rollback in brackets, details under Upgrade Notes):
+
+- `fix-delete-derived-cascade` (gap G3): a hard delete also removes the
+  memory from the local derived stores, and `memfw forget residue` checks
+  them and fails closed when one cannot be read [`delete: {cascade_derived:
+  false}` in `vault.yaml`; the value must load as a YAML boolean false, so
+  `false`, `no` and `off` count, while `"false"`, `0` and `null` leave the
+  cascade on; delete and residue then
+  behave as in 0.8.1, byte for byte, except that `forget residue --help`
+  still lists its three new options, which are refused while the switch is
+  off].
+- `improve-memory-retrieval-perf`: a session list (`memfw conversations
+  list`, MCP `conversations_list`, Fleet `conversation_list`) stops after 20 s
+  with the fixed error `conversation_list_timeout` and no partial list
+  [`runtime.conversations.list_timeout_ms: 120000`, the largest accepted
+  value; there is no unlimited setting; a value out of range or not an
+  integer silently falls back to 20000]. Only a list that runs past the
+  deadline answers differently. The memory parse cache is on by default as
+  well and changes no output [`runtime.memory_parse_cache: false`].
+- `fix-memory-related-clearance` (gap G6): with `MEMFW_MCP_CLEARANCE` set,
+  `memfw memory-related` judges the memory and each neighbour by the same
+  rule as MCP `memory_related` and withholds what the caller may not see
+  (details under Fixed); without a clearance the output is unchanged
+  [`privacy.related_clearance: false` in `vault.yaml`].
+- `fix-conv-summary-truncation`: the conversation worker passes the
+  `max_output_tokens` a backend declares to it as `max_tokens` (0.8.1 always
+  passed 1024; a backend that declares none still gets 1024). The DeepSeek
+  tagging adapter declares its configured value and already sent the smaller
+  of the two, so only a configured value above 1024 changes its requests
+  [set `max_output_tokens` to 1024 or lower in its options]. Its `vault.yaml`
+  reading rules (money
+  keys brought in by an alias, merge or explicit tag are `bad_option`; alias
+  expansion and nesting caps; a direct money value keeps its YAML text) have
+  no switch; a file that uses none of those forms reads as before.
+
+### Added
+
+- `extend-memory-context` (ADR-engine-02, L3): `runtime.context.extended`
+  adds `memory_context` `phase` (`start`/`query`/`closing`), `slot_budgets`,
+  `query`, `session_ref`, the optional `task` and `recall` slots, the advisory
+  `phase="closing"` writeback, opt-in `runtime.context.metering` (ids and
+  numbers only, outside the vault) and the read-only
+  `memfw eval context-usage`. Context recall is strictly read-only
+  (`index_unavailable` instead of writing an index or WAL sidecar).
+- `add-session-working-graph` (L3b): `runtime.working.enabled` /
+  `MEMFW_WORKING_GRAPH` add the `working_update` / `working_read` MCP tools,
+  `memfw working`, the `working` context slot and an optional working-graph
+  attachment on conversation handoff, stored outside the vault and filtered by
+  the same clearance and catalog delete markers as closing.
+- `add-native-hooks`: `memfw hook` (`session-start`, `closing`, `ingest-conversation`,
+  `capabilities`, `print-config`) for agent lifecycle hooks. Read-only, never
+  writes agent settings; the optional `memfw-adapter-agent-native` package ships
+  the capability declarations.
+- Read-only memory graph health diagnostics (`memfw graph health --json`,
+  schema `memfw-graph-health/1`) over existing `related` and typed-edge
+  projections: degree percentiles and fixed-bin histograms, top-in-degree
+  hubs, isolated ratio, weak components, per-type edge coverage, and
+  observational degree-entropy/complexity metrics (observation only).
+  (`add-graph-health-report`; the entry sat under 0.8.0 on the branch.)
+- `add-notebook-catalog-source`: optional, off-by-default external adapter
+  package `memfw-adapter-notebook-catalog` providing:
+  - `memfw-notebook-sync`: read-only MCP stdio catalog sync restricted to the
+    `list_notebooks` / `list_sources` allowlist (no `get_notebook`,
+    `get_source`, or write tools), pre-spawn single-writer lock (exit `75` on
+    contention), `0700`/`0600` atomic snapshots, 60-second sliding-window rate
+    limiting with jittered exponential backoff, `--status --json`, `--json`
+    error output (`{"ok": false, "reason": "<code>"}`), zero log files, and a
+    1-line server stderr summary (`server_stderr: bytes=<N> exit_code=<rc>`).
+  - `notebooks` external recall source via `vault.yaml`
+    `runtime.recall.adapters` (fixed source name, exact 3-value fail-closed
+    `privacy`, `timeout_s`, freshness thresholds `stale_after_hours` /
+    `max_age_hours`, optional `{id}` `link_template`, and shared
+    `MEMFW_TESTING=1`-gated testing clock).
+  - Core Change (a): generic pointer-row support in recall (`source`, `title`,
+    `matched_sources`, `synced_at`, `stale`, `score`, `okf.privacy`, optional
+    `url`; zero body fields; bypasses the ref path and is not counted in
+    `output_meta.withheld`).
+
+- Optional `vault.yaml` key `tier_decay` (default off) selects per-type and per-epistemic idle, strength, half-life, and score thresholds for `memfw tiers run` and `forget_policy: decay`. New read-only `memfw tiers plan --json`. The sample table is not a default, and unconfigured output is unchanged.
+
+- Fleet `recall` can fill `recall_labels` on memory rows with
+  `open_question:<id>` and `conflicted`, matching native `memory_search` with
+  `labels: true` (add-fleet-recall-labels, known gap G5). Off by default: set
+  `vault.yaml` `mcp.fleet_recall_labels: true`. Any other value, including the
+  string `"true"`, keeps the 0.8.1 reply; `memory_status` reports the value in
+  effect when the key is set. Questions follow Fleet row admission.
+  `tools/list` and the closed Fleet mode are unchanged. Concepts with an
+  apostrophe that YAML writes single-quoted (for example after a leading `#`
+  or `@`) label the same as native. `runtime.recall.source_timeouts.memory_labels` also stops the
+  label worker, so it frees its slot when the request stops waiting. A read
+  refused mid-write reports `source_error:memory_labels` instead of fewer
+  labels.
+- `memfw status --full` reports memory, worker, notes, tiers, catalog, candidates,
+  retrieval and recorded usage in one read-only overview. `--probe` opts in to
+  a single synthetic recall. See the [status overview guide](docs/status-overview.md)
+  for the JSON fields, reason codes, deadline and exit codes.
+
+- `add-ocr-note-ingest`: the standalone workspace packages
+  `memfw-adapter-ocr-ingest` (CLI `memfw-ocr-ingest`: `add`, `list`, human-run
+  `approve` / `reject`) and `memfw-mcp-stdio` stage OCR output as note
+  candidates and publish only on human approval; `src/memfw` is unchanged.
+  Fixes and known issues of this change, including its trust boundary, are in
+  [the package CHANGELOG](packages/adapters/memfw-adapter-ocr-ingest/CHANGELOG.md).
+- `search.fts.cjk_short_scoring` (`"off"` default, or `"bm25"`; environment
+  `MEMFW_SEARCH_CJK_SHORT_SCORING`). With `bm25`, `memory_search` on a trigram
+  notes index ranks a query's two-character CJK terms in the same BM25 score
+  as its longer terms instead of appending them unscored. Only queries with a
+  CJK short term change; no index rebuild. Candidates and statistics count
+  only memories the caller can return (filters, tenant, source, history and
+  the clearance, native MCP included); that admission reads memories through
+  the parse cache and keeps the admitted ids per vault generation (any
+  memory file or catalog change recomputes them). A cap,
+  `search.fts.cjk_short_scoring_max_sections` (default 10000, at most
+  50000; `MEMFW_SEARCH_CJK_SHORT_SCORING_MAX_SECTIONS`), counted over the
+  sections the caller can see, keeps the original order above it with
+  `errors` code `cjk_short_scoring_skipped:size`; an admission that raises
+  gives `cjk_short_scoring_skipped:admission`. `retrieval_health` derives no
+  reason (and never `source_error`) from either skip; they stay in `errors`. `search` is now a reserved top-level `vault.yaml` key. See
+  [docs/cjk-short-term-scoring.md](docs/cjk-short-term-scoring.md).
+- Memory parse cache (`runtime.memory_parse_cache` in `vault.yaml`, on by
+  default): one process-local cache per vault keeps each memory file's parse
+  result under its path and file signature (device, inode, mode, size, mtime,
+  ctime, taken from the descriptor the content is read from), so one
+  `memory_search` no longer parses every memory's frontmatter two or three
+  times. Symlinks and non-regular files are never cached; results are
+  independent copies; `false` creates no cache object. Output is unchanged.
+- `memfw conversations sessions rebuild|status|drop`: an optional
+  materialised per-session summary (`conversation_sessions`) of
+  `conversation_turns`, so a session list is one index read instead of a
+  grouping of the whole turns table. Only `rebuild` creates it (ingest never
+  does); once built, every memfw write keeps it current, and lists read it
+  only while `status` is `ok` (otherwise they group the turns as before: same
+  rows, order and `next_offset`). A `stale` status also reports `repair`:
+  `sync` (the next memfw write catches up) or `rebuild`. See
+  [docs/history.md](docs/history.md).
+- Session-list deadline: `conversations list`, MCP `conversations_list` and
+  Fleet `conversation_list` stop at `runtime.conversations.list_timeout_ms`
+  (default 20000, accepted 1000 to 120000) with the fixed error
+  `conversation_list_timeout` and no partial list. `recall` passes its
+  remaining cutoff to the conversation query, which is interrupted when the
+  recall stops waiting.
+- `memfw-adapter-deepseek` is 0.1.5. Response integers are judged by a local
+  parse callback, and the process integer-digit limit is not changed. Prices,
+  the cost ledger and `max_run_cost_usd` are `Decimal`: a cost equal to the
+  limit is sent, and only a greater cost is refused. A price above 1000 USD
+  per million tokens is `bad_option` at load, for both an integer and a float
+  spelling.
+- The conversations doc installs the `memfw-adapter-deepseek` wheel (0.1.5)
+  by filename. A same-version `pip install` leaves 0.1.2 on disk, and the
+  recommended `reasoning: disabled` with `max_output_tokens: 1024` then stays
+  `bad_option`. A default `uv venv` has no pip; the doc also gives
+  `uv pip install --python <venv>/bin/python --no-deps <wheel>`.
+- Every received DeepSeek HTTP 200 is settled once before the body is checked.
+  Trusted `usage` is two JSON integers from 0 through 2^53-1 and is charged as
+  reported, including an explicit 0. Any other usage, a body over 1 MiB, or a
+  decode failure (including `RecursionError` on Python 3.11) is charged that
+  attempt's reservation (input estimate plus the body's `max_tokens`). A usable
+  body still stores the summary, using those charged counts. `stop` with null
+  content and an empty `choices` array stay task errors and store nothing.
+- A DeepSeek HTTP 200 whose body is over the 1 MiB read cap, is not a JSON
+  object, or whose `usage` is missing or not an in-range JSON integer, is charged
+  that attempt's reservation (input estimate plus the body's `max_tokens`).
+  The read cap stays 1 MiB. The attempt does not stop the run; the next
+  attempt stops only when the reservation no longer fits.
+- An integer `price_in_per_mtok` or `price_out_per_mtok` that cannot be a
+  finite float, including values around `10^309`, is `bad_option` at load.
+  `memfw conversations status` reports `unavailable:bad_option` instead of
+  raising.
+- The conversation worker passes a backend's `max_output_tokens` into
+  `backend.run` as `max_tokens`. A backend that does not declare the
+  attribute still receives 1024. The DeepSeek tagging adapter still puts the
+  smaller of that passed value and `max_output_tokens` on the request body;
+  the adapter default stays 512. Operator docs recommend `reasoning: disabled`
+  and `max_output_tokens: 1024` (1024/off) on a deployment. A live `vault.yaml`
+  is left for the operator to edit. Prices in that note are placeholders.
+  E1: 512/on truncated 11/50; 1024/off truncated 0/50, mean output about 135
+  tokens. At those placeholder prices, 1024/off costs 21.76% less per
+  successful item than 1024/on, and 36.33% less than 512/on. A 4000 cap cuts
+  worst-case items under the 200000 budget from 50 to 34. E2 blind-reviewed
+  4000/off (29 wins / 16 losses vs 1024/on; 26 wins / 20 losses vs 4000/on).
+  Limits: 50 chunks, one reviewer model, deepseek-flash only.
+  The code default for `reasoning` stays `default`.
+- DeepSeek tagging accepts `reasoning: default` or `reasoning: disabled`.
+  `default` adds no request field. `disabled` adds
+  `"thinking": {"type": "disabled"}` (DeepSeek Chat Completions, API
+  reference dated 2026-12-04). Any other value is a `config_error` at load
+  time, and no request is sent.
+- The DeepSeek adapter still reserves, per attempt, the input estimate plus
+  the request body's `max_tokens` against `max_run_tokens` (default 400000),
+  so raising that reserved cap from 1024 to 4000 leaves room for fewer
+  calls. `conversation_worker.max_tokens` (default 200000) compares the
+  input estimate before the call and does not reserve the output cap.
+  Truncated completions show up as `recent_runs.reasons.truncated` on
+  `memfw conversations status` and count toward `bad_output_share`.
+  `bad_output_share` is not the truncation rate: over `status --runs N`,
+  that rate is T / (B + S), with T the truncated count, B every output-issue
+  count, and S the completed chunk and session summaries in that window.
+- `max_output_tokens` must be an integer from 1 to 393216. A value outside
+  that range is `bad_option` at load (`load_backend` reports
+  `unavailable:bad_option`), and no request is sent.
+- A length finish with a null or empty content is `truncated`, the same as a
+  string body. It is not `DeepSeekError` or `bad_response`.
+- `price_in_per_mtok` and `price_out_per_mtok` must be finite and
+  non-negative. NaN and infinities are `bad_option` at load.
+- `reasoning: disabled` was synthetically measured by the planner on
+  2026-12-04 with 2+2 short synthetic inputs: the server accepts it and
+  the reasoning output disappears. The effect on long inputs is unmeasured.
+  The example config sets `reasoning: disabled` and `max_output_tokens: 1024`.
+- A configured `max_output_tokens` above 1024 starts taking effect
+  immediately after upgrade. Recompute the reservation budget before deploy.
+- `conversation_worker.max_tokens` is a pre-call input gate, not a whole-run
+  hard cap on actual tokens.
+
+### Changed
+
+- Core Change (b): per-adapter failure isolation (`parse_entries_isolated` and
+  `load_adapters_isolated`) in `runtime.recall.adapters`, aligned with the
+  `release/0.8.1` parallel external-source gateway path (`BoundedGatewayRunner`
+  concurrency capping with `source_busy:`, `wiring.adapter_mode`,
+  `wiring.timeout_for`, and canonical `scope_rows` ordering). When any external
+  adapter fails at config/load time or runtime, only that source is recorded in
+  `degraded` and `retrieval_health.reasons`.
+
+- `memfw-catalog` 0.2.0 (was 0.1.0): `projection_health` and
+  `retrieval_health` take the new keyword `strict_readonly`, which memfw
+  0.8.2 passes; `read_catalog_status` (new, used by `memfw status --full`)
+  reads the catalog status from a caller-managed connection. A `memfw-catalog` 0.1.0 wheel built for 0.8.1 raises
+  `TypeError` under memfw 0.8.2; install the 0.2.0 wheel with it.
+- Memory frontmatter is parsed with libyaml first and re-parsed with the
+  pure-Python loader on any error (or for text libyaml is known to treat
+  differently), so the accepted set and the error text stay those of the
+  pure-Python loader.
+- Unquoted `price_in_per_mtok`, `price_out_per_mtok`, and `max_run_cost_usd`
+  keep the YAML scalar text when the value is written on that key. YAML 1.1
+  integer spellings therefore change for a direct value: `017` is decimal 17,
+  not octal 15; `0x10` and a sexagesimal time `1:30` are `bad_option` instead
+  of 16 and 90. `1_000` is still 1000. Write these three keys as plain decimal
+  text. A value is `bad_option` when a merge (`<<:` / `!!merge`) or an alias
+  brings it in, including when that alias or merge brings in the whole
+  `options`, `conversations`, or root mapping. A money value that is also
+  used from somewhere else is `bad_option`. So is a price written directly
+  inside an `options` or `conversations` mapping that is anchored in place
+  and referenced from anywhere else. An anchor that nothing references is
+  still the direct spelling. Any explicit YAML tag on the value, including
+  the non-specific tag `!`, is `bad_option` too (`!!float`, `!!str`, `!!int`,
+  or another tag). `Repository.read_config` keeps the constructed value and
+  reads `vault.yaml` once, through the 1 MiB snapshot reader. The `bad-float`
+  token is added only on the conversation read path. A write that still
+  carries that token on one of the three money keys is refused and does not
+  change `vault.yaml`. The same string on any other key is left alone.
+
+### Upgrade Notes
+
+- **Core Change (b) — external adapter load-failure isolation**: For vaults
+  that configure another external adapter in `runtime.recall.adapters` whose
+  load fails, previously a single broken external adapter degraded `memory` as
+  a whole (returning `0` memory rows and listing `memory` in `degraded`). Now
+  only the failed adapter is recorded in `degraded` (declared `SPEC.source_name`;
+  when the module cannot be imported, the configured `source` is the degraded
+  key, unless it has the form `adapter_<n>`, which falls back to that item's own
+  `adapter_<index>`; every undeclared name is `adapter_<index>` such as `adapter_0`; never a
+  self-reported name or `options.label`, and never echoing config values), while `memory` and all other
+  healthy adapters return normally with no unhandled exceptions. Vaults without
+  `runtime.recall.adapters` are unaffected and remain byte-for-byte identical
+  to `release/0.8.1`. See
+  `packages/adapters/memfw-adapter-notebook-catalog/README.md` for the full
+  `notebooks` degraded-code table.
+- **Session-list deadline (`improve-memory-retrieval-perf`, on by default)**:
+  `conversations list`, MCP `conversations_list` and Fleet
+  `conversation_list` now stop at `runtime.conversations.list_timeout_ms`
+  (default 20000 ms, accepted 1000 to 120000; any other value, including a
+  non-integer, silently falls back to 20000) with `conversation_list_timeout`
+  and no partial list. A list that finished within 20 s is unchanged. On a
+  large conversation store, run `memfw conversations sessions rebuild` once
+  after upgrading: lists then read the per-session summary instead of
+  grouping every turn. To wait longer, raise the setting (at most 120000).
+- **Backend output cap (`fix-conv-summary-truncation`, on by default)**: the
+  conversation worker now passes the `max_output_tokens` a backend declares
+  instead of a fixed 1024. A DeepSeek backend whose options set a value above
+  1024 sends that value from the first run after the upgrade, which reserves
+  more of `max_run_tokens` per call; recompute the reservation budget before
+  deploying, or set `max_output_tokens` to 1024 or lower to keep the 0.8.1
+  request size.
+- **`memfw-ports` and `memfw-recall` are 0.5.0** (`memfw-ports` registers the
+  `WorkingGraphStore` port for `add-session-working-graph`). Every adapter,
+  including the new notebook catalog adapter, pins `memfw-ports==0.5.0`, so
+  adapter venvs need the 0.5.0 `memfw-ports` wheel (pip does not accept a mix).
+- **`memfw-adapter-bm25s` is 0.1.3.** Its store now normalizes the vault key
+  to its stored spelling when the delete cascade is on (it reads `vault.yaml`
+  through `memfw-ports` `read_document` to see the switch); this code changed
+  while the version still read 0.1.2. Deploy the 0.1.3
+  wheel together with memfw 0.8.2: a same-version `pip install` of a wheel
+  still named 0.1.2 leaves the old files in place. The other adapters only
+  moved their pin to `memfw-ports==0.5.0`; install their rebuilt wheels with
+  the 0.5.0 `memfw-ports` wheel in the same step.
+- The cascade is on by default. `delete: {cascade_derived: false}` in `vault.yaml` restores
+  the 0.8.1 delete and residue behaviour (derived stores then keep deleted memories until
+  rebuilt); only a YAML boolean false turns it off (`false`, `no` or `off`; `"false"`, `0`
+  and `null` leave it on). It does not undo earlier cascades: stores
+  already cleaned and candidates already marked stay so, and `forget residue --help` still
+  lists the three new options, which are refused (exit 2) while the switch is off.
+- Deleting from a large related projection or catalog rewrites the file (`VACUUM`). A related
+  file with vectors but no `memfw_vector_owners` table (built before this release, with the
+  switch off, or by `memfw notes related-build`) is removed on the next delete of one of its
+  memories, and `forget residue` counts its vectors as possible residue for a deleted memory;
+  remove the file and rebuild it with `memfw memory-related-build --embedding-url`.
+- One candidate file that cannot be scanned makes every `forget residue` report `candidates`
+  as unreadable residue until the file is fixed or removed.
+- Vault key (switch on only): for a vault path already in its stored spelling the key is
+  unchanged. A vault that was used through another letter case (for example `cd vault` then
+  `-r .` in a shell that kept another case, or a path typed in another case) on a
+  case-insensitive volume now keys its projections, bm25s builds and registry under the
+  stored spelling. What an earlier release wrote under the other spelling's key is no longer
+  read by recall, usage or the write gate (usage history and `write-gate/<key>/shadow.jsonl`
+  stay behind under the old key; they are not rebuilt). A delete still finds it: corroboration
+  is cleaned; usage, bm25s and registered related/catalog files that list the memory are
+  reported (stderr line, `origin: "other_key"` in `forget residue`) and must be removed or
+  rebuilt by hand. Rebuild the projections, then remove the old-key files.
+- Candidates marked for another memory (`target_deleted` without this id) now count as
+  pending for this memory and are marked again (the id is appended to `target_deleted`).
+- Not cascaded, only checked: conversation summaries, handoff packs, OKF export directories,
+  Qdrant and QMD (external), a bm25s index built with a custom `--data-dir`, a catalog built
+  directly with `memfw-catalog` outside `memfw catalog build`, JSON candidate packs without a
+  `status` (such as `_candidates/consolidate/*.json`) and Markdown candidates without YAML
+  frontmatter (such as the reference ingestor's HTML-comment header): those stay residue.
+
+### Fixed
+
+- Notebook catalog on 0.8.1 tip `c516318d`: catalog JSONL splits only on
+  LF, and the new generation is re-read before `meta.json` is replaced.
+  Notebook names must match `notebooks/<id>`. Reaching `--max-notebooks` sets
+  `truncated: true` with no next page token. Fleet `recall` takes the identity
+  from the adapter's `SPEC.source_name` (`notebooks`). `source` may be omitted;
+  a value that does not match the declaration is that item's `config_error`
+  and does not rename the row. A missing module degrades only that item
+  (keyed by the configured `source`; with no usable `source`, or a `source`
+  of the form `adapter_<n>`, `adapter_<index>`)
+  and still returns memory rows.
+  Public pointer `score` stays the provider value. A bad `weight` or
+  `timeout_s` degrades only that item (`bad_weight` / `bad_timeout`). A
+  non-empty source allowlist that excludes the declared name does not load it
+  and does not report it. CLI `two_stage` and `fts` search do not emit
+  notebooks rows. The package is not a root workspace member; build it with
+  `uv build --wheel --out-dir <dir> packages/adapters/memfw-adapter-notebook-catalog`.
+  It pins `memfw-ports==0.5.0`; install it together with the 0.5.0
+  `memfw-ports` wheel built from this tree (`uv build --wheel --package memfw-ports`).
+- `memfw memory-related` honours `MEMFW_MCP_CLEARANCE`: with a clearance set,
+  the memory and each neighbour are judged against the vault at the new
+  `--root` option (default `.`) by the same rule as MCP `memory_related`
+  (tenant, allowed sources, clearance). A withheld memory reads as
+  `error: Memory not found: <id>` (also an id the vault cannot hold, echoed
+  escaped on one line, such as `'a/b'`); a memory of another tenant or a source the caller may not read reads
+  as `error: memory is not visible in this tenant`. An unopenable vault or
+  invalid `vault.yaml`, or a runtime setting the CLI rejects (such as a bad
+  `MEMFW_RECALL_FTS_TERM_FALLBACK`), fails closed with `vault_unavailable`; an
+  unreadable projection or any row that cannot be judged or printed with
+  `related_unavailable` (exit 2, no path, no traceback). Without a clearance
+  the output is unchanged. Rollback: `privacy.related_clearance: false` in
+  `vault.yaml` (the value must load as a YAML boolean, so `no`/`off` count;
+  any other value there, such as `"false"`, `0` or `null`, is `config_error`
+  under a clearance), read before any runtime setting so those
+  cannot block it; an invalid `vault.yaml` still reports `vault_unavailable`
+  (known boundary: the switch cannot be read from an invalid `vault.yaml`).
+  Closes known gap G6.
+- Known boundaries (`docs/cli-mcp-parity.md`): MCP `memory_related` reads
+  `limit` 0 as the default 10 and a negative one as 1, and keeps its 50-row
+  prefetch, while the CLI prints
+  nothing for `--limit 0` and counts `--limit` over visible rows only; the
+  three entries name the same ids for `limit >= 1` when the visible
+  neighbours fall inside the 50-row MCP window.
+- With the catalog switch on (`MEMFW_CATALOG_ADMIT_HYBRID=1`), the CJK joint
+  scoring's admission cache and the tombstone reads now read the
+  `MEMFW_CATALOG_DB` value the same way, so the cache watches the file the
+  admission opens. Before, a value the two read differently let a cached
+  search miss a tombstone change. A catalog that cannot be signed makes the
+  search compute without caching. Only an absolute path to the catalog file
+  itself is guaranteed for `MEMFW_CATALOG_DB`. Other forms (`~`, relative
+  paths, symlinks) may degrade (the joint scoring falls back to the original
+  order with a reason code; an index built with the catalog switched on
+  refuses a symlink with `catalog_database_symlink`, and `~` fails with
+  `projection_accounting_mismatch`, as in 0.8.1), but they never serve a
+  stale result and never admit a hidden memory.
+- On Python 3.11, a `MEMFW_CATALOG_DB` that is a symlink loop no longer makes
+  `memory_search` (and the FTS search) raise `RuntimeError` with catalog
+  admission on: the search fails closed (nothing admitted), and index or
+  projection rebuilds report the catalog as unreadable.
+- `conversation_sessions` (built by `memfw conversations sessions rebuild`):
+  a sync that fails on a row `memfw_ts_key` cannot read (for example a
+  non-UTF-8 `ts` written by another tool) no longer fails unchanged sessions
+  or the whole ingest; the table stays stale and lists group the turns. The
+  table now also reads as stale when one of its three triggers is missing or
+  `conversation_turns` was recreated or renamed by hand (`rebuild` restores
+  the triggers). A sync after a hand-edited generation re-aggregates every
+  session only when no dirty session is pending and the meta is current
+  (`sessions_version` is `1` and `sessions_write_gen` exists); with any other
+  meta it re-aggregates nothing, the table stays `stale` and `sessions
+  status` reports `repair: rebuild`.
+- A hard delete now carries into the local derived stores (gap G3, derived-store cascade):
+  after the DELETE event is committed, the memory's rows are removed from the related
+  projection (items, edges and the memory's own sqlite-vec vector; the file is vacuumed, or
+  removed when it is not provable which vector is the memory's), the catalog (`objects`,
+  `links`, `legacy_ids` and the memory's `input:mem:<id>` row in `meta`; vacuumed), the
+  corroboration and usage projections, and every bm25s build of the vault's default index
+  that lists it. Pending candidates that reference it
+  are marked `status: target-deleted` (`target_deleted: [id]`): Markdown candidates (body and
+  `content_hash` unchanged) and JSON candidate records with a `status` field, as the staging
+  port writes them for wikigen and other ingestors (`content_sha256` unchanged). A failing step
+  never undoes the delete; `memfw delete`, `forget run`, `approve-proposal`, `review`,
+  `curation review` and `memfw recover` print one stderr line naming the stores and pointing
+  to `memfw forget residue`. `memfw recover` replays the cascade for a committed delete that
+  an interrupted command did not finish (a direct delete, an approved proposal, a budget run).
+  `memfw memory-related-build --embedding-url` records which item each vector was embedded
+  for (table `memfw_vector_owners`, ids and vector digests only), so a later rebuild without
+  embeddings, which renumbers the items, no longer makes a delete remove the wrong vector.
+  `memfw memory-related-build --related-db` and `memfw catalog build --db` record a
+  non-default file in `<cache root>/derived/<vault key>.json` (cache root
+  `~/.local/share/memfw`, or `MEMFW_CACHE_DIR`) so the cascade and the residue check find it.
+- `memfw forget residue` also checks the default and recorded related and catalog files
+  (including vectors recorded for the memory or recorded for no item, the catalog's `meta`
+  input row and `legacy_ids`), the vault's bm25s builds (an index directory that cannot be
+  listed is `unreadable` residue) and the staged candidates (Markdown and JSON alike: pending unless
+  settled by an explicit `approved`, `rejected`, `quarantined`, `applied`, `expired` or
+  `deployed` status; `mem:<id>` inside any JSON string counts as a reference; a file that
+  cannot be scanned within bounds counts as `unreadable`), and takes `--worker-state`
+  (summaries are reported as retained), `--handoff-dir` and `--okf-export` (repeatable).
+- Fail closed when a derived store cannot be inspected. With the switch on, every file-system
+  read of the cascade and of `forget residue` goes through one helper that maps each failure
+  to a fixed `reason`: `permission_denied` (a permission error, on the file or a directory on
+  the way), `os_error` (a symlink or a non-regular file where a store or registry belongs,
+  any other OS error) or `parse_error` (bytes that are not what the writer writes: not JSON,
+  not SQLite, a value of the wrong type, a NUL byte in a recorded path). A default or
+  recorded related or catalog location that fails, and a
+  `<cache root>/derived/<vault key>.json` registry that fails, fail the cascade step (the one
+  stderr line names the store) and are reported by `forget residue` as
+  `error: "unverified"` with that `reason`; explicit paths (`--related-db`, `--catalog-db`,
+  `--entities-db`, `--*-manifest`, `--worker-state`, `--handoff-dir`, `--okf-export`, also
+  when a parent directory cannot be searched) and content that cannot be read keep
+  `error: "unreadable"` and carry the `reason` too. `forget residue` prints one stderr line
+  naming the stores and reasons (no path, no traceback); stdout stays JSON, exit 1; alike on
+  Python 3.11 and 3.14. A default `.memfw-related.sqlite` or `catalog.sqlite3` that is a
+  symlink is not followed and not cleaned (`os_error`), unless it points at a file the
+  registry also records (that file is cleaned under its own path). A missing file (`ENOENT`)
+  is still "no file".
+- A registry that cannot be read is never overwritten: the next `memory-related-build` or
+  `catalog build` that registers a store renames it to `<registry>.corrupt-<UTC time>`, starts
+  a new one and prints one stderr line (reason and file name, no path). The cascade and
+  `forget residue` keep reading the kept file: until it reads again (repaired) or is removed,
+  `related` and `catalog` stay `unverified`. A `stores.<kind>` that is not a list, or an entry
+  that is not a non-empty absolute normalised path, is `parse_error` (a missing kind is
+  "nothing registered").
+- A bm25s build that cannot be removed no longer stops the cascade from removing the other
+  builds (the step still fails).
+- Candidate status: the writer's top-level `status` decides; `metadata.status` is read only
+  when there is no top-level `status`, and a disagreement between the two counts as pending
+  (Markdown and JSON alike). A candidate counts as marked only when its `target_deleted` list
+  names the deleted memory. `mem:<id>` inside a Markdown frontmatter string (a title, a
+  comma-separated list, `{ref: "mem:<id>#L3"}`) counts as a reference.
+- `forget residue` reports `.tmp-*` directories a killed bm25s build left in the vault's index
+  directory (residue when their `docs.json` lists the memory or is missing or unreadable;
+  the remedy gives the steps: make sure no bm25s build is running, delete the directory named in
+  `detail` (its name, vault key and age), rebuild and run the check again); neither the cascade
+  nor the check removes them. A `.tmp-*` directory under another vault key is reported the same
+  way (`detail: "vault key <key>, bm25s temporary directory <name>"`, same steps, not "make it
+  readable").
+- With the cascade switch on (`delete.cascade_derived`, the default), the vault key
+  (`~/.local/share/memfw/<kind>/<key>.sqlite3`, the bm25s adapter's index directory, the
+  derived-store registry, the `vault_path` a projection records) is computed from the vault
+  path in the file system's stored letter case (macOS `F_GETPATH`; on other systems the resolved
+  path, as before), in memfw and in `memfw-adapter-bm25s` alike, so a vault named in another
+  letter case, or another Unicode normalisation (NFC/NFD), on a case-insensitive volume (APFS,
+  HFS+) is the same vault. With the switch off every key is the earlier one (the resolved path
+  as spelled), byte for byte. With the switch on the cascade and `forget residue` also look
+  under the key of the spelling used now and, for a forgotten memory, at every other key's
+  corroboration and usage files, bm25s builds and registered related/catalog files: one that
+  records this vault's path (corroboration) is cleaned; one that cannot be told apart from
+  another vault's (usage, bm25s, registered files carry no vault path) is never changed, but
+  when it lists the memory the delete's stderr line names its store and `forget residue`
+  reports it as residue with `origin: "other_key"`, `detail: "vault key <key>"` and a remedy.
+  Every read of that scan goes through the same helper: a store, directory or registry under
+  another key that cannot be read (a file or directory without permission, a registry that is
+  not JSON, a corroboration file that lists the memory but whose recorded vault path cannot be
+  read, a symlink where a store belongs) fails the step and is reported with
+  `origin: "other_key"`, `error: "unverified"`, its `reason` and a remedy; it is never skipped
+  and never changed. A related or catalog file another key's registry names that is no longer
+  there (`ENOENT`, `ENOTDIR`) is no store, as for this vault's own key: it is not reported.
+  Registries of another key kept aside as `<key>.json.corrupt-*` are read like that key's
+  registry (`detail: "vault key <key>, registry backup <file name>"` when one cannot be read).
+- A recorded-store registry kept aside as `<registry>.corrupt-*` that cannot be read is named
+  in `forget residue` (`detail: "registry backup <file name>"`) with a remedy that says what to
+  do with it (repair it and run the check again, or remove it once none of the stores it lists
+  holds the memory) instead of `memfw memory-related-build`. Two registries kept aside in the
+  same instant get distinct names (`-1`, `-2`, ...) instead of the second replacing the first.
+- `forget residue --related-db '~nosuchuser/x'` (or `--catalog-db`) reports the option
+  `unreadable` with `reason: "os_error"` and one stderr line instead of a traceback. With the
+  switch on, a closed memory whose index state cannot be read carries the read's `reason`.
+- Candidate files are treated as untrusted: a file under `_candidates/` larger than 4 MiB, a
+  YAML cycle, alias bomb or merge key (`<<`), or deeply nested JSON is reported as unreadable
+  instead of hanging a delete or crashing `forget residue`.
+- A conversation money key brought in by a YAML merge or by an anchor or
+  alias is `bad_option`, whatever type YAML gave it. That includes a key
+  inside an `options`, `conversations`, or root mapping that was itself
+  brought in. No request is sent. Another key that shares that anchor keeps
+  its original type. An explicit YAML tag on a directly written money value
+  is refused as well.
+- DeepSeek cost arithmetic uses `ROUND_CEILING` and `Emin = MIN_EMIN`. A
+  positive price cannot underflow to 0 and pass a zero cap, and a product
+  past 1000 significant digits cannot round down onto the cap. Six-digit
+  `usage()` display stays half-even.
+- An empty or comment-only `vault.yaml` is `IntegrityError` again, not
+  `AttributeError`. A recursive YAML anchor is `IntegrityError`, not
+  `RecursionError`. Alias expansion is the unfolded node count minus the
+  unique nodes, capped at 1000000, and the error is
+  `bad_option: yaml_alias_expansion_limit`. Unfolded scalar bytes are capped
+  at 8 MiB with the same error, and `budget configure --dry-run` stops at
+  that size instead of expanding aliases into the output. A file with no
+  alias is not capped. A file over 1 MiB is `config_error` before it is
+  parsed. Nesting deeper than 64 in a file that reuses a node is
+  `bad_option: yaml_nesting_too_deep`. Nesting deep enough to overflow the
+  parser, with no anchor, is still `IntegrityError` with the message
+  `嵌套过深`. These refusals are part of the one bounded snapshot read, not
+  exceptions out of it. The MCP server stays up and answers each tool call
+  with the v0.8.1 envelope, the text `config_error`, the same as for a
+  `vault.yaml` it cannot parse. It never echoes the refusal text, which can
+  carry key names or value fragments. Each failed tool call on such a file
+  writes one more server stderr line, `memfw MCP config_error: bad_option`;
+  other read errors log what v0.8.1 logged.
+- A `vault.yaml` with no alias that is nested deep enough to overflow the
+  parser was already refused by v0.8.1. The CLI now prints
+  `error: 嵌套过深` there instead of `error: config_error`, and the MCP server
+  writes the `bad_option` stderr line above on each failed call. The MCP
+  response itself is unchanged.
+- A `budget_mode` or `budget_scope` in `vault.yaml` that is a list or a
+  mapping (also `!!omap` and `!!pairs`), and a `knowledge_protection_boost`
+  integer too large for a float (2^1024 - 2^970 or more, such as 400 nines),
+  are now the configuration error of that key (`budget_mode must be body or
+  total`, `budget_scope must be hot or all`, `knowledge_protection_boost must
+  be a non-negative finite number`), not an uncaught `TypeError` or
+  `OverflowError` (`fix-vault-config-type-errors`, present since v0.1.0).
+  Every CLI command, MCP tool and hook answers such a file exactly as it
+  answers an invalid value of the same key (`budget_mode: nope`,
+  `knowledge_protection_boost: .inf`): commands such as `memfw add`, `update`
+  and `delete` report the error with exit 2 instead of a traceback and exit
+  1, MCP results no longer carry the Python error text, MCP `tools/list`
+  returns the tools instead of a JSON-RPC internal error, and the context
+  hooks report `vault_unreadable` instead of `internal` for the boost. There
+  is no switch: a `vault.yaml` that passes validation, or holds a value that
+  was already refused, reads as before, and an integer that fits a float
+  (10^308) is still accepted.
+- An `attachments_blob_root` or an `attachments_roots` directory in
+  `vault.yaml` written `~<name>/...` for a user that does not exist (such as
+  `~memfw-blobs`, which is `~/memfw-blobs` without its slash), or holding a
+  NUL, now gives the error that key gives for a relative path
+  (`attachments_blob_root must be an absolute or ~-prefixed path`,
+  `attachments_roots.<name> must be an absolute or ~-prefixed path`), not an
+  uncaught `RuntimeError` or `ValueError` from expanding or resolving the
+  path (`fix-vault-config-type-errors`, release audit V-3; present since
+  v0.4.0). Each CLI command, MCP tool and hook answers such a file with the
+  exit code, output and final error line it gives for a relative path there
+  (a command that prints a traceback can show other frames): `memfw add` and
+  `conversations list` report the error with exit 2 instead of a traceback
+  and exit 1, MCP results no longer carry Python's error text (such as
+  `Could not determine home directory.` or `embedded null byte`), and for
+  `~<name>` MCP `tools/list` returns the tools instead of a JSON-RPC
+  internal error, `memfw-mcp --fleet-compat` starts instead of exiting
+  before its first response and the context hooks report `vault_unreadable`
+  instead of `internal`. A directory the check resolves (each
+  `attachments_roots` directory, and the blob root when `attachments_roots`
+  is set) gets the same error on Python 3.11 and 3.12 when it is a symlink
+  loop, and on Python 3.11 when it is a symlink chain too deep to follow
+  (`memfw add` said `嵌套过深` there); later Pythons resolve both without
+  an error, and they are accepted as before. An `attachments_roots` name that is an integer
+  too long for decimal text (a long hexadecimal key) gets the root-name
+  error, with the name in hexadecimal, instead of a `ValueError`. There is
+  no switch, and every path that was accepted is still accepted: a NUL in an
+  absolute or `~/` blob root is still found only when `attachments_roots` is
+  set, the one case in which the blob root is resolved (without it,
+  `memfw attach add` prints Python's one-line error for the NUL, as before),
+  and on a host without a home directory `~/...` still fails as it did. As
+  with the types above, a command that prints a traceback for an invalid
+  value still prints one (see Known issues).
+
+### Not included
+
+- `add-skill-projection` r3 was not merged: its branch is built on the
+  experience store (`add-experience-store`, base `e9743bd3`), whose last audit
+  (r11) failed and which is not part of this release.
+
+### Known issues
+
+- Context (`extend-memory-context`, off by default):
+  - closing can still name a memory deleted during generation as a bare id in
+    `text`/`hint`/extension fields when it is not in `cited_ids`;
+  - the authorization read reads a large frontmatter without an end marker to
+    the end of the file, and accepts a file ending the full parser rejects;
+  - with admission on, a symlinked catalog (or an active WAL or writer that the
+    strict read-only open refuses) leaves search answering while the summary
+    and closing fail closed (reported earlier as "all three agree"; that was
+    not so);
+  - closing reads every tombstone up to three times, with no deadline, so its
+    cost grows with the number of tombstones;
+  - one malformed tombstone row makes admission fail closed as a whole;
+  - closing may cite an expired memory seen in the session history, while the
+    summary and search do not count expired entries.
+- One `vault.yaml` read per request (0.8.1 fix A) covers memory search, Fleet
+  recall and `tools/list`, as the 0.8.1 upgrade notes say. The new 0.8.2 paths
+  (all off by default) still read `vault.yaml` more than once in one request:
+  `memory_context` with `runtime.context.extended` (`phase="closing"`, the
+  `task`, `recall` and `working` slots), the `working_update` /
+  `working_read` tools and a handoff with the working graph attached. When
+  `vault.yaml` is replaced or becomes unreadable in the middle of such a
+  request, it can fail with `config_error` or `unknown slot` instead of
+  finishing on the configuration it started with, and the `task` slot can use
+  the newer file while the rest of the request uses the older one. Failures
+  are fail-closed (nothing hidden is shown). Wiring these paths to the request
+  snapshot is a separate change after 0.8.2 (integration audit int082a I-2).
+- Working graph (`add-session-working-graph`, off by default): the snapshot
+  read path loads the whole store into memory (about four times its size);
+  the closing read budget is shared with the history stage.
+- SQLite snapshot readers (integration audit int082a M-8):
+  - the unanchored mode of `core/sqlite_snapshot.py` still has the graph
+    reader's two defects (it can read an active writer's uncommitted data, and
+    an aside WAL gives stale data). Nothing calls that mode today; when the two
+    snapshot copies are unified, the graph side must not switch to it until
+    the lock probe and the aside-WAL check move into core;
+  - the working graph store reads with `mode=ro&nolock=1`, so an outside
+    `sqlite3` writer that bypasses the directory lock can be seen mid-write.
+    memfw's own writers hold the directory lock; no other principal or session
+    is involved;
+  - the snapshot subprocess timeout in `core/sqlite_snapshot.py` is a fixed
+    5 seconds and does not follow the caller's deadline.
+- The `core` context slot (MCP `memory_context` and the hooks' session start)
+  does not apply catalog delete markers: an entry tombstoned in the catalog or
+  marked `deleted: true` can appear there while the `working` slot, closing and
+  search of the same answer exclude it. Present in 0.8.1; fixing it would
+  change the closed-state output (integration audit int082a M-7).
+- Fleet `recall`: the memory worker outside the label lookup
+  (`_collect_visible_concept_latest`) has no deadline and scans `memories/` on
+  every recall. The caller still returns on time, but the worker keeps its slot
+  until it ends (about 3 s for 1,500 memories), so requests in that window get
+  `source_busy:memory` and no memory rows; an index held by `BEGIN EXCLUSIVE`
+  prolongs the FTS worker the same way. Present in 0.8.1; see the
+  `docs/local-ops-config.md` note on `max_inflight` and workers that cannot be
+  interrupted (integration audit int082a M-9).
+- Native hooks (`add-native-hooks`, off by default):
+  - the 0.3 s record budget includes the notice line and the stderr line; with
+    stdout blocked the net write time can be about 0.1 s;
+  - global options written before `hook` (`memfw --now … hook …`) start the
+    timer about 0.5 s late; `print-config` never writes that form;
+  - after `degraded.jsonl` grows past 1 MiB (only by outside appends or
+    damage) no further degradation is recorded;
+  - the gemini-cli declaration says `stdout_injects_context: true`, but its
+    SessionStart needs JSON output; the declaration is `verified: false`;
+  - CI does not install the optional `memfw-adapter-agent-native` wheel by
+    default, so about 50 hook tests that need its declarations are skipped
+    there; they run where the wheel is installed.
+- `fix-cjk-short-term-scoring` acceptance suite
+  (`tests/acceptance/fix-cjk-short-term-scoring/`): its byte-identity goldens
+  are recorded per `sqlite<version>+py<major.minor>` environment, and only two
+  are recorded (`sqlite3.53.1+py3.11`, `sqlite3.54.1+py3.14`). In any other
+  environment, CI included, the 14 tests that compare against a golden are
+  skipped, with the missing environment key in the reason. Set
+  `MEMFW_CJK_GOLDEN_STRICT=1` to make them fail there instead (release audit
+  r2 I-5).
+- Tests on a CI-style install (Linux, `pip install -e '.[dev]'` without the
+  adapter packages, unpinned Typer 0.29 without Click, `GITHUB_ACTIONS=true`)
+  no longer depend on the lock: help and error text is compared without ANSI
+  styles and without Typer's own option-row layout, the `delete_cascade` suite
+  runs the bm25s/tailnet adapters from their source trees when their console
+  scripts are not installed, and the status probe test registers its source-tree
+  adapters itself. Two precondition skips remain there: 7 `delete_cascade`
+  scenarios need a case-insensitive volume (`MEMFW_DELETE_CASCADE_STRICT=1`
+  makes them fail), and the standalone notebook-catalog wheel build needs `uv`
+  on `PATH` (`MEMFW_REQUIRE_UV=1` makes it fail) (release CI simulation C-2).
+- Graph health (`add-graph-health-report`): an empty main file with committed
+  WAL frames is reported unavailable (the r4 code applied the WAL).
+  The graph snapshot reader (`graph_health/_sqlite_snapshot.py`) and the
+  working-graph one (`core/sqlite_snapshot.py`) are two copies that differ;
+  unifying them is follow-up work.
+- Tier decay (`add-tiered-decay-policy`, off by default): `tiers plan --table`
+  pointing at a FIFO blocks; `tiers plan` reads the table and the budget limits
+  from two `vault.yaml` reads, so a replacement between them mixes two
+  generations in one preview.
+- Tier decay table (`tiers plan --table`): the table file is read under the
+  same alias and nesting caps as `vault.yaml` (alias expansion at most
+  1,000,000 extra nodes, unfolded scalars at most 8 MiB, nesting at most 64
+  when the file uses an alias). A table over a cap is refused with the generic
+  `config_error` and a Python traceback that names only source paths (not the
+  table path), where `vault.yaml` over the same cap reports
+  `bad_option: yaml_alias_expansion_limit`. Ordinary tables (hundreds of rows,
+  dozens of aliases, `<<` merges) are not affected (release audit M-7).
+- Context metering (opt-in) can drop a write (`context_metering_dropped`) on a
+  heavily loaded host (seen at load 100+); the 0.8.1 usage-path checks also run
+  inside the 50 ms metering budget. Answers are unchanged; only the metering
+  row is lost.
+- Fleet `recall` labels read a question's `about` and `conflicts` and its
+  privacy in two separate file reads. A question switched from private to
+  public in the moment between them can label with its previous relations; it
+  is public by the time of the reply, so no hidden question id is shown
+  (add-fleet-recall-labels audit M1).
+- Fleet `recall` labels (`mcp.fleet_recall_labels`, off by default), audit r2:
+  - a single open-question file of tens of MB (only possible by writing the
+    vault directly; the write gate caps files at 64 KB) can keep the label
+    worker past its deadline, and the next request then reports
+    `source_busy:memory` (M1);
+  - the worker checks its deadline only before each file, so it can end one
+    file late, and under the default `max_inflight: 1` an immediate retry can
+    see `source_busy:memory` with no memory rows at all (M2);
+  - the pending-transaction check runs after a failed read: if the write ends
+    in between, labels are silently fewer and `degraded` stays empty (M5,
+    the race left by the developer);
+  - a hand-written question file that redefines a tag prefix with a YAML
+    `%TAG` directive (then `!e!binary …`, with no `!!` or `!<`) slips past the
+    byte prefilter: Fleet misses its label, native has it. memfw's own writer
+    never produces this form;
+  - Fleet is stricter than native for questions with anchors/aliases, over
+    2 MB, or flow-map frontmatter (no Fleet label, native labels) (M7).
+- `memfw memory-related` clearance (`fix-memory-related-clearance`, known gap G6):
+  - Related rows print the title and path stored in the derived projection; after
+    a memory changes privacy and title without a `memory-related-build`, every
+    entry (CLI, MCP, Fleet) can still show the old text. Planned as one
+    cross-entry fix (`fix-related-projection-staleness`, 0.8.4).
+  - Reading a related projection built before the `tenant`/`scope` columns adds
+    those columns (`ALTER TABLE`) on every entry; the vault Markdown is never
+    written. Planned in the same follow-up (read-only connection, missing
+    columns read as defaults).
+  - The related projection read has no `ORDER BY`, so the order of a row's
+    `evidence` list follows SQLite's scan order: stable for one database file,
+    not promised across rebuilds. Planned in the same follow-up.
+  - `--related-db` pointing at another vault's derived projection prints that
+    projection's stored titles (including private ones) for neighbours that
+    exist in this vault; the projection is a file the caller names and can
+    read. Planned in the same follow-up (titles and paths read from the vault).
+  - With a clearance set, the CLI reads every neighbour of the memory before
+    `--limit` (no cap), so time grows with the neighbour count (about 11 s for
+    2,000 neighbours, against 2.4 s for MCP and 3.2 s without a clearance).
+    A withheld memory and an id that does not exist both read as
+    `Memory not found`, but in-process the first takes longer (median about
+    4.3 ms against 1.3 ms); one CLI call's start-up (about 3.4 s) hides the
+    difference, and native MCP has the same order (audit M-4n).
+  - Without a clearance, a damaged or locked derived projection still ends
+    with exit 1 and a Python traceback that names source paths (as in 0.8.1;
+    the closed state must stay byte-identical). One error mapping for the
+    three entries is planned in the same follow-up.
+  - On that same path (no clearance, damaged or locked derived projection) the
+    traceback's `cli.py` frame line numbers differ from 0.8.1 (they move with
+    any change to `cli.py`); the behaviour is the same. A byte-for-byte
+    comparison of that output must normalise line numbers (audit M-9).
+  - A stored `score` of NaN or ±Infinity prints as `NaN` / `Infinity`, which is
+    not standard JSON.
+- Status overview (`add-status-overview`, `memfw status --full`, opt-in):
+  - `memfw status --full`: in a log compacted by 0.8.0 or earlier, archived
+    events lost their `lifecycle` detail. Retiring an already retired memory
+    again can then count one extra `memories.data.changed_7d.retired`. Archives
+    written by the current compactor are not affected.
+  - `memfw conversations worker` links a job to its run (`tried_run`) when the
+    run starts. If the worker crashes, that run keeps its start-time report,
+    which names only the backend, and `memfw status --full` groups the job's
+    failure under that backend. The effect is limited to such crashed runs.
+  - `memfw status --full --probe`: a bundled adapter that the probe holds back
+    (it could write) is not imported, so only its provider name is checked. A
+    missing or non-callable factory, options that only the adapter validates,
+    PageIndex without options, and QMD or Qdrant with an incomplete catalog
+    configuration read `source_degraded:<name>` where `memfw search --mode
+    two_stage` reports `config_error`; the overview's state and exit code are
+    those it gives when the probe itself meets `config_error` (exit 1), not
+    those of `two_stage` (exit 2). A configured BM25S keeps `--probe` from
+    `ok` only with `adapter_mode: on` and a `weight` above 0 (`off` or
+    `shadow`: the probe can be `ok`; `weight: 0.0`: `probe_failed`) (r6 audit
+    M-6).
+  - `memfw status --full`: the conversations segment reads the expected
+    backend's model name and prompt version from the configured spec's latest
+    worker run instead of building the backend. If the backend's configuration
+    or version changed after that run (a new model name, a new prompt version),
+    or no run of the spec exists yet, it can differ from `memfw conversations
+    status` until the next worker run. A run recorded with the backend refused
+    counts as that latest run, so a refused backend is reported as
+    `backend_not_in_use` by both commands once a worker run has recorded it.
+    Between worker runs the two can disagree in either direction: after a
+    lost key or an uninstalled backend adapter the overview still shows `ok`
+    (exit 0) while `conversations status` reports the code, and after the key
+    comes back the overview still shows `backend_not_in_use` while
+    `conversations status` is `ok`. The next worker run, at most one worker
+    interval later, settles both (r6 audit M-2).
+  - `memfw status --full --watch`: a SIGINT or SIGTERM that arrives during
+    interpreter start-up or CLI import, before the command has parsed its
+    arguments, still gets Python's default handling. The window grows with
+    machine load (several seconds under heavy load).
+  - `memfw status --full`: backend ids show single-label host names (`nas`,
+    `nas:22`) as written, because a general rule cannot tell them from model
+    names; a context-length tag such as `llama3:8192` reads as `<host>`.
+  - `memfw status --full --probe`: output a configured adapter itself writes to
+    stdout or stderr while it is built or queried is not captured and can mix
+    into the command's output.
+  - `memfw status --full --probe` with PageIndex in `mode: titles`: the
+    adapter tightens an existing `index_dir` that others can read to `0700`
+    when it opens it, as it does for `memfw search --mode two_stage`. Contents
+    are not changed; the directory is outside the vault.
+  - A configured backend spec longer than 200 characters, with `expect`
+    written as its first 200 characters, makes the two commands disagree for
+    good: `conversations status` names the truncated spec, the overview the
+    full one (M-3).
+  - `memfw --now <invalid> status --probe` (or another `--full`-only option
+    without `--full`) renders the `--now` error as Click's multi-line usage box
+    with exit 2, not a one-line fixed code, and does not report
+    `requires_full`. The path without `--full` must stay byte-for-byte the
+    v0.8.0 output, so it keeps Click's rendering (spec known limitation 11,
+    accepted by the planner).
+  - `--watch`: the probe guard recognises its own recall threads by name, so
+    another `memfw-recall-*` thread started in the same process while a probe
+    runs is counted as the probe still running, and later frames report
+    `deadline` until it ends. The CLI process has no other recall caller
+    (M-4).
+- Retrieval performance and CJK joint scoring (`improve-memory-retrieval-perf`,
+  `fix-cjk-short-term-scoring`):
+  - `cjk_short_scoring_failed` (the joint scoring failed in SQLite) is still
+    counted by `retrieval_health` as `source_error:unknown`: the
+    `qdrant-recall-v1` reason table is fixed at 32 codes in 0.8.2. It gets its
+    own name with the contract revision in 0.8.3. The two skips,
+    `cjk_short_scoring_skipped:size` and `cjk_short_scoring_skipped:admission`,
+    are not counted as `source_error`.
+  - CJK joint scoring latency is gated at 4,000 sections. At 10,000 sections
+    (the default cap) it was measured only, at about +177 ms p95 on native MCP.
+  - With the setting `off` (or a query that does not take the joint path),
+    native MCP with a clearance still ranks long terms with FTS5 `bm25()` over
+    the whole index and reports `score` as the rank before the clearance
+    removes rows (unchanged from 0.8.1; Fleet compatibility does not have this
+    issue for CJK queries). See `docs/cjk-short-term-scoring.md`.
+  - `memfw index rebuild` recreates only the FTS5 index; it does not refresh
+    the notes index `.memory-hybrid.sqlite` that the joint scoring reads.
+  - In a process that only serves `memory_search`, the parse cache keeps its
+    default 4,096 entries. With more memories than that, the first query after
+    any memory change re-parses every memory for the joint admission (no cache
+    hits). Capacity is to be evaluated in 0.8.3.
+  - The memory parse cache has no byte limit; it holds about 9.5 times the
+    memories' size on disk per process (about 12.7 KB per memory).
+  - `_cached_cjk_live_metadata` (Fleet CJK path) is still its own
+    `lru_cache(4096)` and is swapped out as a whole above 4,096 memories.
+  - The `conversation_sessions` table is not tied to the `memfw_ts_key`
+    version. A change to `ts_key` must require `memfw conversations sessions
+    rebuild`.
+  - On file systems without a real ctime (FAT/exFAT, some SMB/NFS mounts), an
+    in-place rewrite of the same length that restores the mtime can be served
+    from the parse cache. Not measured.
+  - The parse-cache switch takes effect when `Runtime.search`/`recall` runs;
+    other entry points keep using an existing cache object until then (output
+    is unchanged).
+  - `MEMFW_CATALOG_DB` must name the catalog file by its absolute path (see
+    Fixed). If a symlinked catalog is retargeted away and back while one CJK
+    admission is being computed, the admitted ids computed against the other
+    file can be cached under the first file's signature. After switching a
+    catalog symlink (blue-green), restart the serving processes.
+  - Read-only search and the CJK joint admission: with both
+    `MEMFW_CATALOG_ADMIT_HYBRID=1` and `MEMFW_CATALOG_DB` set, a direct Python
+    call `Runtime.search(read_only=True)` checks visibility in the joint
+    admission with the non-strict catalog read, and its cache key does not
+    include `read_only`. A catalog with an active WAL is then opened
+    read-only in a way that can touch its `-shm` file. No shipped read-only
+    entry point reaches this path, and no hidden entry is returned
+    (release audit M-8).
+  - `conversation_sessions`: the whole-table re-aggregation after a
+    hand-edited generation runs inside the writer's transaction; on a large
+    store it holds the store's writer lock for seconds (about as long as a
+    `rebuild`). Run `memfw conversations sessions rebuild` instead of waiting
+    for an ingest to do it.
+  - `conversation_sessions` still reads `ok` after two hand edits: a
+    generation moved by hand while a dirty session is pending (the sync then
+    re-aggregates only the dirty sessions), and a trigger whose body was
+    replaced under the same name (only trigger names and their table are
+    checked). Both need someone editing the store by hand; `rebuild` repairs
+    them.
+  - `memfw conversations sessions status` reports `"repair": "sync"` in two
+    states that only `rebuild` repairs: `conversation_sessions_dirty` dropped
+    by hand (every ingest then fails its sessions, as before 0.8.2), and a
+    generation moved by hand together with a `ts` that `memfw_ts_key` cannot
+    read; in the second, every ingest without a changed session retries the
+    whole-table re-aggregation and fails it, holding the writer lock for
+    seconds, until a session changes. Both need hand edits (review #5 M1,
+    M2).
+  - On Python 3.11, the QMD adapter resolves `MEMFW_CATALOG_DB` outside its
+    error handling, so a catalog symlink loop raises `RuntimeError` there
+    instead of its `cannot read catalog tombstones` error (memfw's own catalog
+    readers fail closed since this release). To be fixed in 0.8.3 (review #5
+    nit).
+- Derived-store cascade on delete (`fix-delete-derived-cascade`, gap G3; `delete.cascade_derived`, on by default):
+  - Two vaults that record the same related file path share it: a delete in one vault also
+    removes the other vault's projection rows with the same memory id (derived, rebuildable).
+  - Marking a candidate can race with a writer that rewrites it at the same moment (the window
+    is narrowed by re-reading before the atomic replace, as `candidates-expire` does).
+  - A JSON record with a `status` is marked as a whole: a claims batch that cites the deleted
+    memory in one of its items is marked `target-deleted` entirely.
+  - A candidate file just under the 4 MiB scan limit can take tens of seconds to parse before it
+    is reported unreadable, and there is no limit on the number of such files.
+  - The bm25s adapter never reclaims a `.tmp-*` directory a killed build left, so `forget
+    residue` keeps reporting it (for this vault, and for every vault on the machine when it is
+    under another vault's key) until it is removed by hand: first make sure no bm25s build is
+    running, then delete it (an interrupted build is never read).
+  - With the switch on, a `.memfw-related.sqlite` or `catalog.sqlite3` in the vault that is a
+    symlink to an unrecorded store keeps the delete step failed and `forget residue` unverified
+    until the link is replaced by the file or the target is recorded by a build.
+  - A delete with a file in the vault that cannot be read fails before the commit with a Python
+    traceback that shows paths (seen on Python 3.11; `storage/transactions.py`, outside this
+    change; to be fixed in 0.8.3). Nothing is deleted.
+  - `forget residue` with the switch on and a vault named in another letter case lists the
+    corroboration and usage checks twice (canonical key and the key of that spelling).
+  - Spec and implementation still differ on details the spec maintainer will settle: a
+    candidate counts as marked whenever `target_deleted` names the id, whatever the top-level
+    status; Markdown `applied: true` and expiry settle a candidate before its `status`; the
+    catalog is `VACUUM`-ed only when rows were removed; a concurrent rewrite of a candidate is
+    detected by comparing its bytes; the corroboration and usage checks of a projection whose
+    directory cannot be used are `unverified` without `origin`.
+  - Not covered by tests yet: the one stderr line of `forget run`, `approve-proposal`, `review`
+    and `curation review` (they share the CLI wrapper `delete` uses).
+  - The vector owner rows trust the related file: an owner row edited by hand to name another
+    memory (digest unchanged) makes a delete keep the original memory's vector. A closed
+    (superseded) memory's vector is not counted by `forget residue` after a lexical rebuild.
+  - Candidate scan scope: only lower-case `.md` and `.json` files are read; files whose name
+    starts with `.` are skipped while directories whose name starts with `.` are walked; other
+    extensions (`.MD`, `.yaml`, `.jsonl`) are not read. No memfw writer produces those.
+  - Vault key upgrade path (switch on): usage rows, bm25s builds and registered related/catalog
+    files that an earlier release wrote under the key of another spelling of this vault carry
+    no vault path, so a delete cannot prove they are this vault's: it leaves them unchanged and
+    fails the step, and `forget residue` reports each one that lists the memory (`other_key`)
+    until it is removed by hand (steps below). An unmounted volume holding a recorded store
+    reads as "no file" (`ENOENT`), not `unverified`.
+  - `other_key` reports are broader than "this vault under another spelling": any other vault on
+    the machine whose corroboration, usage, bm25s or recorded stores list a memory with the same
+    id keeps this vault's `forget residue` not clean (a `cp -R` copy of the vault, or an
+    independent vault given the same `--id`), even a vault that never had the memory (state
+    `absent`). `detail` gives only the key hash, not which vault it is, and the remedy tells to
+    delete the memory "there" without a way to look it up; confirm which vault owns the key
+    first (see the cleanup steps). Any store under another key that cannot be read (another
+    vault's file left without permission, say) keeps every deleted memory of this vault
+    `unverified` until it is readable again. Failing closed was chosen over reporting clean.
+  - Removing a `.corrupt-*` registry backup stops the stores it listed from being checked: if one
+    of them still holds the memory, `forget residue` then reports clean. Check (or rebuild) the
+    stores the backup lists before removing it; the build's stderr line says so.
+  - A registry backup of another vault key that cannot be read (`<key>.json.corrupt-*`, set
+    aside by that vault's build) keeps every deletion in every other vault on the machine
+    `unverified` (`registry backup` in `detail`) until that vault checks the stores it lists
+    and removes it; this vault cannot tell what it lists (audit g3-r6 M-1).
+  - A registry that cannot be written (not unreadable: for example a file made immutable with
+    `chflags uchg`, or a directory that cannot be locked) makes `memory-related-build --related-db`
+    and `catalog build --db` skip recording the store silently (debug log only); later deletes do
+    not clean that store and `forget residue` does not check it unless named with an option.
+  - A `vault.yaml` that cannot be read or parsed turns the switch on (fail closed). For a vault
+    named in another letter case that then differs from 0.8.2 builds before this change: the
+    registry file name and the extra corroboration and usage checks follow the canonical key.
+    The delete itself stops on the configuration error and nothing is deleted.
+  - `forget residue` options that name a file or directory (`--related-db`, `--catalog-db`,
+    `--entities-db`, the manifests, `--worker-state`, `--handoff-dir`, `--okf-export`) are checked
+    by Click (`readable=True`) before the command runs: one that exists without read permission
+    exits 2 with Click's multi-line usage error, which echoes the path, and stdout is not JSON.
+    It fails closed (no clean report); unchanged since before this change.
+  - In tests, `tests/real_home_guard` refuses reads of the real home: a test that runs
+    `forget residue` for a forgotten memory without its own `HOME`, on a machine whose real
+    `~/.local/share/memfw` has projection, registry or bm25s directories, now sees those as
+    `other_key` `unverified` (the scan used to skip what it could not read). The repository's own
+    tests of `forget residue` set their own `HOME`; the acceptance case
+    `catalog/test_admit_everywhere.py::test_forget_residue_reports_the_documented_exit_codes`
+    does not, so run the acceptance suites with an isolated `HOME` (a fresh temporary
+    directory, as CI does).
+  - Only the CLI entry points print the stderr line; deletes through MCP, HTTP or budget
+    enforcement outside the CLI cascade the same way but report a failed step only in the
+    debug log (run `memfw forget residue <id>` to check).
+- Conversation summary limits and `vault.yaml` money keys (`fix-conv-summary-truncation`):
+  - A vault.yaml with no alias and several hundred nested collections can hit
+    `嵌套过深` sooner than v0.8.1 (about 320 levels, where v0.8.1 still read
+    about 490). The alias recorder adds a stack frame per level. Real
+    configuration is not that deep. Alias depth stays capped at 64.
+  - `budget configure --dry-run` refuses a configuration whose JSON output
+    would pass 8 MiB (`bad_option: yaml_alias_expansion_limit`), even when that
+    configuration itself loads and saves. Aliases are expanded in the JSON, so
+    a file that reuses large nodes can reach the cap without being over any
+    read limit.
+  - `budget configure --dry-run` reports a refusal in two ways. A `vault.yaml`
+    refused while it is read (alias caps, nesting, a file over 1 MiB) prints a
+    Python traceback on stderr with exit code 1, as v0.8.1 does for a
+    `vault.yaml` it cannot parse; the traceback carries no configuration
+    values. Output over the 8 MiB cap prints one `bad_option` line on stdout
+    with exit code 1.
+  - A write such as `privacy new-default` serializes shared YAML values in
+    full. When the written file would pass 1 MiB, the write is refused with
+    only `config_error` and `vault.yaml` is left unchanged; the message does
+    not say that the size after writing was the reason. The same happens in
+    v0.8.1.
+- Commands that do not catch a `vault.yaml` configuration error (release
+  audit V-2): `memfw fsck`, `consolidate`, `privacy legacy-default` and
+  `privacy new-default` (showing and setting), `log compact`, `budget show`,
+  `budget configure` (with and without `--level`), `tiers run`, `tiers
+  plan`, `attach reown` and `attach proxy budget`, 14 command forms in all,
+  print a Python traceback and exit 1 when `vault.yaml` holds a value that
+  validation refuses: an invalid value of a key (`budget_mode: nope`; 0.8.1
+  did the same in the commands it has, `tiers plan` being new), and also the
+  malformed types and attachment paths fixed in this release
+  (`fix-vault-config-type-errors`). The cause is right and does not depend
+  on the Python version: the last line is the key's error
+  (`IntegrityError: budget_mode must be body or total`). The traceback's
+  frames, source excerpt and line numbers follow the source code, so a
+  byte-for-byte comparison of that output must normalise them. Other
+  commands, MCP and the hooks report such a value without a traceback. To be
+  fixed in 0.8.3 at the command boundary.
+- On Python 3.11 and 3.12, when `attachments_roots` is set and
+  `attachments_blob_root` is not, a symlink loop at the default blob root
+  (`~/.local/share/memfw/blobs`) still raises `RuntimeError` out of the
+  `vault.yaml` check: it is the state of the home directory, not a value in
+  the file, so it is not reported as the file's error. Remove the loop or
+  set `attachments_blob_root`; later Pythons accept it.
+
+#### Cleaning up `other_key` stores by hand
+
+The cascade never changes a store under another key that it cannot prove is this vault's
+(only corroboration records the vault path). For each check that `memfw forget residue <id>
+-r <vault>` reports with `origin: "other_key"`:
+
+1. Find out whose key it is. `detail` is `vault key <key>`, 24 hex digits: the first 24 hex
+   digits of the SHA-256 of a vault path as it was spelled, resolved. For an old spelling of
+   this vault: `python3 -c 'import hashlib,os,sys; print(hashlib.sha256(os.path.realpath(sys.argv[1]).encode()).hexdigest()[:24])' /path/as/SPELLED`.
+   If it matches none of this vault's spellings, it is another vault's: delete the memory in
+   that vault (or leave it, accepting the report) and do not touch its files.
+2. When it is this vault's old key (paths below under the cache root `~/.local/share/memfw`, or
+   `MEMFW_CACHE_DIR`):
+   - `usage`: `usage/<key>.sqlite3` holds signals only; remove the file.
+   - `corroboration` (reported only when it could not be read): make it readable and run the
+     check again, or remove `corroboration/<key>.sqlite3` and run `memfw corroboration rebuild`.
+   - `bm25s`: remove `~/.local/share/memfw/adapters/bm25s/<key>/` (always under the home
+     directory) and run `memfw-adapter-bm25s --vault <vault> build`.
+   - `related` / `catalog`: the files are listed in `derived/<key>.json`. Rebuild each with
+     `memfw memory-related-build -r <vault> --related-db <file>` or `memfw catalog build --root
+     <vault> --db <file>` (this records it under the current key), then remove
+     `derived/<key>.json`. If that registry is the one reported `unverified`, open it first:
+     it lists the files to rebuild. Also look at `derived/<key>.json.corrupt-<...>`: a
+     registry kept aside because it could not be read is scanned too, and the files it
+     lists are reported under the same `vault key <key>` detail, while `derived/<key>.json`
+     itself may not exist. After rebuilding the files such a backup lists, remove
+     `derived/<key>.json.corrupt-<...>` as well; otherwise the next residue check (and every
+     later delete) scans it again.
+3. For `error: "unverified"` the store could not be read: fix the permission (or replace the
+   symlink with the file) first, then run the check again; it then reports what the store
+   holds. A `detail` ending in `registry backup <key>.json.corrupt-<...>` is a registry kept
+   aside because it could not be read, so it cannot be made readable: in the vault that owns
+   the key, check or rebuild the stores it lists, then remove the backup. A `bm25s` check whose `detail` ends in `bm25s temporary directory .tmp-<...>` is a
+   build that was interrupted, whichever vault it belongs to: make sure no bm25s build is
+   running on this machine (no `memfw` or `memfw-adapter-bm25s` build or index process), then
+   delete `~/.local/share/memfw/adapters/bm25s/<key>/.tmp-<...>/`; nothing reads it.
+4. Run `memfw forget residue <id> -r <vault>` again until it is clean.
+
 ## [0.8.1] — 2026-12-03
 
 ### Fixed

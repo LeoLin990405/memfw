@@ -2,20 +2,33 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from copy import copy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn
 
 import typer
+from typer.core import TyperCommand
 
 if TYPE_CHECKING:
+    from typer._click.exceptions import UsageError
+else:
+    try:
+        from typer._click.exceptions import UsageError
+    except ImportError:  # Typer versions that still use external Click.
+        from click.exceptions import UsageError
+
+if TYPE_CHECKING:
+    from typer._click import Context as _StatusParseContext
+
     from .runtime import Runtime
 
 from . import __version__
@@ -38,6 +51,7 @@ from .core.evidence_refs import is_attachment_reference
 from .core.local_data import vault_identity
 from .core.models import Layer, Tier, foreign_event_kind_counts
 from .core.repository import Repository, open_vault
+from .core.vault_yaml import MAX_VAULT_YAML_BYTES, load_vault_yaml_bytes
 from .corroboration import (
     CorroborationError,
     OtherVaultError,
@@ -53,6 +67,7 @@ from .dream.cli import app as dream_app
 from .experience.cli import experience_app
 from .handoff.cli import handoff as handoff_command
 from .history.cli import app as history_app
+from .hook_cli import app as hook_app
 from .index import MemoryIndex
 from .notes import (
     FeedbackStore,
@@ -115,7 +130,9 @@ from .retrieval.note_chunk_dry_run import dry_run_note_chunks
 from .stats import measure_runtime
 from .storage.evidence import gate_evidence_classes
 from .storage.operations import lookup_current
-from .tiers import BudgetAwareTierPolicy
+from .tiers import BudgetAwareTierPolicy, load_tier_snapshot
+from .tiers.table import TierTable, parse_tier_table
+from .working.cli import app as working_app
 
 
 class _RootCLI(typer.Typer):
@@ -161,6 +178,7 @@ graph_app = typer.Typer(
     help="Typed-edge projection (K3) and bounded path patterns over it (K4); read only"
 )
 app.add_typer(index_app, name="index")
+app.add_typer(hook_app, name="hook")
 app.add_typer(corroboration_app, name="corroboration")
 app.add_typer(okf_app, name="okf")
 app.add_typer(privacy_app, name="privacy")
@@ -184,6 +202,7 @@ app.add_typer(conversations_app, name="conversations")
 app.add_typer(project_app, name="project")
 app.add_typer(attach_app, name="attach")
 app.add_typer(graph_app, name="graph")
+app.add_typer(working_app, name="working")
 app.command("handoff")(handoff_command)
 capture_app.command(name="confirm")(confirm_command)
 
@@ -219,6 +238,7 @@ def catalog_build(
         if value is not None:
             arguments.extend((name, str(value)))
     _catalog_run(arguments)
+    _register_derived(vault, "catalog", database, vault / "catalog.sqlite3")
 
 
 @catalog_app.command("status")
@@ -1583,6 +1603,9 @@ def memory_related_build(
     repository = _repo(root)
     index = RelatedIndex(related_db)
     count = index.rebuild_memory(repository)
+    _register_derived(
+        repository.root, "related", related_db, repository.root / ".memfw-related.sqlite"
+    )
     semantic = 0
     if endpoint:
         embedder = HttpEmbeddingProvider(
@@ -1592,7 +1615,14 @@ def memory_related_build(
             **catalog_embedding_options(switch="MEMFW_CATALOG_EMBEDDER_RELATED"),
         )
         admit = _semantic_admit(embedder, allow_remote, repository=repository)
-        semantic = index.build_semantic(embedder, admit=admit, allow_remote=admit is None)
+        from .storage.cascade import cascade_enabled_for_root
+
+        semantic = index.build_semantic(
+            embedder,
+            admit=admit,
+            allow_remote=admit is None,
+            record_owners=cascade_enabled_for_root(repository.root),
+        )
     typer.echo(
         json.dumps(
             {"related_db": str(related_db), "edges": count, "semantic_edges": semantic},
@@ -1606,8 +1636,29 @@ def memory_related(
     memory_id: Annotated[str, typer.Argument()],
     related_db: Annotated[Path, typer.Option("--related-db")] = Path(".memfw-related.sqlite"),
     limit: Annotated[int, typer.Option("--limit", "-n")] = 10,
+    root: Annotated[
+        Path,
+        typer.Option(
+            "--root",
+            "-r",
+            help="memfw vault judged under MEMFW_MCP_CLEARANCE (unused without it)",
+        ),
+    ] = Path("."),
 ) -> None:
     """Read related current memories from the derived edge projection."""
+    # With MEMFW_MCP_CLEARANCE set, the memory and every neighbour are judged
+    # against the vault at --root by the same rule as MCP memory_related
+    # (tenant, allowed sources, clearance); a withheld memory reads as not
+    # found. Kept out of the docstring so --help differs from the baseline
+    # only by the --root option.
+    from .ports.privacy import parse_clearance
+    from .runtime.settings import CLEARANCE_ENV
+
+    if parse_clearance(os.environ.get(CLEARANCE_ENV)) is not None:
+        cleared = _cleared_memory_related(root, related_db, memory_id, limit)
+        if cleared is not None:
+            typer.echo(cleared)
+            return
     typer.echo(
         json.dumps(
             {
@@ -1618,6 +1669,80 @@ def memory_related(
             indent=2,
         )
     )
+
+
+def _cleared_memory_related(
+    root: Path, related_db: Path, memory_id: str, limit: int
+) -> str | None:
+    """``memory-related`` under a clearance, serialized; fail closed, no path in any error.
+
+    Returns ``None`` when the switch ``privacy.related_clearance: false`` (a
+    boolean as loaded; any other present value is ``config_error``) in the
+    vault's ``vault.yaml`` restores the unfiltered baseline read. The switch
+    is read with the vault opener and ``vault.yaml`` alone, before any
+    ``Runtime`` is built, so an unrelated setting the ``Runtime`` would reject
+    cannot block the rollback.
+    """
+    from .ports.types import MEMORY_ID_RE
+    from .runtime.memories import (
+        RelatedSwitchError,
+        related_clearance_enabled,
+        visible_related_rows,
+    )
+
+    def fail(message: str) -> NoReturn:
+        typer.echo(f"error: {message}", err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        enabled = related_clearance_enabled(_repo(root).read_config())
+    except RelatedSwitchError:
+        # The switch is present but does not load as a boolean.
+        fail("config_error")
+    except Exception:  # noqa: BLE001 - an unreadable vault or vault.yaml fails closed
+        fail("vault_unavailable")
+    if not enabled:
+        return None
+    try:
+        repository, runtime, _caller_app = _cli_runtime(root)
+    except Exception:  # noqa: BLE001 - also a Runtime setting it rejects; fails closed
+        fail("vault_unavailable")
+    if not MEMORY_ID_RE.fullmatch(memory_id):
+        # Not a memory id the vault could hold: the vault has no such memory.
+        # Echoed escaped (as MCP does) so stderr stays one line.
+        fail(f"Memory not found: {memory_id!r}")
+    try:
+        try:
+            document = repository.get(memory_id)
+        except IntegrityError as exc:
+            # A file found under another spelling of the id (a case-insensitive
+            # file system) is not this memory; a file under this exact name
+            # whose frontmatter names another id is a damaged vault.
+            if str(exc) != "Frontmatter id does not match filename" or (
+                f"{memory_id}.md" in {path.name for path in repository.memories_dir.iterdir()}
+            ):
+                raise
+            raise NotFoundError(f"Memory not found: {memory_id}") from exc
+        runtime.require_visible(document)
+        rows = RelatedIndex(related_db).related(
+            "memory", memory_id, limit=sys.maxsize, tenant=runtime.tenant
+        )
+        for row in rows:
+            for field in ("title", "path"):
+                if not isinstance(row.get(field), str | None):
+                    raise TypeError("related row field is not text")
+        found = visible_related_rows(repository, rows, runtime.visible)
+        return json.dumps(
+            {"memory_id": memory_id, "related": found[: max(0, limit)]},
+            ensure_ascii=False,
+            indent=2,
+        )
+    except NotFoundError:
+        fail(f"Memory not found: {memory_id}")
+    except Exception as exc:  # noqa: BLE001 - any unjudgeable state fails closed
+        if isinstance(exc, ValueError) and str(exc) == "memory is not visible in this tenant":
+            fail(str(exc))
+        fail("related_unavailable")
 
 
 @app.command("review")
@@ -1639,21 +1764,22 @@ def review(
         if not isinstance(parsed, dict) or not all(isinstance(key, str) for key in parsed):
             raise typer.BadParameter("--edited-output must be a JSON object")
         output = parsed
-    try:
-        result = run_review(
-            root,
-            approve_all=approve_all,
-            filter_type=filter_type,
-            dry_run=dry_run,
-            proposal_id=proposal_id,
-            decision=decision,
-            payload_hash=payload_hash,
-            edited_output=output,
-            apply=apply_proposal,
-        )
-    except IntegrityError as exc:
-        raise typer.BadParameter(str(exc)) from exc
-    typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
+    with _delete_cascade_warning():
+        try:
+            result = run_review(
+                root,
+                approve_all=approve_all,
+                filter_type=filter_type,
+                dry_run=dry_run,
+                proposal_id=proposal_id,
+                decision=decision,
+                payload_hash=payload_hash,
+                edited_output=output,
+                apply=apply_proposal,
+            )
+        except IntegrityError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
 
 
 def _json_option(raw: str | None, option: str) -> Any:
@@ -1764,7 +1890,10 @@ def _parse_now(raw: str | None) -> datetime | None:
         raise typer.BadParameter("--now must be an ISO-8601 timestamp with timezone") from exc
     if value.tzinfo is None or value.utcoffset() is None:
         raise typer.BadParameter("--now must include a timezone")
-    return value.astimezone(UTC)
+    try:
+        return value.astimezone(UTC)
+    except OverflowError as exc:
+        raise typer.BadParameter("--now is out of supported UTC range") from exc
 
 
 def _show_version(value: bool) -> None:
@@ -1777,6 +1906,7 @@ def _show_version(value: bool) -> None:
 
 @app.callback()
 def main(
+    ctx: typer.Context,
     now: Annotated[str | None, typer.Option("--now", help="Inject an ISO-8601 UTC time")] = None,
     id_seed: Annotated[
         str | None, typer.Option("--id-seed", help="Inject a deterministic id seed")
@@ -1792,7 +1922,17 @@ def main(
     ] = False,
 ) -> None:
     """Manage a Markdown memory vault."""
-    invocation.set_invocation(now=_parse_now(now), id_seed=id_seed)
+    try:
+        moment = _parse_now(now)
+    except typer.BadParameter as exc:
+        if ctx.invoked_subcommand != "status":
+            raise
+        # The status handler knows whether it is using the overview's
+        # single-line diagnostic contract or its legacy error formatting.
+        exc.ctx = ctx
+        ctx.meta["status_now_error"] = exc
+        moment = None
+    invocation.set_invocation(now=moment, id_seed=id_seed)
 
 
 def _repo(root: Path, *, allow_pending: bool = False) -> Repository:
@@ -1813,6 +1953,47 @@ def _id_factory(root: Path) -> Callable[[], str]:
 
 def _config(repository: Repository) -> dict[str, Any]:
     return repository.read_config()
+
+
+def _configured_tier_table(repository: Repository) -> TierTable | None:
+    raw = repository.read_config().get("tier_decay")
+    if not isinstance(raw, dict):
+        return None
+    return parse_tier_table(raw)
+
+
+def _table_file(path: Path) -> TierTable:
+    """Read a ``tier_decay`` document. Errors name no path and no parser text."""
+
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(MAX_VAULT_YAML_BYTES + 1)
+    except OSError:
+        raise IntegrityError("tier_decay table is missing or unreadable") from None
+    # Same checks as vault.yaml on 0.8.1: size bound, UTF-8, duplicate keys
+    # rejected, fixed VaultYamlReadError("config_error") on any parse fault.
+    return parse_tier_table(load_vault_yaml_bytes(data))
+
+
+def _bounded_budget_json(config: dict[str, Any]) -> str:
+    """JSON for ``budget configure --dry-run``, stopping at the alias byte cap.
+
+    ``json.dumps`` expands shared YAML nodes. The counter stops before the
+    encoded output passes 8 MiB, so a file that slipped past the reader cannot
+    print gigabytes.
+    """
+
+    from memfw.ports.vault_yaml_io import ALIAS_EXPANSION_BYTE_CAP
+
+    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True)
+    parts: list[str] = []
+    total = 0
+    for chunk in encoder.iterencode(config):
+        total += len(chunk.encode("utf-8"))
+        if total > ALIAS_EXPANSION_BYTE_CAP:
+            raise IntegrityError("bad_option: yaml_alias_expansion_limit")
+        parts.append(chunk)
+    return "".join(parts)
 
 
 def _limits(repository: Repository) -> BudgetLimits:
@@ -2248,10 +2429,49 @@ def delete(
                 )
             )
             return
-        repository.delete(memory_id)
+        with _delete_cascade_warning():
+            repository.delete(memory_id)
+            typer.echo(f"Deleted {memory_id}; rollback is unavailable")
     except MemfwError as exc:
         raise typer.BadParameter(str(exc)) from exc
-    typer.echo(f"Deleted {memory_id}; rollback is unavailable")
+
+
+@contextmanager
+def _delete_cascade_warning() -> Iterator[None]:
+    """Collect the delete-cascade failures of this command; print one stderr line at the end.
+
+    The line names stores only (no paths, no text) and points to
+    ``memfw forget residue``. It is printed even when the command fails after
+    a delete was committed.
+    """
+
+    from .storage.cascade import collect_failures, failure_warning
+
+    with collect_failures() as failed:
+        try:
+            yield
+        finally:
+            message = failure_warning(failed)
+            if message is not None:
+                typer.echo(message, err=True)
+
+
+def _register_derived(root: Path, kind: str, store: Path, default: Path) -> None:
+    """Record a related/catalog file written outside its default place (cascade switch on)."""
+
+    from .storage.cascade import cascade_enabled_for_root, register_derived_store_notice
+
+    try:
+        if store.expanduser().absolute() == default.expanduser().absolute():
+            return
+    except OSError:
+        pass
+    if cascade_enabled_for_root(root):
+        # A registry that could not be read is kept aside, never overwritten;
+        # the notice is one stderr line without paths.
+        _written, notice = register_derived_store_notice(root, kind, store)
+        if notice is not None:
+            typer.echo(notice, err=True)
 
 
 @app.command()
@@ -2407,8 +2627,9 @@ def recover(
     if dry_run:
         typer.echo(json.dumps({"pending": repository.pending_path.exists(), "writes": False}))
         return
-    changed = repository.recover_pending()
-    typer.echo(json.dumps({"reconciled_memory_ids": changed}, ensure_ascii=False))
+    with _delete_cascade_warning():
+        changed = repository.recover_pending()
+        typer.echo(json.dumps({"reconciled_memory_ids": changed}, ensure_ascii=False))
 
 
 @log_app.command("replay")
@@ -2825,19 +3046,20 @@ def approve_proposal(
             repository.check_proposal_approval(proposal_id, data)
             typer.echo(json.dumps({"proposal_id": proposal_id, "payload_valid": True}))
             return
-        result = repository.decide_proposal(proposal_id, payload=data)
+        with _delete_cascade_warning():
+            result = repository.decide_proposal(proposal_id, payload=data)
+            typer.echo(
+                json.dumps(
+                    {
+                        "approved": proposal_id,
+                        "memory_id": data.get("memory_id"),
+                        "deleted": result is None,
+                    },
+                    ensure_ascii=False,
+                )
+            )
     except (ValueError, MemfwError) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    typer.echo(
-        json.dumps(
-            {
-                "approved": proposal_id,
-                "memory_id": data.get("memory_id"),
-                "deleted": result is None,
-            },
-            ensure_ascii=False,
-        )
-    )
 
 
 @budget_app.command("show")
@@ -2880,7 +3102,11 @@ def budget_configure(
             raise typer.BadParameter("--max-count must be >= 0")
         config["max_count"] = max_count
     if dry_run:
-        typer.echo(json.dumps(config, ensure_ascii=False, sort_keys=True))
+        try:
+            typer.echo(_bounded_budget_json(config))
+        except IntegrityError as exc:
+            typer.echo(str(exc))
+            raise typer.Exit(1) from exc
         return
     repository.configure(config)
     typer.echo("Updated budget configuration")
@@ -2971,20 +3197,21 @@ def forget_run(
     """Plan policy-driven forgetting; applying soft or hard action is explicit."""
     repository = _repo(root)
     action = {"cold": "soft", "delete": "hard"}.get(action, action)
-    try:
-        result = run_forget(
-            repository,
-            policy,
-            _limits(repository),
-            now=repository._now(),
-            scope=scope,
-            action=action,
-            dry_run=dry_run,
-            actor="human",
-        )
-    except (IntegrityError, ValueError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
-    typer.echo(json.dumps(result.as_dict(), ensure_ascii=False, sort_keys=True, indent=2))
+    with _delete_cascade_warning():
+        try:
+            result = run_forget(
+                repository,
+                policy,
+                _limits(repository),
+                now=repository._now(),
+                scope=scope,
+                action=action,
+                dry_run=dry_run,
+                actor="human",
+            )
+        except (IntegrityError, ValueError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        typer.echo(json.dumps(result.as_dict(), ensure_ascii=False, sort_keys=True, indent=2))
 
 
 @forget_app.command("residue")
@@ -3013,6 +3240,20 @@ def forget_residue(
     qmd_manifest: Annotated[
         Path | None, typer.Option("--qmd-manifest", help="QMD manifest JSON to check")
     ] = None,
+    worker_state: Annotated[
+        Path | None,
+        typer.Option(
+            "--worker-state",
+            help="Conversation worker state to check for summaries naming the memory (retained)",
+        ),
+    ] = None,
+    handoff_dir: Annotated[
+        Path | None, typer.Option("--handoff-dir", help="Handoff pack directory to check")
+    ] = None,
+    okf_export: Annotated[
+        list[Path] | None,
+        typer.Option("--okf-export", help="OKF export directory to check (repeatable)"),
+    ] = None,
 ) -> None:
     """Check that a forgotten memory left nothing in the index or projections.
 
@@ -3021,21 +3262,31 @@ def forget_residue(
     3 when the memory is still live.
     """
     from .curation.residue import projection_residue
+    from .storage.derived_read import collect_unverified, unverified_warning
 
-    try:
-        report = projection_residue(
-            root,
-            memory_id,
-            related_db=related_db,
-            entities_db=entities_db,
-            catalog_db=catalog_db,
-            bm25s_manifest=bm25s_manifest,
-            qdrant_manifest=qdrant_manifest,
-            qmd_manifest=qmd_manifest,
-        )
-    except (MemfwError, ValueError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
+    with collect_unverified() as unverified:
+        try:
+            report = projection_residue(
+                root,
+                memory_id,
+                related_db=related_db,
+                entities_db=entities_db,
+                catalog_db=catalog_db,
+                bm25s_manifest=bm25s_manifest,
+                qdrant_manifest=qdrant_manifest,
+                qmd_manifest=qmd_manifest,
+                worker_state=worker_state,
+                handoff_dir=handoff_dir,
+                okf_exports=tuple(okf_export or ()),
+            )
+        except (MemfwError, ValueError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
+    # Cascade switch on only: one stderr line naming the stores (and reason
+    # codes) whose reads failed; never a path or a traceback.
+    warning = unverified_warning(unverified)
+    if warning is not None:
+        typer.echo(warning, err=True)
     if report["clean"] is None:
         # Not 2: typer uses 2 for usage errors (BadParameter).
         raise typer.Exit(code=3)
@@ -3058,22 +3309,10 @@ def forget_requests(root: Annotated[Path, typer.Option("--root", "-r")] = Path("
 @tier_app.command("status")
 def tier_status(root: Annotated[Path, typer.Option("--root", "-r")] = Path(".")) -> None:
     """Report hot/cold memory counts and bytes."""
+    from .stats import tier_status_metrics
+
     repository = _repo(root)
-    docs = repository.list()
-    stats = measure_runtime(repository, now=repository._now()).as_dict()
-    typer.echo(
-        json.dumps(
-            {
-                "hot_count": sum(d.tier == Tier.HOT for d in docs),
-                "cold_count": sum(d.tier == Tier.COLD for d in docs),
-                "hot_body_bytes": stats["hot_body_bytes"],
-                "cold_body_bytes": stats["cold_body_bytes"],
-                "physical_disk_bytes": stats["physical_disk_bytes"],
-            },
-            sort_keys=True,
-            indent=2,
-        )
-    )
+    typer.echo(json.dumps(tier_status_metrics(repository), sort_keys=True, indent=2))
 
 
 tier_alias_app.command("status")(tier_status)
@@ -3089,7 +3328,12 @@ def tier_run(
     if idle_days < 0:
         raise typer.BadParameter("--idle-days must be >= 0")
     repository = _repo(root)
-    policy = BudgetAwareTierPolicy(idle_days=idle_days)
+    table = _configured_tier_table(repository)
+    policy = BudgetAwareTierPolicy(
+        idle_days=idle_days,
+        table=table,
+        use_table=table is not None and table.enabled,
+    )
     plan = policy.plan(repository, now=repository._now(), limits=_limits(repository))
     policy.apply(repository, plan, dry_run=dry_run)
     typer.echo(
@@ -3105,6 +3349,146 @@ def tier_run(
             indent=2,
         )
     )
+
+
+def _id_set(ids: list[str] | tuple[str, ...]) -> dict[str, Any]:
+    ordered = sorted(ids)
+    return {"count": len(ordered), "ids": ordered}
+
+
+def _plan_open_error(message: str) -> typer.BadParameter:
+    """Path-free opener for ``tiers plan``. Other commands keep ``_repo``."""
+
+    if message.startswith("Vault has a pending transaction"):
+        return typer.BadParameter("Vault has a pending transaction; run `memfw recover` first")
+    return typer.BadParameter("Not a memfw vault; run `memfw init` first")
+
+
+def _plan_repository(root: Path) -> Repository:
+    return open_vault(
+        root,
+        clock=invocation.clock(),
+        id_factory=invocation.id_factory(root),
+        error=_plan_open_error,
+    )
+
+
+def _plan_config_error(exc: IntegrityError) -> NoReturn:
+    """Drop parser text from a vault.yaml fault. Field errors propagate unchanged."""
+
+    if str(exc).startswith("Invalid vault configuration"):
+        raise IntegrityError("Invalid vault configuration") from None
+    raise exc
+
+
+def _vault_tier_table(repository: Repository) -> TierTable | None:
+    """Vault table for ``tiers plan``. YAML faults do not echo the parser text."""
+
+    try:
+        return _configured_tier_table(repository)
+    except IntegrityError as exc:
+        _plan_config_error(exc)
+
+
+def _tier_plan_payload(
+    repository: Repository,
+    *,
+    now: datetime,
+    idle_days: float,
+    table: TierTable | None,
+    table_source: str,
+) -> dict[str, Any]:
+    try:
+        limits = _limits(repository)
+    except IntegrityError as exc:
+        _plan_config_error(exc)
+    documents, access = load_tier_snapshot(repository)
+    baseline = BudgetAwareTierPolicy(idle_days=idle_days).plan(
+        repository, now=now, limits=limits, documents=documents, access=access
+    )
+    if table is None:
+        current = baseline
+    else:
+        current = BudgetAwareTierPolicy(
+            idle_days=idle_days, table=table, use_table=True
+        ).plan(
+            repository, now=now, limits=limits, documents=documents, access=access
+        )
+    hot = [doc for doc in documents if doc.tier == Tier.HOT and not doc.is_stub]
+    anchors = sorted(
+        doc.id for doc in hot if doc.layer == Layer.ANCHOR or bool(doc.anchor)
+    )
+    anchor_ids = set(anchors)
+    cooled = [memory_id for memory_id in current.cooled_ids if memory_id not in anchor_ids]
+    baseline_cooled = [
+        memory_id for memory_id in baseline.cooled_ids if memory_id not in anchor_ids
+    ]
+    cooled_ids = set(cooled)
+    baseline_ids = set(baseline_cooled)
+    kept = [
+        doc.id
+        for doc in hot
+        if doc.id not in anchor_ids and doc.id not in cooled_ids
+    ]
+    buckets: dict[str, list[int]] = {}
+    for doc in hot:
+        if doc.id in anchor_ids:
+            continue
+        bucket = "global" if table is None else table.resolve(doc)[0]
+        counts = buckets.setdefault(bucket, [0, 0])
+        counts[0] += 1
+        if doc.id in cooled_ids:
+            counts[1] += 1
+    return {
+        "schema": "memfw-tier-plan/1",
+        "now": now.isoformat(),
+        "table_source": table_source,
+        "would_cool": _id_set(cooled),
+        "would_keep": _id_set(kept),
+        "baseline_would_cool": _id_set(baseline_cooled),
+        "newly_cooled": _id_set(sorted(cooled_ids - baseline_ids)),
+        "newly_kept": _id_set(sorted(baseline_ids - cooled_ids)),
+        "by_bucket": [
+            {"bucket": name, "count": counts[0], "would_cool": counts[1]}
+            for name, counts in sorted(buckets.items())
+        ],
+        "exempt_anchor": _id_set(anchors),
+    }
+
+
+@tier_app.command("plan")
+def tier_plan(
+    root: Annotated[Path, typer.Option("--root", "-r")] = Path("."),
+    idle_days: Annotated[float, typer.Option("--idle-days")] = 30,
+    table: Annotated[
+        Path | None,
+        typer.Option("--table", help="YAML tier_decay document. enabled is ignored"),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Print the plan as JSON (this command's only output)"),
+    ] = False,
+) -> None:
+    """Preview cooling counts and ids. Read-only: no vault or sidecar writes."""
+
+    del json_output  # Always JSON. The flag is the spec's command shape.
+    if idle_days < 0:
+        raise typer.BadParameter("--idle-days must be >= 0")
+    repository = _plan_repository(root)
+    if table is not None:
+        selected: TierTable | None = _table_file(table)
+        source = "file"
+    else:
+        selected = _vault_tier_table(repository)
+        source = "vault" if selected is not None else "none"
+    payload = _tier_plan_payload(
+        repository,
+        now=repository._now(),
+        idle_days=idle_days,
+        table=selected,
+        table_source=source,
+    )
+    typer.echo(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
 
 
 @app.command("supersede")
@@ -3374,8 +3758,12 @@ def eval_context(
             moment = _datetime.fromisoformat(now.replace("Z", "+00:00"))
         except ValueError as exc:
             raise typer.BadParameter("--now must be an ISO 8601 instant") from exc
-        if moment.tzinfo is None:
+        if moment.tzinfo is None or moment.utcoffset() is None:
             raise typer.BadParameter("--now must include a timezone")
+        try:
+            moment = moment.astimezone(UTC)
+        except OverflowError as exc:
+            raise typer.BadParameter("--now is out of supported UTC range") from exc
     options = EvalOptions(
         policy=policy,
         tenant=tenant,
@@ -3413,6 +3801,72 @@ def eval_context(
         outputs[0].write_text(payload, encoding="utf-8")
         outputs[1].write_text(markdown, encoding="utf-8")
     typer.echo(payload if json_output else markdown, nl=False)
+
+
+@eval_app.command("context-usage")
+def eval_context_usage(
+    vault: Annotated[
+        Path, typer.Option("--vault", help="Vault root whose usage store to summarize (read-only)")
+    ],
+    days: Annotated[
+        int, typer.Option("--days", min=1, max=90, help="Lookback window in days (1-90)")
+    ] = 7,
+    json_output: Annotated[bool, typer.Option("--json", help="Print the JSON summary")] = False,
+) -> None:
+    """Summarize v=2 context assembly metering and item use rate (read-only)."""
+
+    from .usage import (
+        SqliteUsageSink,
+        UsageStoreError,
+        UsageStoreSnapshotUnavailableError,
+        projection_path,
+    )
+
+    store_path = projection_path(vault)
+    if store_path.is_symlink():
+        typer.echo(
+            json.dumps(
+                {"status": "unavailable", "reason": "snapshot_unavailable"}, ensure_ascii=False
+            )
+        )
+        raise typer.Exit(code=3)
+    if not store_path.exists():
+        typer.echo(json.dumps({"exists": False}, ensure_ascii=False))
+        raise typer.Exit(code=3)
+    if not store_path.is_file():
+        typer.echo(
+            json.dumps(
+                {"status": "unavailable", "reason": "snapshot_unavailable"}, ensure_ascii=False
+            )
+        )
+        raise typer.Exit(code=3)
+    _, runtime, _ = _cli_runtime(vault)
+    item_visible = runtime.context_usage_item_visible()
+    try:
+        summary = SqliteUsageSink(store_path).summarize_context_usage(
+            days=days, item_visible=item_visible, strict_readonly=True
+        )
+    except UsageStoreSnapshotUnavailableError:
+        typer.echo(
+            json.dumps(
+                {"status": "unavailable", "reason": "snapshot_unavailable"}, ensure_ascii=False
+            )
+        )
+        raise typer.Exit(code=3) from None
+    except (UsageStoreError, OSError) as exc:
+        raise typer.BadParameter("unreadable usage projection") from exc
+    if summary.get("exists") is False:
+        typer.echo(json.dumps({"exists": False}, ensure_ascii=False))
+        raise typer.Exit(code=3)
+    if json_output:
+        typer.echo(json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        rate = "n/a" if summary["use_rate"] is None else f"{summary['use_rate']:.4f}"
+        typer.echo(
+            f"days={summary['days']} returned={summary['returned_items']} "
+            f"reported={summary['reported_items']} use_rate={rate} "
+            f"closing_calls={summary['closing']['calls']}"
+        )
 
 
 @okf_app.command("export")
@@ -4028,6 +4482,55 @@ def graph_match_command(
     typer.echo(json.dumps(payload, ensure_ascii=False))
 
 
+@graph_app.command("health")
+def graph_health_command(
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output (default)")] = True,
+    root: Annotated[Path, typer.Option("--root", "-r", help="memfw vault (read only)")] = Path("."),
+    related_db: Annotated[
+        Path,
+        typer.Option("--related-db", help="related projection SQLite file (read only)"),
+    ] = Path(".memfw-related.sqlite"),
+    top: Annotated[
+        int,
+        typer.Option("--top", min=1, max=100, help="top-N hub memories by in-degree"),
+    ] = 10,
+) -> None:
+    """Read-only health report of the memory graph across related and typed-edge projections."""
+    from .graph_health.projections import run_graph_health
+    from .runtime.settings import resolve_caller_scope
+
+    del as_json
+    try:
+        try:
+            repository = _repo(root)
+        except RuntimeError:
+            # pathlib raises RuntimeError for symlink loops on Python 3.11 and 3.12.
+            raise ValueError("vault path resolution failed") from None
+        scope = resolve_caller_scope()
+        exit_code, payload = run_graph_health(
+            repository,
+            tenant=scope.tenant,
+            clearance=scope.clearance,
+            allowed_sources=scope.allowed_sources,
+            related_db=related_db,
+            top=top,
+        )
+    except (
+        typer.BadParameter,
+        MemfwError,
+        OSError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        RecursionError,
+    ):
+        typer.echo("error: graph_health_failed", err=True)
+        raise typer.Exit(code=2) from None
+    typer.echo(json.dumps(payload, ensure_ascii=False))
+    if exit_code != 0:
+        raise typer.Exit(code=exit_code)
+
+
 # --- knowledge links and cards: explicit read-only entries ---------------------
 
 
@@ -4158,6 +4661,8 @@ def _cli_runtime(root: Path) -> tuple[Repository, Runtime, str | None]:
         clearance=settings.clearance,
         embedding_allow_remote=settings.embedding_allow_remote,
         fts_term_fallback=settings.fts_term_fallback,
+        cjk_short_scoring=settings.cjk_short_scoring,
+        cjk_short_scoring_max_sections=settings.cjk_short_scoring_max_sections,
     )
     return repository, runtime, (settings.app or None)
 
@@ -4176,7 +4681,8 @@ def _validate_cli_scope(scope: str) -> str:
 def _echo_search_results(payload: dict[str, Any]) -> None:
     for row in payload.get("results") or ():
         kind = f" [{row['kind']}]" if row.get("kind") else ""
-        typer.echo(f"{row['id']}{kind}\t{row.get('title', '')}")
+        ident = row.get("id") or row.get("source", "")
+        typer.echo(f"{ident}{kind}\t{row.get('title', '')}")
     events = payload.get("events")
     if events:
         typer.echo("events:")
@@ -4298,12 +4804,175 @@ def recall_command(
     _echo_recall_response(runtime, payload, as_json)
 
 
-@app.command("status")
+def _status_argument_error(code: str) -> NoReturn:
+    typer.echo(f"error: {code}", err=True)
+    raise typer.Exit(2)
+
+
+#: Options that only exist for ``status --full``. Their presence (or
+#: ``--full`` itself) selects the overview's one-line error contract; without
+#: them a usage error keeps the v0.8.0 Click rendering byte for byte.
+_STATUS_FULL_OPTIONS = ("--full", "--probe", "--watch", "--deadline-ms", "--runs")
+_STATUS_NUMERIC_OPTIONS = {
+    "--deadline-ms": "invalid_deadline_ms", "--runs": "invalid_runs", "--watch": "invalid_watch",
+}
+
+
+def _is_status_full_token(token: str) -> bool:
+    return any(token == name or token.startswith(f"{name}=") for name in _STATUS_FULL_OPTIONS)
+
+
+class _StatusCommand(TyperCommand):
+    def parse_args(self, ctx: _StatusParseContext, args: list[str]) -> list[str]:
+        # A bare --watch takes the default interval. Typer's valued options
+        # normally require a token even when the option itself is optional.
+        values = {"--root", "-r", "--deadline-ms", "--runs"}
+        args = args.copy()
+        full_contract = False
+        index = 0
+        while index < len(args):
+            token = args[index]
+            if token == "--":
+                break
+            if _is_status_full_token(token):
+                full_contract = True
+            option, has_value, value = token.partition("=")
+            if option in _STATUS_NUMERIC_OPTIONS and has_value:
+                _check_status_number(option, value)
+            if token in values:
+                if token in _STATUS_NUMERIC_OPTIONS and index + 1 < len(args):
+                    _check_status_number(token, args[index + 1])
+                index += 2
+                continue
+            if token == "--watch":
+                following = args[index + 1] if index + 1 < len(args) else None
+                if following is None or following.startswith(("--", "-r")) or following == "-h":
+                    args[index] = "--watch=30"
+                else:
+                    _check_status_number(token, following)
+                    index += 1
+            index += 1
+        try:
+            return super().parse_args(ctx, args)
+        except UsageError as exc:
+            if not full_contract:
+                # Not an overview invocation: Click renders it as in v0.8.0,
+                # whose "Possible options" hint could not name overview-only
+                # options. Click keeps its three closest long options, so the
+                # hint is recomputed over the long options without them
+                # (filtering Click's three would drop ``--help`` for ``--po``).
+                option_name = getattr(exc, "option_name", None)
+                if isinstance(option_name, str) and getattr(exc, "possibilities", None):
+                    exc.possibilities = difflib.get_close_matches(  # type: ignore[attr-defined]
+                        option_name, _status_v080_long_options(self.get_params(ctx))
+                    )
+                raise
+            name = exc.param.name if isinstance(exc, typer.BadParameter) and exc.param else None
+            codes = {
+                "deadline_ms": "invalid_deadline_ms", "runs": "invalid_runs",
+                "watch": "invalid_watch",
+            }
+            code = codes.get(name or "", "invalid_status_arguments")
+            _status_argument_error(code)
+
+
+def _status_v080_long_options(params: list[Any]) -> list[str]:
+    """Long option names Click would match, minus the overview-only ones."""
+
+    names: list[str] = []
+    for param in params:
+        if getattr(param, "param_type_name", None) != "option":
+            continue
+        for name in (*param.opts, *param.secondary_opts):
+            # Click's parser: a one-character prefix with a one-character
+            # name is a short option; everything else is long.
+            prefix = name[:2] if name[1:2] == name[:1] else name[:1]
+            if (len(prefix) == 1 and len(name) - len(prefix) == 1) or name in _STATUS_FULL_OPTIONS:
+                continue
+            names.append(name)
+    return names
+
+
+def _check_status_number(option: str, value: str) -> None:
+    # ``int()`` would also take "1_000", full-width digits and padding.
+    if not (value.isascii() and value.isdigit()):
+        _status_argument_error(_STATUS_NUMERIC_OPTIONS[option])
+
+
+@app.command("status", cls=_StatusCommand)
 def status_command(
+    ctx: typer.Context,
     root: Annotated[Path, typer.Option("--root", "-r", help="memfw vault root")] = Path("."),
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON output")] = False,
+    full: Annotated[
+        bool, typer.Option("--full", help="Collect a read-only status overview")
+    ] = False,
+    probe: Annotated[bool, typer.Option("--probe", help="Probe recall health with --full")] = False,
+    deadline_ms: Annotated[
+        int | None, typer.Option("--deadline-ms", min=1, max=60_000, help="Budget in ms (5000)")
+    ] = None,
+    runs: Annotated[
+        int | None, typer.Option("--runs", min=1, max=100, help="Recent worker runs (20)")
+    ] = None,
+    watch: Annotated[
+        int | None, typer.Option("--watch", min=5, help="Refresh every N seconds (default 30)")
+    ] = None,
 ) -> None:
     """Report visible memory and change-event counts and log status."""
+    if (now_error := ctx.meta.get("status_now_error")) is not None:
+        if full:
+            _status_argument_error("invalid_now")
+        raise now_error
+    if not full and (probe or deadline_ms is not None or runs is not None or watch is not None):
+        _status_argument_error("requires_full")
+    if full:
+        signals = None
+        if watch is not None:
+            # Take SIGINT/SIGTERM before the overview modules are imported, so
+            # a signal at any point from here on ends the watch with exit 0.
+            from .runtime.status_overview_watch import WatchSignals
+
+            signals = WatchSignals()
+            signals.install()
+            signals.hold_for_tests()
+        try:
+            from .runtime.status_overview import ProbeGuard, collect_overview
+
+            # One guard per watch loop: a frame never starts a probe while the
+            # previous frame's probe is still running.
+            guarded = {"probe_guard": ProbeGuard()} if watch is not None and probe else {}
+
+            def draw() -> int:
+                overview, code = collect_overview(
+                    root, probe=probe, deadline_ms=deadline_ms or 5_000, runs=runs or 20,
+                    now=invocation.injected_now(), **guarded,
+                )
+                if as_json:
+                    separators = (",", ":") if watch is not None else None
+                    typer.echo(json.dumps(overview, ensure_ascii=False, separators=separators))
+                else:
+                    from .runtime.status_overview_view import render_overview
+
+                    stream = typer.get_text_stream("stdout")
+                    custom_root = os.path.realpath(os.path.expanduser(root)) != os.path.realpath(
+                        os.getcwd()
+                    )
+                    render_overview(
+                        overview, stream=stream, custom_root=custom_root, watch=watch is not None,
+                    )
+                    stream.flush()
+                return code
+
+            if watch is not None and signals is not None:
+                from .runtime.status_overview_watch import watch_overview
+
+                watch_overview(watch, draw, signals)
+            elif (code := draw()):
+                raise typer.Exit(code)
+        finally:
+            if signals is not None:
+                signals.restore()
+        return
     repository, runtime, _caller_app = _cli_runtime(root)
     try:
         payload = runtime.status(repository)
@@ -4370,6 +5039,7 @@ HELP_PANELS: dict[str, str] = {
     "recover": PANEL_OPS,
     "index": PANEL_OPS,
     "catalog": PANEL_OPS,
+    "hook": PANEL_OPS,
     "log": PANEL_OPS,
     "budget": PANEL_OPS,
     "forget": PANEL_OPS,
@@ -4380,6 +5050,7 @@ HELP_PANELS: dict[str, str] = {
     "memory-related-build": PANEL_OPS,
     "history": PANEL_OPS,
     "conversations": PANEL_OPS,
+    "working": PANEL_OPS,
     "privacy": PANEL_OPS,
     "eval": PANEL_OPS,
     # Read-only exits to other tools.

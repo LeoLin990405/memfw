@@ -50,6 +50,7 @@ from .locations import (
     Location,
     LocationError,
     configured_roots,
+    expand_configured_path,
     location_for_path,
     looks_like_location,
     open_location,
@@ -119,7 +120,10 @@ def validate_attachment_config(raw: dict[str, Any], *, vault: Path | None = None
         value = raw.get(key)
         if key in raw and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
             raise IntegrityError(f"{key} must be a positive integer")
-    validate_roots_config(raw, vault=vault, blob_root=_blob_root(raw))
+    blob_root = _expanded_blob_root(raw)
+    if blob_root is None:
+        raise IntegrityError(f"{BLOB_ROOT_KEY} must be an absolute or ~-prefixed path")
+    validate_roots_config(raw, vault=vault, blob_root=blob_root)
 
 
 def _config_int(config: dict[str, Any], key: str, default: int) -> int:
@@ -132,6 +136,18 @@ def _blob_root(config: dict[str, Any]) -> Path:
     if isinstance(configured, str) and configured.strip():
         return Path(configured).expanduser()
     return Path.home() / DEFAULT_BLOB_ROOT
+
+
+def _expanded_blob_root(config: dict[str, Any]) -> Path | None:
+    """``_blob_root(config)``; ``None`` when the configured root itself cannot be expanded.
+
+    Without the key the default root is under the home directory: a host
+    without one raises, which is not the file's error.
+    """
+
+    if BLOB_ROOT_KEY not in config:
+        return _blob_root(config)
+    return expand_configured_path(Path(config[BLOB_ROOT_KEY]))
 
 
 @dataclass(frozen=True)

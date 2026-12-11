@@ -16,15 +16,16 @@ from typing import Annotated, Any
 
 import typer
 
+from ..core import invocation
 from ..core.errors import MemfwError
 from .adapter import checked_location, store_path
 from .backends import PROMPT_VERSION, backend_status, expect_backend, gated_loader
 from .policy import OPERATOR, SharePolicy
 from .schedule import DEFAULT_INTERVAL, default_log_dir, render
 from .service import open_share, open_worker, read_config
-from .share import render_markdown
+from .share import render_markdown, render_working_graph_markdown
 from .store import ConversationError
-from .worker import LOCK_NAME, WorkState, run_lock, state_path
+from .worker import LOCK_NAME, WorkState, backend_in_use, run_lock, state_path
 
 app = typer.Typer(
     help="Shared, redacted conversation store: read, process, schedule", no_args_is_help=True
@@ -248,17 +249,92 @@ def handoff(
     for_agent: Annotated[str | None, typer.Option("--for", help="App that continues")] = None,
     max_bytes: Annotated[int, typer.Option("--max-bytes")] = 16 * 1024,
     output: Annotated[str, typer.Option("--format", help="md or json")] = "md",
+    session_ref: Annotated[
+        str | None,
+        typer.Option("--session-ref", help="Attach working graph for this session_ref"),
+    ] = None,
+    no_working: Annotated[
+        bool,
+        typer.Option("--no-working", help="Do not attach working graph even with --session-ref"),
+    ] = False,
+    include_working: Annotated[
+        bool,
+        typer.Option(
+            "--include-working",
+            help="Explicitly attach working graph (needed for cross-vendor handoff)",
+        ),
+    ] = False,
 ) -> None:
     """A continuation pack for another agent (printed; nothing is written)."""
 
     if output not in {"md", "json"}:
         raise _fail(ConversationError("--format must be md or json"))
+    if include_working and no_working:
+        raise _fail(ConversationError("--include-working and --no-working cannot both be set"))
     try:
-        share = open_share(root, as_app, store=store)
-        pack = share.handoff(session_id, app=app_name, for_agent=for_agent, max_bytes=max_bytes)
-    except (ConversationError, MemfwError) as exc:
+        working_reader = None
+        if root is not None and (Path(root) / "vault.yaml").exists():
+            from memfw.runtime import build_runtime, resolve_settings
+
+            rt = None
+            try:
+                settings = resolve_settings()
+                rt = build_runtime(
+                    root,
+                    working_graph=settings.working_graph,
+                    working_clock=invocation.clock(),
+                )
+            except (ValueError, MemfwError):
+                if session_ref is not None:
+                    raise
+            if rt is not None and rt.working_enabled():
+                bound_rt = rt
+
+                def _wg_read(owner_app: str, ref: str) -> list[dict[str, Any]]:
+                    repo = bound_rt.open_repository()
+                    return bound_rt._working_graph_reader(repo)(owner_app, ref)
+
+                working_reader = _wg_read
+        share = open_share(root, as_app, store=store, working_graph=working_reader)
+        extra_wg: dict[str, Any] = {}
+        if session_ref is not None:
+            extra_wg["session_ref"] = session_ref
+        if include_working:
+            extra_wg["include_working"] = True
+        elif no_working:
+            extra_wg["include_working"] = False
+
+        render_output = _dump if output == "json" else render_markdown
+
+        def _cli_sizer(candidate: Any) -> int:
+            return len((render_output(candidate) + "\n").encode("utf-8"))
+
+        def _cli_section_sizer(candidate: Any) -> int:
+            graph = candidate["working_graph"]
+            if output == "json":
+                dumped = render_output({"working_graph": graph})
+                section = dumped.removeprefix('{\n  "working_graph": ').removesuffix("\n}")
+            else:
+                followed_by_footer = candidate["truncated"]
+                section = render_working_graph_markdown(
+                    graph, followed_by_footer=followed_by_footer
+                )
+                if not followed_by_footer:
+                    section += "\n"  # typer.echo's final newline follows this section.
+            return len(section.encode("utf-8"))
+
+        pack = share.handoff(
+            session_id,
+            app=app_name,
+            for_agent=for_agent,
+            max_bytes=max_bytes,
+            output_sizer=_cli_sizer,
+            section_sizer=_cli_section_sizer,
+            **extra_wg,
+        )
+    except (ConversationError, MemfwError, ValueError) as exc:
         raise _fail(exc) from exc
-    typer.echo(_dump(pack) if output == "json" else render_markdown(pack))
+    typer.echo(render_output(pack))
 
 
 @app.command("worker")
@@ -320,6 +396,7 @@ def worker(
         runner = open_worker(
             root,
             backend=model,
+            backend_spec=backend,
             store=store,
             state=state,
             ingest=ingest,
@@ -498,7 +575,7 @@ def status(
                 names = {configured.get("spec", ""), configured.get("name", "")}
                 version = str(configured.get("prompt_version") or PROMPT_VERSION)
             recent = int((result.get("summaries_24h") or {}).get(version, 0))
-            if expected not in names or recent <= 0:
+            if not backend_in_use(expected, names, recent):
                 result["degraded"] = "backend_not_in_use"
         typer.echo(_dump(result))
     except (ConversationError, MemfwError) as exc:
@@ -597,3 +674,109 @@ def schedule(
         )
     except ConversationError as exc:
         raise _fail(exc) from exc
+
+
+sessions_app = typer.Typer(
+    help="The materialised session summary (conversation_sessions): rebuild, status, drop",
+    no_args_is_help=True,
+)
+app.add_typer(sessions_app, name="sessions")
+
+
+def _sessions_store(root: Path | None, store: Path | None) -> Path:
+    config, vault = read_config(root)
+    db = checked_location(store, config, vault=vault) if store else store_path(config, vault=vault)
+    if not db.is_file() or db.is_symlink():
+        raise ConversationError("conversation store is not available")
+    return db
+
+
+def _sessions_write(root: Path | None, store: Path | None, action: str) -> dict[str, Any]:
+    """Run ``rebuild`` or ``drop`` under the store's writer lock (autocommit connection)."""
+
+    import sqlite3
+    from contextlib import closing
+
+    from memfw.history import conversation_sessions
+    from memfw.history.conversations import store_writer_lock
+
+    db = _sessions_store(root, store)
+    with store_writer_lock(db) as held:
+        if not held:
+            raise ConversationError("conversation store is locked by another writer")
+        with closing(sqlite3.connect(db, timeout=30, isolation_level=None)) as connection:
+            if action == "rebuild":
+                result: dict[str, Any] = {
+                    "action": "rebuild",
+                    **conversation_sessions.rebuild(connection),
+                }
+            else:
+                result = {"action": "drop", "dropped": conversation_sessions.drop(connection)}
+            result["state"] = conversation_sessions.state(connection)
+    return result
+
+
+@sessions_app.command("rebuild")
+def sessions_rebuild(root: RootOption = None, store: StoreOption = None) -> None:
+    """Create or refill the summary from the turns (holds the writer lock while it runs).
+
+    Ingest never creates it; once it exists every memfw write keeps it current.
+    """
+
+    try:
+        typer.echo(_dump(_sessions_write(root, store, "rebuild")))
+    except (ConversationError, MemfwError, OSError) as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:  # sqlite3.Error and the like: the kind only, never a path
+        raise _fail(ConversationError(f"rebuild failed: {type(exc).__name__}")) from exc
+
+
+@sessions_app.command("status")
+def sessions_status(root: RootOption = None, store: StoreOption = None) -> None:
+    """``absent``, ``ok`` or ``stale`` (stale: lists group the turns until a sync or rebuild).
+
+    A stale table also reports ``repair``: ``sync`` (the next memfw write
+    catches up) or ``rebuild`` (only ``sessions rebuild`` repairs it).
+    """
+
+    import sqlite3
+    from contextlib import closing
+    from urllib.parse import quote
+
+    from memfw.history import conversation_sessions
+
+    try:
+        db = _sessions_store(root, store)
+        uri = f"file:{quote(str(db))}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+            state = conversation_sessions.state(connection)
+            repair = conversation_sessions.repair(connection)
+            sessions = (
+                int(
+                    connection.execute(
+                        f"SELECT COUNT(*) FROM {conversation_sessions.TABLE}"
+                    ).fetchone()[0]
+                )
+                if state != "absent"
+                else 0
+            )
+        payload: dict[str, Any] = {"state": state, "sessions": sessions}
+        if repair is not None:
+            payload["repair"] = repair
+        typer.echo(_dump(payload))
+    except (ConversationError, MemfwError, OSError) as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:  # sqlite3.Error: the kind only
+        raise _fail(ConversationError(f"status failed: {type(exc).__name__}")) from exc
+
+
+@sessions_app.command("drop")
+def sessions_drop(root: RootOption = None, store: StoreOption = None) -> None:
+    """Remove the summary, its triggers and meta keys (the schema is as if never built)."""
+
+    try:
+        typer.echo(_dump(_sessions_write(root, store, "drop")))
+    except (ConversationError, MemfwError, OSError) as exc:
+        raise _fail(exc) from exc
+    except Exception as exc:  # sqlite3.Error: the kind only
+        raise _fail(ConversationError(f"drop failed: {type(exc).__name__}")) from exc

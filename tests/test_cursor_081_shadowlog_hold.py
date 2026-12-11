@@ -667,6 +667,7 @@ def test_shadow_factory_that_hangs_is_abandoned_at_background_deadline(
         release.set()
 
 
+@pytest.mark.load_sensitive  # 0.35 s primary-path budget; G3 r6 review: IO contention in full runs
 def test_fleet_recall_uses_configured_total_timeout(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:

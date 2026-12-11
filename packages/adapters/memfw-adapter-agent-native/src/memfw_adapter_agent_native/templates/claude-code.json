@@ -1,0 +1,4 @@
+{
+  "handler": {"type": "command", "timeout": 10},
+  "merge": {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "codegraph prompt-hook"}]}]}}
+}

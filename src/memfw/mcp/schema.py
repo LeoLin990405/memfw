@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
+from memfw.ports.context import (
+    MAX_QUERY_CHARS,
+    MAX_SLOT_BUDGET_TOKENS,
+    MIN_SLOT_BUDGET_TOKENS,
+)
 from memfw.ports.models import TAG_OUTCOMES, TASK_TYPES
 from memfw.ports.searchable import SEARCHABLE_SCOPES
+from memfw.ports.usage import SESSION_REF_RULE
 from memfw.runtime.settings import RELEASE_VERSION
 
 SERVER_INFO = {"name": "memfw", "version": RELEASE_VERSION}
@@ -521,6 +528,93 @@ MEMORY_USED_TOOL: dict[str, Any] = {
     },
 }
 
+#: L3b: working graph tools. Not in ``TOOLS``: appended only when
+#: ``runtime.working.enabled`` (or ``MEMFW_WORKING_GRAPH``) is enabled, so with
+#: the switch off ``tools/list`` is byte-identical to baseline.
+WORKING_UPDATE_TOOL: dict[str, Any] = {
+    "name": "working_update",
+    "description": (
+        "Update the local-only session working graph stored outside the vault. "
+        "Entries expire automatically (default 30 days), are disposable and never "
+        "authoritative, and never write to the vault. Isolated by (calling app, "
+        "session_ref). remove only hides nodes (never deletes them). Each op is "
+        "validated independently in order inside one transaction."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "session_ref": {
+                "type": "string",
+                "description": (
+                    "Opaque session token (1-200 characters: letters, digits and "
+                    "_ . : @ + = -, no spaces)."
+                ),
+            },
+            "ops": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 50,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "op": {
+                            "type": "string",
+                            "enum": ["add", "edit", "link", "remove"],
+                        },
+                        "id": {"type": "string"},
+                        "type": {"type": "string"},
+                        "text": {"type": "string"},
+                        "status": {
+                            "type": "string",
+                            "enum": ["open", "done", "blocked"],
+                        },
+                        "parents": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "maxItems": 20,
+                        },
+                        "source": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "maxItems": 5,
+                        },
+                    },
+                    "required": ["op"],
+                },
+            },
+        },
+        "required": ["session_ref", "ops"],
+    },
+}
+
+WORKING_READ_TOOL: dict[str, Any] = {
+    "name": "working_read",
+    "description": (
+        "Read the local-only session working graph stored outside the vault. "
+        "Entries expire automatically, are disposable and never authoritative. "
+        "Isolated by (calling app, session_ref). Nodes hidden by remove are "
+        "omitted unless include_removed is true."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "session_ref": {
+                "type": "string",
+                "description": (
+                    "Opaque session token (1-200 characters: letters, digits and "
+                    "_ . : @ + = -, no spaces)."
+                ),
+            },
+            "include_removed": {
+                "type": "boolean",
+                "default": False,
+                "description": "Include nodes hidden by remove (each with removed: true).",
+            },
+        },
+        "required": ["session_ref"],
+    },
+}
+
 #: The ``memory_context`` slots, also served as MCP resources (``memfw.context.SLOT_NAMES``).
 CONTEXT_SLOTS: tuple[str, ...] = ("core", "handoff", "topics")
 CONTEXT_RESOURCE_PREFIX = "memfw://context/"
@@ -594,6 +688,101 @@ def memory_context_tool_with_current(tool: dict[str, Any]) -> dict[str, Any]:
                     + (
                         " current (enabled in this vault): memories tagged current that are "
                         "valid now, newest first."
+                    ),
+                },
+            },
+        },
+    }
+
+
+def memory_context_tool_extended(
+    tool: dict[str, Any],
+    *,
+    slot_names: Sequence[str],
+    extended: bool,
+) -> dict[str, Any]:
+    """Return ``memory_context`` tool definition with enabled slots and optional extended params.
+
+    When ``slot_names == CONTEXT_SLOTS`` and ``not extended``, returns ``tool``
+    unchanged. When only ``current`` is enabled and ``not extended``, delegates
+    to ``memory_context_tool_with_current`` so U6 output is byte-identical.
+    """
+
+    names = tuple(slot_names)
+    if names == CONTEXT_SLOTS and not extended:
+        return tool
+    if names == (*CONTEXT_SLOTS, CURRENT_CONTEXT_SLOT) and not extended:
+        return memory_context_tool_with_current(tool)
+
+    base_slots = tool["inputSchema"]["properties"]["slots"]
+    description = base_slots["description"]
+    if CURRENT_CONTEXT_SLOT in names:
+        description = description + (
+            " current (enabled in this vault): memories tagged current that are "
+            "valid now, newest first."
+        )
+    properties: dict[str, Any] = {
+        **tool["inputSchema"]["properties"],
+        "slots": {
+            **base_slots,
+            "items": {
+                **base_slots["items"],
+                "enum": list(names),
+            },
+            "description": description,
+        },
+    }
+    if extended:
+        properties["slot_budgets"] = {
+            "type": "object",
+            "additionalProperties": {
+                "type": "integer",
+                "minimum": MIN_SLOT_BUDGET_TOKENS,
+                "maximum": MAX_SLOT_BUDGET_TOKENS,
+            },
+        }
+        properties["phase"] = {
+            "type": "string",
+            "enum": ["start", "query", "closing"],
+        }
+        properties["query"] = {
+            "type": "string",
+            "maxLength": MAX_QUERY_CHARS,
+        }
+        properties["session_ref"] = {
+            "type": "string",
+            "pattern": SESSION_REF_RULE.pattern,
+        }
+    return {
+        **tool,
+        "inputSchema": {
+            **tool["inputSchema"],
+            "properties": properties,
+        },
+    }
+
+
+def conversations_handoff_tool_with_working(tool: dict[str, Any]) -> dict[str, Any]:
+    """Expose ``session_ref`` and ``include_working`` on handoff tool only when working is on."""
+
+    return {
+        **tool,
+        "inputSchema": {
+            **tool["inputSchema"],
+            "properties": {
+                **tool["inputSchema"]["properties"],
+                "session_ref": {
+                    "type": "string",
+                    "description": (
+                        "Optional opaque session token (must match source session_id) "
+                        "to attach the session working graph."
+                    ),
+                },
+                "include_working": {
+                    "type": "boolean",
+                    "description": (
+                        "Whether to attach the working graph when session_ref is given "
+                        "(defaults to true for same-app handoff, false for cross-vendor)."
                     ),
                 },
             },

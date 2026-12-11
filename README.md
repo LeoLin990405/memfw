@@ -129,6 +129,10 @@ uv venv .venv && uv sync --frozen --extra dev   # or: python -m venv .venv && pi
 . .venv/bin/activate
 ```
 
+A default `uv venv` does not include pip. Where a doc installs a wheel with
+`--no-deps`, that environment uses
+`uv pip install --python <venv>/bin/python --no-deps <wheel>`.
+
 This installs two commands: `memfw` (CLI) and `memfw-mcp` (stdio MCP server).
 `memfw --version` prints the installed version (`memfw 0.8.1` on this branch); the release smoke test checks it.
 `memfw --help` groups the commands into Daily, Approval, Ops and Export panels.
@@ -210,7 +214,7 @@ rebuild: it detects the missing tables and degrades instead (no temporal filteri
 | Typed-edge graph | `graph rebuild`, `graph match --from X --path "about>broader*1..2><about" [--acyclic]` |
 | Privacy | `add --privacy LEVEL`, `update --privacy LEVEL`, `privacy legacy-default [LEVEL]`, `privacy new-default [LEVEL]` (levels `public`, `shared`, `local-private`) |
 | Review gate | `candidates`, `candidate-apply [--apply]`, `candidates-expire` (30-day TTL, never deletes), `record-proposal`, `approve-proposal`, `review` |
-| Retention | `budget`, `forget` (`fifo`, `lru`, `decay`, `salience`, `consolidate_then_forget`), `forget requests` (deletion requests staged over HTTP), `forget residue ID` (read-only: is a forgotten memory gone from every projection?), `tiers` / `tier` (hot and cold), `cold-archive`, `cold-restore`, `layer` / `layer-set`, `consolidate` |
+| Retention | `budget`, `forget` (`fifo`, `lru`, `decay`, `salience`, `consolidate_then_forget`), `forget requests` (deletion requests staged over HTTP), `forget residue ID` (read-only: is a forgotten memory gone from every projection?), `tiers` / `tiers plan` / `tier` (hot and cold), `cold-archive`, `cold-restore`, `layer` / `layer-set`, `consolidate` |
 | Related memories | `memory-related-build`, `memory-related` |
 | Projections | `okf export` / `okf validate` / `okf import` ([OKF v0.2](https://github.com/GoogleCloudPlatform/open-knowledge-format) bundles), `projection export` (files for an external recall backend such as QMD), `project obsidian` (a read-only Obsidian board), `notes` (a Markdown notes index), `code` (local code retrieval) |
 | Evaluation | `eval context SNAPSHOT` (context-pack coverage, waste, latency and token cost on a read-only snapshot), `eval causal` |
@@ -223,6 +227,32 @@ unless `MEMFW_EMBEDDING_ALLOW_REMOTE=1` (or `runtime.embedding.allow_remote: tru
 `--help`; global `--now` and `--id-seed` make runs deterministic for tests. Which capability is
 reachable from the CLI, MCP and HTTP (and why a gap is there) is in
 [`docs/cli-mcp-parity.md`](docs/cli-mcp-parity.md).
+
+### Optional tier decay
+
+`tier_decay` in `vault.yaml` is optional and off by default. Absent, or `enabled: false`, keeps current behavior.
+
+sample, not a default
+
+```yaml
+tier_decay:
+  enabled: true
+  by_type:
+    decision:         {half_life_days: 180, idle_days: 150}
+    preference:       {half_life_days: 180, idle_days: 150}
+    lesson:           {half_life_days: 90,  idle_days: 90}
+    experience-point: {half_life_days: 90,  idle_days: 90}
+    open-question:    {half_life_days: 14,  idle_days: 14}
+  by_epistemic: {}
+```
+
+Lookup order: anchor exempt, then type (case-sensitive exact), then epistemic (`experience` | `fact` | `judgment` | `inference`), then global (idle 30, strength 0.25, half-life 30, score 0.20).
+
+`memfw tiers run --idle-days` changes only the global idle days. Half-life is used only when the user sets `forget_policy: decay`.
+
+`memfw tiers plan --json [--table FILE] [--idle-days N]` is read-only: no vault writes, JSON counts and ids only, no body, title, or path.
+
+Illegal tables fail config loading the same way other illegal `vault.yaml` values do. Validate a file with `--table` before putting it in `vault.yaml`.
 
 ### Knowing what is not known
 
@@ -594,7 +624,8 @@ order and scores are unchanged). An empty answer says which kind of empty it is
   `legacy_privacy_default` when it is missing, `local-private` when that is unset), `privacy:`
   and `sensitivity:` tags and a top-level `sensitivity:` key; an unrecognised value is never
   admitted. A clearance is opt-in on every exit: the HTTP service (`MEMFW_READONLY_CLEARANCE`),
-  `okf export --clearance`, the notes server and the memfw MCP server (`MEMFW_MCP_CLEARANCE`).
+  `okf export --clearance`, the notes server, the memfw MCP server (`MEMFW_MCP_CLEARANCE`) and
+  `memfw memory-related` (`MEMFW_MCP_CLEARANCE`, judged against the vault at `--root`).
   Writes keep the level, and only a person may loosen it.
 - **No silent model calls.** Every model hook (`--backend`, `--summarize`, `--judge`,
   `--drafter`) is off by default, and a non-local one needs `--allow-cloud`; a non-local
@@ -623,9 +654,21 @@ order and scores are unchanged). An empty answer says which kind of empty it is
   with `mcp.attachments: true`.
 - **Forgetting is a request, then a check.** `memfw-http/3` `POST /forget` only stages a
   request for a person; hidden and missing targets answer the same 404, also on replay after
-  deletion. `memfw forget residue ID` checks, read-only, that a forgotten memory is gone from
-  the FTS index and the related, corroboration, usage and (optionally) entity projections, and names the
-  rebuild for each store that still has it.
+  deletion. A hard delete (`memfw delete --apply`, `forget run --action hard --apply`, an
+  approved delete proposal via `approve-proposal` or `review`) also removes the memory from
+  the related projection (with its vectors), the catalog (including its `meta` input row), the
+  bm25s adapter's builds and the corroboration and usage projections, and marks pending
+  Markdown and JSON candidates that reference it `target-deleted` (vault switch `delete:
+  {cascade_derived: false}` turns this off; a step that fails prints one stderr line, and
+  `memfw recover` replays the cascade after an interrupted delete). `memfw forget residue ID`
+  checks, read-only, that a forgotten memory is gone from the FTS index, those projections,
+  the staged candidates and (optionally) the entity projection, a handoff directory
+  (`--handoff-dir`) and OKF exports (`--okf-export`), and names the remedy for each store that
+  still has it; a store it cannot inspect (a directory it may not search, a symlink where a
+  store belongs, an unreadable registry) is `unverified` with a fixed `reason`
+  (`permission_denied`, `os_error`, `parse_error`; one stderr line names them, no path),
+  never clean; a conversation worker state
+  (`--worker-state`) whose summaries mention it is reported as `retained`, not residue.
 - **Human gate.** `permissions: propose_then_confirm` is the vault default: agents propose, a
   person applies (`candidate-apply`, `update`, `supersede`).
 - **Fail closed.** Under the `strict` policy, privacy (`privacy:`, `sensitivity:`) and
@@ -820,8 +863,8 @@ only as staged candidates or an explicit `attach proxy import`.
 
 | Adapter (wheel version) | Port | What it does | Status |
 |---|---|---|---|
-| `memfw-adapter-deepseek` (0.1.2) | `ModelBackend` | `conv-v2` summary and tags for the conversations worker; needs `conversations.cloud: true` and `DEEPSEEK_API_KEY` | merged |
-| `memfw-adapter-bm25s` (0.1.2) | `RecallProvider` | in-process bm25s 0.3.16 ranking with jieba; indexes only its `clearance` (default `public,shared`), hashed tokens outside the vault; `memfw-adapter-bm25s build` | merged |
+| `memfw-adapter-deepseek` (0.1.5) | `ModelBackend` | `conv-v2` summary and tags for the conversations worker; needs `conversations.cloud: true` and `DEEPSEEK_API_KEY` | merged |
+| `memfw-adapter-bm25s` (0.1.3) | `RecallProvider` | in-process bm25s 0.3.16 ranking with jieba; indexes only its `clearance` (default `public,shared`), hashed tokens outside the vault; `memfw-adapter-bm25s build` | merged |
 | `memfw-adapter-qdrant` (0.1.3) | `RecallProvider` | semantic recall over a Qdrant v1.20.x service (REST, stdlib); loopback unless `allow_remote: true`; `memfw-adapter-qdrant sync` sends only `public` / `shared` memories and stores no text | merged |
 | `memfw-adapter-qmd` (0.1.2) | `RecallProvider` ×2 | `qmd` (memory projections → memory ids) and `qmd-notes` (notes → `kh:` refs) over a running QMD 2.5.3 MCP server; never returns `local-private` or `unknown` | merged |
 | `memfw-adapter-pageindex` (0.1.2) | `RecallProvider` | PageIndex-style tree search over long documents (`kh:` and `att:…#page=` refs); `mode: titles` needs no model; `memfw-pageindex build-md \| import-tree \| list` | merged |

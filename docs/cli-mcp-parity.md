@@ -39,7 +39,7 @@ end with why it was not filled here).
 | Supersede | `supersede` | — | — | by design |
 | Move layer | `layer-set`, `layer set` | — | — | by design |
 | Vault status / counts | `stats`, `tiers status`, `log verify` | `memory_status` | `/health` (liveness only) | none: same data, different shape |
-| Related memories | `memory-related` (derived edge DB) | `memory_related` | `/related` | none |
+| Related memories | `memory-related` (derived edge DB; under `MEMFW_MCP_CLEARANCE` judged against `--root` by the `memory_related` rule, same `tenant=` projection read) | `memory_related` | `/related` | boundaries only: CLI `--limit 0` prints `[]`, while MCP reads `limit` 0 (or absent) as the default 10, a negative `limit` as 1 and caps it at 50; MCP prefetches 50 rows, the CLI judges every row, so the id sets match for `limit >= 1` when the visible neighbours fall inside the 50-row MCP window |
 | Stage a candidate | — | `memory_remember` | `/stage` | CLI: by design (a human uses `add`) |
 
 ## Open questions (U1)
@@ -123,6 +123,7 @@ existing vault) and writes nothing.
 | Continuation pack | `conversations handoff`, `handoff` | `conversations_handoff` | — | none |
 | Worker run / status / schedule | `conversations worker`, `conversations status`, `conversations schedule` | — | — | by design (ops) |
 | Re-redact the stored text | `conversations reredact` | — | — | by design (ops, writes the store) |
+| Session summary rebuild / status / drop | `conversations sessions rebuild/status/drop` | — | — | by design (ops, writes the store) |
 | Ingest transcripts | `history ingest` | — | — | by design (ops) |
 | Transcript index: index / list / search / read | `history index/list/search/read` | `history_list/search/read` | — | MCP index build: by design |
 | Registered readers | `history agents` | — | — | by design |
@@ -147,8 +148,9 @@ existing vault) and writes nothing.
 | FTS index rebuild | `index rebuild` | — (the Runtime checks the index) | — | by design |
 | Event log replay / verify / compact | `log replay`, `log verify`, `log compact` | `memory_status` (log head) | — | by design |
 | Budget show / configure | `budget show`, `budget configure` | — | — | by design |
-| Forget, tiers, cold archive / restore | `forget run`, `tiers run/status`, `cold-archive`, `cold-restore` | — | — | by design |
+| Forget, tiers, cold archive / restore | `forget run`, `tiers run/status`, `tiers plan` (read-only JSON), `cold-archive`, `cold-restore` | — | — | by design |
 | Evaluations | `eval causal` | — | — | by design |
+| Memory graph health diagnostics | `graph health --json` | — | — | by design (read-only operator diagnostics) |
 
 ## Machine output (`--json`)
 
@@ -169,11 +171,13 @@ Already JSON (no flag needed): `stats`, `fsck`, `recover`, `log *`, `budget *`,
 `corroboration *`, `concepts list/show/relations/lint-relations`,
 `conversations list/search/get/status/worker`, `history *`, `dream *`,
 `experience *`, `capture *`, `notes search/status/related`, `code *`,
-`okf *`, `projection export`, `project obsidian`, `resolve`,
+`okf *`, `projection export`, `project obsidian`, `resolve`, `graph health`,
 `privacy legacy-default/new-default`, and every `--dry-run`.
 (`okf *` here means `okf export` and `okf validate`; `okf import` is text by
-default, see above.) `projection export` and `resolve` print JSON by default
-and keep their existing `--json` flag, which is a no-op. `conversations
+default, see above.) `projection export`, `resolve`, and `graph health` print
+JSON by default and accept `--json` (`graph health` emits
+`memfw-graph-health/1` on exit 0, or `{"status": "unavailable", "reason": ...}`
+on exit 4 when both projections are unavailable). `conversations
 handoff` and `handoff` choose with `--format`. `conversations schedule`
 prints a launchd plist (a generated file, not data).
 Write commands that confirm with a line (`init`, `add`, `update`, `delete`,

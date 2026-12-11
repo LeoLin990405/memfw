@@ -301,6 +301,138 @@ reveals no hidden id, and needs that scale to notice.
 the default `tools/list` is unchanged. `multihop` recall does not use these
 semantics yet (moving it needs an evaluation).
 
+## Graph health diagnostics (`memfw graph health`)
+
+`memfw graph health` computes read-only structural diagnostics over the memory
+graph using the two **existing** derived SQLite projections:
+
+- the `related` projection (`.memfw-related.sqlite` by default, or
+  `--related-db <file>`, built by `memfw memory-related-build`);
+- the typed-edge projection (`~/.local/share/memfw/edges/<key>.sqlite3`, built
+  by `memfw graph rebuild`).
+
+```console
+$ memfw graph health --json [--root <vault>] [--related-db <file>] [--top N]
+```
+
+`--root` / `-r` defaults to `.`, `--related-db` defaults to
+`.memfw-related.sqlite` (relative to the current working directory, matching
+`memfw memory-related-build` and `memfw memory-related`), `--top` defaults to
+`10` (range `1`–`100`), and `--json` prints a single JSON object (default;
+accepted for consistency with `projection export` and `resolve`).
+
+**Read-only application data.** `memfw graph health` reads each projection
+through verified regular-file descriptors and replays its committed WAL
+transactions into a private, query-only SQLite image in memory. It retries
+when the files change during the read. Symlinks, unstable snapshots, and
+rollback journals that may need recovery make the projection unavailable.
+The command leaves vault files, locks, projections, and SQLite sidecars
+untouched. Python may populate its ordinary bytecode cache. Report output
+includes memory IDs, `type` values, scope, timestamps, status codes, and
+statistics. Projection failures report fixed codes.
+CLI-only (no MCP tool; `tools/list` is unchanged).
+`memfw graph --help` lists the `health` subcommand.
+
+### Output schema (`memfw-graph-health/1`)
+
+When at least one projection is available, stdout is a JSON object with:
+
+- `schema`: `"memfw-graph-health/1"`.
+- `scope`: `{"tenant": <string>, "clearance": [<sorted levels>] | null}`.
+- `projections`: `{"related": <status>, "typed": <status>}`, where each
+  `<status>` is
+  `{"status": "ok" | "stale" | "unavailable", "projected_at": <UTC ISO-8601> | null, "reason": <code | null>}`:
+  - `projected_at` is the projection file's modification time formatted in UTC
+    (`Z` suffix) when `status` is `"ok"` or `"stale"`, and `null` when
+    `"unavailable"`.
+  - Fixed `reason` codes (set only when `status` is `"unavailable"`, else
+    `null`): `related_projection_missing` / `typed_projection_missing` when the
+    file does not exist; `related_projection_unreadable` /
+    `typed_projection_unreadable` when the file is unreadable as a valid
+    projection (corrupt bytes, symlink or non-regular file, missing expected
+    tables/columns, wrong `schema_version`, or missing typed identity metadata).
+  - `stale` means the projection is readable but out of sync with the current
+    vault: for `related`, the `(id, hash)` set for `source = 'memory'` differs
+    from live memories with `valid_to is None` (`str(doc.updated_at)`); for
+    `typed`, either `meta.version` differs from in-memory read-only
+    `edge_set_version(collect_edges(repo))`, `memories/` or any
+    `memories/*.md` is newer than the projection file (catching newly added or
+    edited isolated memories), concept files fail to load, or the vault
+    identity differs. On an identity mismatch, including the first event in a
+    previously empty vault, the report retains the projection timestamp and
+    counts current nodes without using the old typed edges.
+  - Related stores memory IDs and revision hashes without vault identity
+    metadata. A stale related projection still contributes edges whose IDs
+    match current visible memories. Retain a related projection only for the
+    vault that built it, including when a vault is replaced at the same path.
+  - The typed projection stores an edge version and no node fingerprint.
+    The mtime check is approximate. If an isolated memory changes without
+    advancing the timestamps beyond the projection's timestamp, and its edge
+    version and vault identity stay the same, the typed status can remain
+    `ok`. The report still counts the current visible nodes.
+- `graphs`: `{"related": <metrics> | null, "typed": <metrics> | null, "merged": <metrics>}`.
+  An unavailable projection maps to `null`; `merged` takes the union of
+  deduplicated directed edges across all available projections.
+- `observational`: degree-distribution summary over `graphs.merged` (see below).
+
+### Metric definitions
+
+Each `<metrics>` object is computed over **visible non-stub memory nodes**
+under `memories/` (non-memory nodes such as notes, concepts, attachments, and
+tasks are excluded, as are out-of-scope memories and any edges touching them):
+
+| Field | Definition |
+|---|---|
+| `nodes` | Count `N` of visible, non-stub memories in scope. |
+| `edges` | Count of deduplicated directed non-self edges `(src, dst)` (`src != dst`) with both endpoints in scope. Multiple edges between the same ordered pair `(src, dst)` (different methods/relations or present in both projections) count once. |
+| `isolated` | `{"count", "ratio"}` for nodes with `in_degree == 0` and `out_degree == 0`. Ratios are rounded to 6 decimal places (`null` when `N == 0`). |
+| `in_degree`, `out_degree` | Each has `{"p50", "p90", "p99", "max", "histogram"}`. Quantiles use the **nearest-rank** method: sort the `N` values ascending and take index `ceil(q * N)` (1-based; `null` when `N == 0`). `histogram` always emits all 8 fixed bins (`0`, `1`, `2`, `3-4`, `5-8`, `9-16`, `17-32`, `33+`), with `0` counts included. |
+| `top_in_degree` | List of `{"id", "in_degree"}` restricted to nodes with `in_degree >= 1`, sorted by `(-in_degree, id)`, truncated to `--top` (default 10, range 1–100). |
+| `components` | `{"count", "largest", "largest_ratio"}` computed as undirected weakly connected components; each isolated node is a 1-node component. `largest_ratio` is rounded to 6 decimal places (`count = 0`, `largest = 0`, `largest_ratio = null` when `N == 0`). |
+| `type_coverage` | List of `{"type", "nodes", "with_edges", "ratio"}` grouped by the stored `type` value, including empty strings and whitespace. An explicit `null` sorts first, followed by strings in ascending order. A missing field uses `"(none)"` and sorts before a literal `"(none)"` group with the same label. `with_edges` counts nodes with total degree `in + out >= 1`. The ratio is rounded to 6 decimal places. |
+
+### Observational metrics
+
+`observational` reports:
+
+```json
+{"note": "observation only, not an optimization target", "degree_entropy_I": 0.9206, "complexity_4I1mI": 0.2923}
+```
+
+It is computed from the total-degree (`in_degree + out_degree`) distribution of
+`graphs.merged`: let `p_k` be the fraction of nodes with total degree `k`,
+`H = -sum(p_k * ln(p_k))`, and `K` the number of distinct total-degree values
+observed. When `N == 0`, both metrics are `null`; when `K <= 1`, both are
+`0.0`; otherwise `I = H / ln(K)` and `complexity_4I1mI = 4 * I * (1 - I)`
+(computed from unrounded `I`), with both rounded to 4 decimal places.
+
+> **Important — observation only, not an optimization target.**
+> `degree_entropy_I` and `complexity_4I1mI` are descriptive summaries of the
+> total-degree histogram, not a quality KPI. Do **not** optimize recall,
+> edge-building, or pruning rules to push `I` or `4 * I * (1 - I)` toward a
+> target value: doing so can manufacture noisy links or suppress legitimate
+> hubs without improving retrieval accuracy.
+
+### Scope filtering and exit codes
+
+- Graph health shares caller scope parsing with `memfw search`. Tenant comes
+  from `MEMFW_TENANT` (default `""`, exact match). `MEMFW_ALLOWED_SOURCES`
+  accepts a comma-separated list, trims each entry, and applies exact source
+  matching when the list is nonempty. Clearance comes from
+  `MEMFW_MCP_CLEARANCE`. Unset or blank means unfiltered `null`, and malformed
+  or unknown levels narrow to `["public"]`. Privacy admission uses
+  `admit_document_privacy` with the vault's `legacy_privacy_default`.
+  Out-of-scope memories never appear in counts, histograms, or `top_in_degree`,
+  and edges incident to them are excluded.
+- **Exit codes**:
+  - `0`: at least one projection is available (`ok` or `stale`).
+  - `4`: both projections are unavailable; stdout is the exact object
+    `{"status": "unavailable", "reason": "graph_projections_missing"}` (when
+    both files are absent) or
+    `{"status": "unavailable", "reason": "graph_projections_unreadable"}`
+    (otherwise), with no paths or SQLite details on stderr.
+  - `2`: invalid CLI arguments (for example `--top` outside `1`–`100`) or a path resolution failure.
+
 ## Compatibility
 
 - Files without `broader` keep their bytes; no file is rewritten by loading or
@@ -321,3 +453,6 @@ semantics yet (moving it needs an evaluation).
   (`conflicts`, `resolved_by`); `memfw concepts list` adds
   `broader_on_merged` (and a cycle through a merged concept) only for a merged
   concept that carries `broader`.
+- `memfw graph health` is purely additive and read-only: when not invoked, no
+  existing command, output, or file changes; when invoked, it never modifies
+  the vault or creates projection or SQLite sidecar files.

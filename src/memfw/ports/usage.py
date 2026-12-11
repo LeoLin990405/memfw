@@ -39,6 +39,30 @@ SESSION_REF_RULE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@+=-]{0,199}$")
 APP_RULE: Final = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 
 
+def validate_compat_app_name(app: str) -> str:
+    """Validate and normalize a Fleet compat caller app name.
+
+    Returns ``""`` when ``app`` is blank after stripping whitespace; rejects
+    ``operator``, dash-prefixed names, control characters, NUL bytes, ``..``,
+    path separators, and names outside ``^[a-z0-9][a-z0-9_.-]{0,63}$``.
+    """
+
+    if not isinstance(app, str):
+        raise ValueError("caller app must be a string")
+    if any(ord(char) < 32 or ord(char) == 127 for char in app) or any(
+        part in app for part in ("..", "/", "\\")
+    ):
+        raise ValueError("invalid caller app")
+    norm = app.strip().lower()
+    if not norm:
+        return ""
+    if norm.startswith("-") or norm == "operator":
+        raise ValueError("'operator' and dash-prefixed names are rejected for caller app")
+    if not APP_RULE.fullmatch(norm):
+        raise ValueError("invalid caller app")
+    return norm
+
+
 @dataclass(frozen=True, slots=True)
 class UsageSignal:
     """One ``memory_used`` call: ids the caller may see, a session, an app, a time.
@@ -105,4 +129,5 @@ __all__ = [
     "USAGE_PORT_VERSION",
     "UsageSignal",
     "UsageSink",
+    "validate_compat_app_name",
 ]

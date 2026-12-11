@@ -140,11 +140,15 @@ UNITS: Final[dict[str, str]] = {
     "memfw.edges": "L1-projection",
     # Disposable usage signals (C5 ``memory_used``); never written to the vault.
     "memfw.usage": "L1-projection",
+    # Disposable session working graph (L3b); never written to the vault.
+    "memfw.working": "L1-projection",
     # Human-facing board projections (O1a Obsidian); read-only on the vault.
     "memfw.projections": "L1-projection",
     # --- L1 read paths over the projections.
     "memfw.retrieval": "L1-read",
     "memfw.memory_hybrid": "L1-read",
+    # Admitted-id cache of the CJK joint scoring (memory_hybrid uses it).
+    "memfw.cjk_joint_admission": "L1-projection",
     # --- L3 capabilities.
     "memfw.recall": "L3-capability",
     "memfw.recall.builtin": "L3-capability",
@@ -160,12 +164,19 @@ UNITS: Final[dict[str, str]] = {
     "memfw.memory_eval": "L3-capability",
     # Session-start context packs (C1); filters are injected, no capability imports.
     "memfw.context": "L3-capability",
+    "memfw.hook_state": "L3-capability",
     # Metacognition rules, write gate, staging, and IDE pre-receive hook (W0/W1/W3).
     "memfw.meta": "L3-capability",
+    # Read-only graph health reporting over projections.
+    "memfw.graph_health": "L3-capability",
     # --- L4 runtime: the composition root (A3a: recall wiring; A3b: every MCP tool).
     "memfw.runtime": "L4-runtime",
+    "memfw.hook_context": "L4-runtime",
     # --- L5 interfaces: protocol translation only.
     "memfw.cli": "L5-interface",
+    "memfw.entrypoint": "L5-interface",
+    "memfw.hook_cli": "L5-interface",
+    "memfw.hook_runtime": "L5-interface",
     "memfw.mcp": "L5-interface",
     "memfw.capture.cli": "L5-interface",
     "memfw.conversations.cli": "L5-interface",
@@ -177,6 +188,7 @@ UNITS: Final[dict[str, str]] = {
     "memfw.attachments.cli": "L5-interface",
     "memfw.attachments.proxy_cli": "L5-interface",
     "memfw.ontology.cli": "L5-interface",
+    "memfw.working.cli": "L5-interface",
     "memfw.notes.mcp": "L5-interface",
 }
 
@@ -201,6 +213,11 @@ SAME_LAYER_ALLOWED: Final[dict[tuple[str, str], str]] = {
     ("memfw.memory_hybrid", "memfw.retrieval"): "hybrid route falls back to retrieval",
     # The recall adapter module is the designed bridge into recall's core.
     ("memfw.recall.builtin", "memfw.recall"): "builtin providers implement recall's ports",
+    ("memfw.hook_context", "memfw.runtime"): "assembles hook context through Runtime",
+    ("memfw.entrypoint", "memfw.cli"): "dispatches existing CLI commands",
+    ("memfw.entrypoint", "memfw.hook_cli"): "dispatches native hook tools",
+    ("memfw.entrypoint", "memfw.hook_runtime"): "dispatches lifecycle hooks with raw arguments",
+    ("memfw.hook_cli", "memfw.hook_runtime"): "dispatches native lifecycle commands",
     # The root Typer app mounts the sub-apps and serves the notes MCP server.
     ("memfw.cli", "memfw.capture.cli"): "mounts sub-app",
     ("memfw.cli", "memfw.attachments.cli"): "mounts sub-app",
@@ -209,9 +226,11 @@ SAME_LAYER_ALLOWED: Final[dict[tuple[str, str], str]] = {
     ("memfw.cli", "memfw.curation.review_cli"): "mounts sub-app",
     ("memfw.cli", "memfw.dream.cli"): "mounts sub-app",
     ("memfw.cli", "memfw.experience.cli"): "mounts sub-app",
+    ("memfw.cli", "memfw.hook_cli"): "mounts sub-app",
     ("memfw.cli", "memfw.handoff.cli"): "mounts sub-app",
     ("memfw.cli", "memfw.history.cli"): "mounts sub-app",
     ("memfw.cli", "memfw.ontology.cli"): "mounts sub-app",
+    ("memfw.cli", "memfw.working.cli"): "mounts sub-app",
     ("memfw.cli", "memfw.notes.mcp"): "`memfw notes mcp` serves it",
 }
 

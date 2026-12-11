@@ -13,6 +13,7 @@ from typing import Final
 from memfw_catalog_contract import ObjectRecord
 
 from .placement import placement_enabled, placement_summary
+from .status_reader import _decode_json, _empty_status, _meta_value, _row_dict, read_catalog_status
 
 SCHEMA_VERSION: Final = 3
 
@@ -23,15 +24,8 @@ __all__ = [
     "export_bytes",
     "export_catalog",
     "export_hash",
+    "read_catalog_status",
 ]
-
-_COUNTS_TABLES: Final = (
-    "objects",
-    "links",
-    "legacy_ids",
-    "projections",
-    "tombstones",
-)
 
 
 def _migrate_single_ref_tombstones(connection: sqlite3.Connection) -> None:
@@ -162,31 +156,6 @@ def _open_readonly(path: str | os.PathLike[str]) -> sqlite3.Connection:
     return connection
 
 
-def _meta_value(connection: sqlite3.Connection, key: str) -> str | None:
-    row = connection.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
-    if row is None or row[0] is None:
-        return None
-    return str(row[0])
-
-
-def _table_count(connection: sqlite3.Connection, table: str) -> int:
-    # Table names come only from the fixed _COUNTS_TABLES tuple.
-    row = connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
-    assert row is not None
-    return int(row[0])
-
-
-def _empty_status() -> dict[str, object]:
-    return {
-        "exists": False,
-        "schema_version": None,
-        "authority_head": None,
-        "generation": 0,
-        "counts": {table: 0 for table in _COUNTS_TABLES},
-        "projections": [],
-    }
-
-
 def catalog_status(path: str | os.PathLike[str]) -> dict[str, object]:
     """Return catalogue version, generation, counts, and projection freshness."""
     catalog_path = _catalog_path(path)
@@ -199,48 +168,12 @@ def catalog_status(path: str | os.PathLike[str]) -> dict[str, object]:
 
     connection = _open_readonly(catalog_path)
     try:
-        raw_version = _meta_value(connection, "schema_version")
-        row = connection.execute("SELECT COALESCE(MAX(generation), 0) FROM projections").fetchone()
-        assert row is not None
-        projections: list[dict[str, object]] = []
-        projection_rows = connection.execute(
-            """
-            SELECT name, generation, built_at, authority_head,
-                   embedder_fingerprint, counts, status
-            FROM projections
-            ORDER BY name
-            """
-        )
-        for projection_row in projection_rows:
-            item = _row_dict(projection_row)
-            item["counts"] = _decode_json(item["counts"])
-            projections.append(item)
-        status = {
-            "exists": True,
-            "schema_version": int(raw_version) if raw_version is not None else None,
-            "authority_head": _meta_value(connection, "authority_head"),
-            "generation": int(row[0]),
-            "counts": {table: _table_count(connection, table) for table in _COUNTS_TABLES},
-            "projections": projections,
-        }
+        status = read_catalog_status(connection)
         if enabled:
             status["placement"] = placement_summary(connection)
         return status
     finally:
         connection.close()
-
-
-def _decode_json(raw: object) -> object:
-    if raw is None:
-        return None
-    if not isinstance(raw, str):
-        raise ValueError("catalogue JSON columns must contain text")
-    value: object = json.loads(raw)
-    return value
-
-
-def _row_dict(row: sqlite3.Row) -> dict[str, object]:
-    return {key: row[key] for key in row.keys()}
 
 
 def _object_record(row: sqlite3.Row) -> dict[str, object]:
