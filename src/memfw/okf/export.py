@@ -276,7 +276,8 @@ def _render_index(
         index_front["license"] = license.strip()
     header = (
         yaml.safe_dump(index_front, sort_keys=False, allow_unicode=True, width=100).strip()
-        if okf_version == OKF_V03_VERSION else f'okf_version: "{OKF_VERSION}"'
+        if okf_version == OKF_V03_VERSION
+        else f'okf_version: "{OKF_VERSION}"'
     )
     lines = [
         "---",
@@ -340,6 +341,7 @@ def export_okf(
         supported = sorted(SUPPORTED_OKF_VERSIONS)
         raise ValueError(f"unsupported okf_version {okf_version!r}; expected one of {supported}")
     repository = Repository(Path(root))
+    unified = repository.privacy_missing_unified()
     # Resolve first: ``Path(".").with_name`` raises, and the safety checks
     # below must compare real locations, not spellings or symlinks.
     output_path = Path(output).expanduser().resolve()
@@ -357,7 +359,7 @@ def export_okf(
                 document,
                 cleared,
                 legacy=legacy,
-                unified=repository.privacy_missing_unified(),
+                unified=unified,
             )
         ]
         withheld = len(documents) - len(kept)
@@ -543,7 +545,10 @@ def _write_bundle(
                 title_to_files.setdefault(title_str, []).append(item["rel"])
         for item in concepts:
             item["body"], stats = convert_wikilinks(
-                item["body"], item["rel"], bundle_files, title_to_files=title_to_files,
+                item["body"],
+                item["rel"],
+                bundle_files,
+                title_to_files=title_to_files,
             )
             total_resolved += stats.resolved
             total_unresolved += stats.unresolved

@@ -7,6 +7,7 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from memfw.cli import app
@@ -79,15 +80,18 @@ def test_malformed_values_stay_local_private_when_legacy_is_public() -> None:
 
 
 def test_only_a_real_false_turns_a_switch_off() -> None:
+    from memfw.ports.privacy import ConfigFlagError
+
     assert config_flag(None, "privacy", "missing_default_unified", default=True) is True
     assert config_flag({}, "privacy", "missing_default_unified", default=True) is True
     assert config_flag({"privacy": "no"}, "privacy", "missing_default_unified", default=True)
-    assert config_flag(
-        {"privacy": {"missing_default_unified": "false"}},
-        "privacy",
-        "missing_default_unified",
-        default=True,
-    )
+    with pytest.raises(ConfigFlagError, match="config_error"):
+        config_flag(
+            {"privacy": {"missing_default_unified": "false"}},
+            "privacy",
+            "missing_default_unified",
+            default=True,
+        )
     assert (
         config_flag(
             {"privacy": {"missing_default_unified": False}},
@@ -227,9 +231,7 @@ def _rewrite_privacy(repository: Repository, memory_id: str, line: str | None) -
     path.write_text(text, encoding="utf-8")
 
 
-def test_legacy_public_hides_six_malformed_values(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
+def test_legacy_public_hides_six_malformed_values(tmp_path: Path, monkeypatch, capsys) -> None:
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     for name in ("MEMFW_MCP_CLEARANCE", "MEMFW_CATALOG_DB", "MEMFW_CATALOG_ADMIT_OBSIDIAN"):
         monkeypatch.delenv(name, raising=False)
@@ -391,9 +393,7 @@ def test_projection_keeps_catalogue_none_spelling(tmp_path: Path, monkeypatch) -
     assert marker in _tree_text(Path(projected["tree"]))
 
 
-def test_skip_local_private_drops_a_field_tightened_to_unknown(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_skip_local_private_drops_a_field_tightened_to_unknown(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("MEMFW_CATALOG_DB", raising=False)
     monkeypatch.delenv("MEMFW_CATALOG_ADMIT_QMD", raising=False)
     repository = Repository(tmp_path / "vault")
@@ -430,9 +430,7 @@ def test_skip_local_private_drops_a_field_tightened_to_unknown(
     assert ok_marker in text
 
 
-def test_fast_path_does_not_reuse_a_switch_off_generation(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_fast_path_does_not_reuse_a_switch_off_generation(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("MEMFW_CATALOG_DB", raising=False)
     monkeypatch.delenv("MEMFW_CATALOG_ADMIT_QMD", raising=False)
     repository = Repository(tmp_path / "vault")
@@ -565,9 +563,7 @@ def test_catalog_resolve_filter_matches_export_for_an_absent_key(
     payload = resolve(repository.root, [absent_id, shown_id], lifecycle_source=meta)
     by_id = {item["id"]: item for item in payload["documents"]}
     remote = FilterSettings(clearance=frozenset({"public", "shared"}), now=moment)
-    local = FilterSettings(
-        clearance=frozenset({"public", "shared", "local-private"}), now=moment
-    )
+    local = FilterSettings(clearance=frozenset({"public", "shared", "local-private"}), now=moment)
     assert filter_decision(by_id[absent_id], remote)[0] == "filtered_privacy"
     assert filter_decision(by_id[shown_id], remote)[0] is None
     assert filter_decision(by_id[absent_id], local)[0] is None

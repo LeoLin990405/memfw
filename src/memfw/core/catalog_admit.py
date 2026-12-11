@@ -125,9 +125,7 @@ def object_record_from_metadata(
             effective_privacy
             if resolved
             else (
-                metadata.get("privacy")
-                if metadata.get("privacy") is not None
-                else legacy_privacy
+                metadata.get("privacy") if metadata.get("privacy") is not None else legacy_privacy
             )
         ),
         sensitivity_private=(
@@ -181,7 +179,10 @@ def _has_active_sqlite_sidecar(path: Path) -> bool:
 
 
 def active_tombstones(
-    database: str | Path, *, strict_readonly: bool = False, diagnostic: bool = False,
+    database: str | Path,
+    *,
+    strict_readonly: bool = False,
+    diagnostic: bool = False,
 ) -> dict[str, Tombstone]:
     """Read the catalog's active tombstones without opening a writable database.
 
@@ -241,18 +242,22 @@ def _resolved_privacy(
     document: MemoryDocument,
     privacy: Any,
     present: bool | None,
+    *,
+    unified: bool = False,
 ) -> tuple[Any, bool | None]:
-    """Explicit ``present`` wins. Otherwise the bound raw snapshot.
+    """Explicit ``present`` wins. Otherwise the bound raw snapshot when unified.
 
-    ``present is None`` and a stringified ``document.privacy`` prefer
-    ``privacy_inputs``. An unbound snapshot is not filled from the file.
+    ``present is None`` and ``unified=True`` prefer ``privacy_inputs`` so
+    absent/null vs empty/non-string fields keep exact YAML presence. With
+    ``unified=False``, fall back to ``(document.privacy, None)`` (baseline).
     """
 
     if present is not None:
         return privacy, present
-    raw, bound = privacy_inputs(document)
-    if bound is not None and (privacy is None or privacy == document.privacy):
-        return raw, bound
+    if unified:
+        raw, bound = privacy_inputs(document)
+        if bound is not None and (privacy is None or privacy == document.privacy):
+            return raw, bound
     if privacy is None:
         return document.privacy, None
     return privacy, None
@@ -277,7 +282,7 @@ def _privacy_object_record(
     tags pass through raw for ``catalog-v1`` §4 literal matching inside ``admit()``.
     """
 
-    raw, present_flag = _resolved_privacy(document, privacy, present)
+    raw, present_flag = _resolved_privacy(document, privacy, present, unified=unified)
     classified: str
     # Empty, whitespace, and non-string values become ``local-private``
     # even when the legacy default is public. Absent and YAML null take
@@ -349,9 +354,7 @@ def admit_document_for_clearance(
 ) -> bool:
     """Decide clearance admission strictly through ``memfw_catalog_contract.admit()``."""
 
-    obj = _privacy_object_record(
-        document, legacy=legacy, extra_level=extra_level, unified=unified
-    )
+    obj = _privacy_object_record(document, legacy=legacy, extra_level=extra_level, unified=unified)
     if obj is None:
         return False
     return _admit_privacy_clearance(obj, clearance)
@@ -489,7 +492,7 @@ def admit_document_privacy(
 ) -> bool:
     """Judge one memory document's privacy through ``memfw_catalog_contract.admit()``."""
 
-    raw, present_flag = _resolved_privacy(document, privacy, present)
+    raw, present_flag = _resolved_privacy(document, privacy, present, unified=unified)
     return admit_privacy_values(
         raw,
         document.tags,

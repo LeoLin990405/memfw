@@ -570,7 +570,11 @@ def run_skills(
     repository = Repository(root)
     if not repository.config_path.exists():
         raise ValueError(f"not a memfw vault: {root}")
+    from memfw.core.content_tombstone import tombstone_check_enabled
+
     config = repository.read_config()
+    repository.privacy_missing_unified()
+    tombstone_check_enabled(repository.root)
     private = PrivateTerms.from_config(config, repository.root)
     drafter = load_drafter(options.drafter)
     created_at = now.isoformat().replace("+00:00", "Z")

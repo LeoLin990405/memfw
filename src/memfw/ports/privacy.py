@@ -307,6 +307,13 @@ def admits(clearance: frozenset[str] | None, level: str) -> bool:
     return level != "unknown" and level in clearance
 
 
+class ConfigFlagError(ValueError):
+    """A boolean switch in ``vault.yaml`` is present but is not a boolean."""
+
+    def __init__(self) -> None:
+        super().__init__("config_error")
+
+
 def config_flag(
     config: Mapping[str, Any] | None,
     section: str,
@@ -314,10 +321,11 @@ def config_flag(
     *,
     default: bool = True,
 ) -> bool:
-    """A nested ``vault.yaml`` boolean. Absent or not a boolean → ``default``.
+    """A nested ``vault.yaml`` boolean. Absent or non-mapping section → ``default``.
 
-    Only a real ``False`` turns a default-on security switch off. A string
-    ``"false"`` stays on (fail closed).
+    Only a real Python ``bool`` (including YAML 1.1 ``yes``/``no``/``on``/``off``
+    loaded via ``yaml.safe_load``) is accepted. Any other present value raises
+    :class:`ConfigFlagError` (``"config_error"``).
     """
 
     if not isinstance(config, Mapping):
@@ -327,7 +335,7 @@ def config_flag(
         return default
     value = block[key]
     if not isinstance(value, bool):
-        return default
+        raise ConfigFlagError()
     return value
 
 
@@ -384,12 +392,8 @@ def unified_read_level(
             sensitivity=sensitivity,
         )
     if unified and missing_like(privacy, present=present):
-        return effective_level(
-            None, tags, present=False, legacy=legacy, sensitivity=sensitivity
-        )
-    return effective_level(
-        privacy, tags, present=present, legacy=legacy, sensitivity=sensitivity
-    )
+        return effective_level(None, tags, present=False, legacy=legacy, sensitivity=sensitivity)
+    return effective_level(privacy, tags, present=present, legacy=legacy, sensitivity=sensitivity)
 
 
 def inherited_privacy(levels: Iterable[str]) -> str:
@@ -431,6 +435,7 @@ __all__ = [
     "PRIVACY_LEVELS",
     "REMOTE_CLEARANCE",
     "SENSITIVITY_KEY",
+    "ConfigFlagError",
     "PrivacyLevel",
     "admits",
     "bind_unified",

@@ -186,7 +186,11 @@ def run_dream(
     repository = Repository(root)
     if not repository.config_path.exists():
         raise ValueError(f"not a memfw vault: {root}")
+    from memfw.core.content_tombstone import tombstone_check_enabled
+
     config = repository.read_config()
+    repository.privacy_missing_unified()
+    tombstone_check_enabled(repository.root)
     # The judge is code that sees transcript text. Only the operator picks it
     # (--judge); vault.yaml, which also picks the transcript sources, may name
     # one only when the operator explicitly allows that.

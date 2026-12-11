@@ -89,14 +89,18 @@ MAX_NAVIGATION_BYTES = 1024 * 1024
 #: Largest rendered candidate file; frontmatter cannot grow past this.
 MAX_RENDERED_BYTES = 2 * MAX_CANDIDATE_BYTES
 #: OKF frontmatter keys the export writes and the importer maps (v0.2 + v0.3 profile).
-KNOWN_FIELDS = frozenset(
-    set(OKF_STANDARD_KEYS) | set(MEMFW_CONCEPT_EXTENSION_KEYS) | {"memfw"}
-)
+KNOWN_FIELDS = frozenset(set(OKF_STANDARD_KEYS) | set(MEMFW_CONCEPT_EXTENSION_KEYS) | {"memfw"})
 _TITLE_MAX = 200
 #: v0.8.0 kept these when the key was present, even if the value was empty.
-_LEGACY_EMPTY_PROVENANCE = frozenset({
-    "description", "resource", "status", "sources", "generated",
-})
+_LEGACY_EMPTY_PROVENANCE = frozenset(
+    {
+        "description",
+        "resource",
+        "status",
+        "sources",
+        "generated",
+    }
+)
 #: v0.8.0 stored these as unknown bytes on a versionless bundle.
 _LEGACY_UNKNOWN_STANDARD = frozenset({"superseded_by", "verified", "stale_after"})
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -185,10 +189,7 @@ class _Snapshot:
             for rel in self.files
             if rel.endswith(".md")
             and rel.rsplit("/", 1)[-1] not in RESERVED
-            and (
-                include_dot_prefix
-                or not any(part.startswith(".") for part in rel.split("/"))
-            )
+            and (include_dot_prefix or not any(part.startswith(".") for part in rel.split("/")))
         )
 
 
@@ -328,7 +329,10 @@ class _LegacyNoAliasLoader(yaml.SafeLoader):
 
 
 def _parse_concept(
-    rel: str, data: bytes, *, legacy: bool = False,
+    rel: str,
+    data: bytes,
+    *,
+    legacy: bool = False,
 ) -> tuple[dict[str, Any], str]:
     """Frontmatter and body of one concept, re-checked on the bytes read."""
     text = data.decode("utf-8")
@@ -375,7 +379,11 @@ def _bundle_id(base: Path, manifest: dict[str, Any]) -> str:
 
 
 def _tags(
-    front: dict[str, Any], concept_type: str, warnings: list[str], rel: str, *,
+    front: dict[str, Any],
+    concept_type: str,
+    warnings: list[str],
+    rel: str,
+    *,
     legacy: bool = False,
 ) -> list[str]:
     raw = front.get("tags")
@@ -473,7 +481,10 @@ def _live_staged(root: Path) -> tuple[dict[str, Path], dict[str, Path]]:
 
 
 def _classify_staged_match(
-    item: OkfImportItem, path: Path, proposed_privacy: str | None, same_proposal: bool,
+    item: OkfImportItem,
+    path: Path,
+    proposed_privacy: str | None,
+    same_proposal: bool,
 ) -> None:
     item.candidate = str(path)
     try:
@@ -551,22 +562,16 @@ def _imported_privacy(raw_memfw: Any, front: dict[str, Any] | None = None) -> st
     resolved_levels: list[str] = []
     if isinstance(front, dict):
         if "x-memfw-privacy" in front:
-            resolved_levels.append(
-                imported_value(front.get("x-memfw-privacy")) or "local-private"
-            )
+            resolved_levels.append(imported_value(front.get("x-memfw-privacy")) or "local-private")
         if "privacy" in front:
             resolved_levels.append(imported_value(front.get("privacy")) or "local-private")
         if "x-memfw-sensitivity" in front:
-            resolved_levels.extend(
-                _imported_sensitivity_values(front.get("x-memfw-sensitivity"))
-            )
+            resolved_levels.extend(_imported_sensitivity_values(front.get("x-memfw-sensitivity")))
         if "sensitivity" in front:
             resolved_levels.extend(_imported_sensitivity_values(front.get("sensitivity")))
         if "tags" in front:
             for tag_level in tag_levels(normalize_tags_value(front.get("tags"))):
-                resolved_levels.append(
-                    "local-private" if tag_level == "unknown" else tag_level
-                )
+                resolved_levels.append("local-private" if tag_level == "unknown" else tag_level)
     if isinstance(raw_memfw, dict):
         if "privacy" in raw_memfw:
             resolved_levels.append(imported_value(raw_memfw.get("privacy")) or "local-private")
@@ -634,16 +639,20 @@ def _render(
         ("description", "resource", "status", "sources", "generated")
         if keep_explicit_empty
         else (
-            "description", "resource", "status", "sources", "generated",
-            "verified", "superseded_by", "stale_after",
+            "description",
+            "resource",
+            "status",
+            "sources",
+            "generated",
+            "verified",
+            "superseded_by",
+            "stale_after",
         )
     )
     for key in provenance_keys:
         if key not in front:
             continue
-        if is_absent(front[key]) and not (
-            keep_explicit_empty and key in _LEGACY_EMPTY_PROVENANCE
-        ):
+        if is_absent(front[key]) and not (keep_explicit_empty and key in _LEGACY_EMPTY_PROVENANCE):
             continue
         provenance[key] = _json_safe(front[key])
     ext_values = {
@@ -715,7 +724,9 @@ def import_okf(
         except OkfImportError as exc:
             parse_errors.append(str(exc))
     validation, manifest = _validate_bundle_snapshot(
-        snapshot.files, require_index=False, include_dot_prefix=legacy,
+        snapshot.files,
+        require_index=False,
+        include_dot_prefix=legacy,
     )
     refused = [*parse_errors, *(validation.errors if not validation.valid else ())]
     if refused:
@@ -725,6 +736,9 @@ def import_okf(
     if not repository.events_path.exists() and not repository.config_path.exists():
         raise OkfImportError(f"not a memfw vault: {root}; run `memfw init {root}` first")
     vault_root = repository.root
+    from memfw.core.content_tombstone import tombstone_check_enabled
+
+    tombstone_check_enabled(vault_root)
     candidate_dir = vault_root / CANDIDATE_DIR
 
     base = snapshot.base
@@ -892,9 +906,7 @@ def import_okf(
                     )
                     enforce_outcome_allowed(outcome)
                 except WriteGateRejectedError as exc:
-                    raise OkfImportError(
-                        "bundle refused: write gate rejected", [str(exc)]
-                    ) from exc
+                    raise OkfImportError("bundle refused: write gate rejected", [str(exc)]) from exc
                 if outcome.quarantined:
                     if outcome.staged_path is not None:
                         q_full = vault_root / outcome.staged_path
@@ -910,7 +922,10 @@ def import_okf(
                 publish_candidate(vault_root, plan.filename, plan.document, created=created)
             except FileExistsError:
                 _classify_staged_match(
-                    plan.item, candidate_dir / plan.filename, plan.privacy, True,
+                    plan.item,
+                    candidate_dir / plan.filename,
+                    plan.privacy,
+                    True,
                 )
                 continue
             plan.item.status = "staged"
