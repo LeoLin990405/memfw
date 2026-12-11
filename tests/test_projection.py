@@ -57,7 +57,6 @@ PROJECTED = {
     "active",
     "private",
     "privacy_mismatch",
-    "privacy_unknown",
     "eval_native",
     "expired_vault",
     "expired_meta",
@@ -322,7 +321,7 @@ def test_export_counts_on_synthetic_vault(shared_export: dict[str, Any]) -> None
     assert shared_export["status"] == "exported"
     assert shared_export["lifecycle_source_status"] == "ok"
     assert counts["vault_documents"] == len(DOCS) == 22
-    assert counts["projected"] == len(PROJECTED) == 14
+    assert counts["projected"] == len(PROJECTED) == 13
     assert counts["skipped"] == {
         "change_event": 1,
         "cold": 1,
@@ -331,6 +330,7 @@ def test_export_counts_on_synthetic_vault(shared_export: dict[str, Any]) -> None
         "id_mismatch": 1,
         "invalid": 0,
         "retired": 1,
+        "privacy": 1,
     }
     assert counts["deleted_since_previous"] == 0
     assert shared_export["join"] == {"unjoined": 3, "id_mismatch": 1}
@@ -624,7 +624,8 @@ def test_export_manifest_meta_carries_lifecycle_privacy_validity(
     manifest = _manifest(shared_export)
     assert _doc_by_id(manifest, ID["private"])["meta"]["privacy"] == "local-private"
     assert _doc_by_id(manifest, ID["private"])["meta"]["privacy_class"] == "local-private"
-    assert _doc_by_id(manifest, ID["privacy_unknown"])["meta"]["privacy_class"] == "unknown"
+    with pytest.raises(StopIteration):
+        _doc_by_id(manifest, ID["privacy_unknown"])
     assert _doc_by_id(manifest, ID["expired_meta"])["meta"]["valid_until"] == "2026-02-01"
     assert _doc_by_id(manifest, ID["expired_vault"])["meta"]["valid_to"] == "2026-01-01T00:00:00Z"
     assert _doc_by_id(manifest, ID["superseded_meta"])["meta"]["lifecycle"] == "superseded"
@@ -1782,11 +1783,12 @@ def test_export_skip_privacy_opt_in(vault: tuple[Path, Path], tmp_path: Path) ->
         lifecycle_source=meta,
         now=NOW,
     )
-    assert "privacy" not in default["counts"]["skipped"]
-    # Explicit public memories stay. skip_privacy drops the private and unknown
-    # joined documents only.
+    assert default["counts"]["skipped"].get("privacy") == 1
+    # Explicit public memories stay. Default already withholds unknown (M13);
+    # skip_privacy additionally drops private and privacy_mismatch.
     dropped = default["counts"]["projected"] - skipped["counts"]["projected"]
-    assert dropped == skipped["counts"]["skipped"]["privacy"] == 3
+    assert dropped == 2
+    assert skipped["counts"]["skipped"]["privacy"] == 3
     assert skipped["counts"]["projected"] > 0
     files_dir = Path(skipped["tree"]) / "files" / "memories"
     files = {path.stem for path in files_dir.iterdir()} if files_dir.is_dir() else set()
@@ -1814,7 +1816,7 @@ def test_export_skip_privacy_opt_in(vault: tuple[Path, Path], tmp_path: Path) ->
     assert cli.exit_code == 0, cli.stderr
     cli_counts = json.loads(cli.stdout)["counts"]
     assert cli_counts["skipped"]["privacy"] == 3
-    assert cli_counts["projected"] == default["counts"]["projected"] - 3
+    assert cli_counts["projected"] == default["counts"]["projected"] - 2
     bad = _cli(
         [
             "projection",

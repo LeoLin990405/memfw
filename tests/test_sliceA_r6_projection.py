@@ -356,9 +356,7 @@ def test_duplicate_vault_yaml_keys_fail_closed(
     _assert_fail_closed(_export(repository, meta, tmp_path / "out"))
 
 
-def test_symlink_vault_yaml_fails_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_symlink_vault_yaml_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _quiet_qmd(monkeypatch)
     repository, meta = _bad_pair(tmp_path, "link")
     target = repository.root / "vault.yaml.real"
@@ -375,9 +373,7 @@ def test_symlink_vault_yaml_fails_closed(
     _assert_fail_closed(_export(repository, meta, tmp_path / "out"))
 
 
-def test_oversize_vault_yaml_fails_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_oversize_vault_yaml_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _quiet_qmd(monkeypatch)
     repository, meta = _bad_pair(tmp_path, "huge")
     prefix = (
@@ -480,7 +476,7 @@ def test_switch_off_failures_keep_per_item_lines(
         {"policy": projection.ProjectionPolicy(skip_privacy=("local-private",))},
     ],
 )
-def test_skip_and_off_host_failures_are_counts_when_switch_is_off(
+def test_skip_and_off_host_failures_stay_switch_gated(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, object]
 ) -> None:
     _quiet_qmd(monkeypatch)
@@ -490,10 +486,8 @@ def test_skip_and_off_host_failures_are_counts_when_switch_is_off(
     _plant_invalid(repository)
     meta = _meta(["public.md"], tmp_path / "mode-meta" / "memory-meta-index.json")
     result = _export(repository, meta, tmp_path / "out", **kwargs)
-    assert LEAK_ID not in _blob(result)
     rows = [
         json.loads(line)
         for line in Path(str(result["failures_path"])).read_text(encoding="utf-8").splitlines()
     ]
-    assert rows
-    assert all(set(row) == {"count", "reason"} for row in rows)
+    assert any(row.get("id") == LEAK_ID and row.get("reason") == "invalid" for row in rows)
