@@ -17,6 +17,10 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install -e '.[dev]' ./packages/memfw-catalog-contract ./packages/memfw-catalog
+      - run: pip install --no-deps ./packages/adapters/memfw-adapter-agent-native
+      - run: |
+          memfw_bin="$(command -v memfw)"
+          "$(dirname "$memfw_bin")/python" -I -c "import memfw_adapter_agent_native"
       - run: python .github/scripts/run-pytest.py
       - run: ruff check src/memfw tests packages/adapters packages/memfw-pipeline packages/memfw-wiki-gate
       - run: mypy src
