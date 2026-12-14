@@ -6,8 +6,10 @@ Moved from ``memfw.mcp.tools_memory`` unchanged; ``Runtime.remember``,
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import sqlite3
 import time
 import uuid
 from collections.abc import Callable, Iterable
@@ -22,7 +24,7 @@ from memfw.capture.staging import (
     publish_candidate,
 )
 from memfw.capture.suggestions import suggest_related
-from memfw.core.errors import NotFoundError
+from memfw.core.errors import MemfwError, NotFoundError
 from memfw.core.models import Event, EventKind, Layer, MemoryDocument, Tier
 from memfw.core.repository import Repository
 from memfw.index.readonly import vault_legacy_privacy
@@ -43,7 +45,8 @@ from memfw.ports.write_gate import (
     WriteGateRejectedError,
     enforce_outcome_allowed,
 )
-from memfw.related import RelatedIndex
+from memfw.related import RelatedIndex, RelatedProjectionError, iter_related_batches
+from memfw.runtime.vault_yaml import read_vault_yaml
 from memfw.searchable import count_vault_searchable
 
 #: The largest ``memory_remember`` content, in UTF-8 bytes (64 KiB).
@@ -236,6 +239,13 @@ def stage_remember(
     }
 
 
+class RelatedUnavailableError(MemfwError):
+    """Derived related projection could not be read or held malformed rows."""
+
+    def __init__(self) -> None:
+        super().__init__("related_unavailable")
+
+
 def related_memories(
     root: Path,
     repository: Repository,
@@ -251,20 +261,50 @@ def related_memories(
     ``require`` (when given) raises for a memory the caller may not see.
     """
 
+    from_vault = related_from_vault_enabled(read_vault_yaml(repository.root).checked_config())
     document = repository.get(memory_id)
     if require is not None:
         require(document)
     elif not visible(document):
         raise ValueError("memory is not visible in this tenant")
     bounded = max(1, min(limit, 50))
-    rows = RelatedIndex(root / ".memfw-related.sqlite").related(
-        "memory",
-        memory_id,
-        limit=50,
-        tenant=tenant,
-    )
-    found = visible_related_rows(repository, rows, visible)
-    return {"memory_id": memory_id, "related": found[:bounded]}
+    db_path = root / ".memfw-related.sqlite"
+    if not from_vault:
+        rows = RelatedIndex(db_path).related(
+            "memory",
+            memory_id,
+            limit=50,
+            tenant=tenant,
+        )
+        found = visible_related_rows(repository, rows, visible)
+        return {"memory_id": memory_id, "related": found[:bounded]}
+    try:
+        found = collect_related_from_vault(
+            db_path,
+            repository,
+            memory_id,
+            bounded,
+            tenant=tenant,
+            visible=visible,
+            max_neighbors=50,
+        )
+    except (RelatedProjectionError, sqlite3.Error, OSError, json.JSONDecodeError, TypeError) as exc:
+        raise RelatedUnavailableError from exc
+    return {"memory_id": memory_id, "related": found}
+
+
+def _admitted_neighbour(
+    repository: Repository,
+    row: dict[str, Any],
+    visible: Callable[[MemoryDocument], bool],
+) -> MemoryDocument | None:
+    if str(row.get("source") or "") != "memory":
+        return None
+    try:
+        neighbour = repository.get(str(row.get("id") or ""))
+    except NotFoundError:
+        return None
+    return neighbour if bool(visible(neighbour)) else None
 
 
 def visible_related_rows(
@@ -281,26 +321,94 @@ def visible_related_rows(
     dropped, so a stale projection never names a memory the vault cannot judge.
     """
 
-    def admitted(row: dict[str, Any]) -> bool:
-        if str(row.get("source") or "") != "memory":
-            return False
-        try:
-            neighbour = repository.get(str(row.get("id") or ""))
-        except NotFoundError:
-            return False
-        return bool(visible(neighbour))
+    return [row for row in rows if _admitted_neighbour(repository, row, visible) is not None]
 
-    return [row for row in rows if admitted(row)]
+
+def visible_related_rows_from_vault(
+    repository: Repository,
+    rows: list[dict[str, Any]],
+    visible: Callable[[MemoryDocument], bool],
+) -> list[dict[str, Any]]:
+    """Filter neighbour rows by ``visible`` and hydrate ``title``/``path`` from the vault."""
+
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        neighbour = _admitted_neighbour(repository, row, visible)
+        if neighbour is None:
+            continue
+        kept.append(
+            {
+                "source": row["source"],
+                "id": row["id"],
+                "title": neighbour.title,
+                "path": f"memories/{neighbour.id}.md",
+                "methods": row["methods"],
+                "score": row["score"],
+                "evidence": row["evidence"],
+            }
+        )
+    return kept
+
+
+def collect_related_from_vault(
+    db_path: Path | str,
+    repository: Repository,
+    memory_id: str,
+    limit: int,
+    *,
+    tenant: str | None,
+    visible: Callable[[MemoryDocument], bool],
+    max_neighbors: int | None = None,
+) -> list[dict[str, Any]]:
+    """Read neighbour batches from ``db_path``, judge visibility, and stop once ``limit`` fill."""
+
+    if limit <= 0:
+        for _batch in iter_related_batches(
+            db_path,
+            "memory",
+            memory_id,
+            tenant=tenant,
+            max_neighbors=max_neighbors,
+            validate_first_batch=True,
+        ):
+            pass
+        return []
+    kept: list[dict[str, Any]] = []
+    for batch in iter_related_batches(
+        db_path,
+        "memory",
+        memory_id,
+        tenant=tenant,
+        max_neighbors=max_neighbors,
+    ):
+        kept.extend(visible_related_rows_from_vault(repository, batch, visible))
+        if len(kept) >= limit:
+            break
+    return kept[:limit]
 
 
 RELATED_CLEARANCE_SWITCH = ("privacy", "related_clearance")
+RELATED_FROM_VAULT_SWITCH = ("privacy", "related_from_vault")
 
 
 class RelatedSwitchError(ValueError):
-    """``privacy.related_clearance`` is present but does not load as a boolean."""
+    """A related privacy switch is present but does not load as a boolean."""
 
     def __init__(self) -> None:
         super().__init__("config_error")
+
+
+def _privacy_bool_switch(config: object, switch: tuple[str, str]) -> bool:
+    section, key = switch
+    if not isinstance(config, dict):
+        return True
+    privacy = config.get(section)
+    if not isinstance(privacy, dict) or key not in privacy:
+        return True
+    value = privacy[key]
+    if not isinstance(value, bool):
+        raise RelatedSwitchError
+    return value
 
 
 def related_clearance_enabled(config: object) -> bool:
@@ -313,16 +421,16 @@ def related_clearance_enabled(config: object) -> bool:
     :class:`RelatedSwitchError` (``config_error``).
     """
 
-    section, key = RELATED_CLEARANCE_SWITCH
-    if not isinstance(config, dict):
-        return True
-    privacy = config.get(section)
-    if not isinstance(privacy, dict) or key not in privacy:
-        return True
-    value = privacy[key]
-    if not isinstance(value, bool):
-        raise RelatedSwitchError
-    return value
+    return _privacy_bool_switch(config, RELATED_CLEARANCE_SWITCH)
+
+
+def related_from_vault_enabled(config: object) -> bool:
+    """Whether cleared ``memory-related`` / ``memory_related`` read titles from vault (default on).
+
+    Uses the exact same YAML boolean rules as :func:`related_clearance_enabled`.
+    """
+
+    return _privacy_bool_switch(config, RELATED_FROM_VAULT_SWITCH)
 
 
 def _recent_memory_changes(events: Iterable[Event], now: datetime) -> dict[str, int]:
@@ -387,11 +495,16 @@ def vault_status(
 
 __all__ = [
     "RELATED_CLEARANCE_SWITCH",
+    "RELATED_FROM_VAULT_SWITCH",
     "REMEMBER_MAX_BYTES",
     "RelatedSwitchError",
+    "RelatedUnavailableError",
+    "collect_related_from_vault",
     "related_clearance_enabled",
+    "related_from_vault_enabled",
     "related_memories",
     "stage_remember",
     "vault_status",
     "visible_related_rows",
+    "visible_related_rows_from_vault",
 ]

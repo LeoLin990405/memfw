@@ -1855,7 +1855,9 @@ def _cleared_memory_related(root: Path, related_db: Path, memory_id: str, limit:
     from .ports.types import MEMORY_ID_RE
     from .runtime.memories import (
         RelatedSwitchError,
+        collect_related_from_vault,
         related_clearance_enabled,
+        related_from_vault_enabled,
         visible_related_rows,
     )
 
@@ -1864,7 +1866,9 @@ def _cleared_memory_related(root: Path, related_db: Path, memory_id: str, limit:
         raise typer.Exit(code=2)
 
     try:
-        enabled = related_clearance_enabled(_repo(root).read_config())
+        config = _repo(root).read_config()
+        enabled = related_clearance_enabled(config)
+        from_vault = related_from_vault_enabled(config) if enabled else False
     except RelatedSwitchError:
         # The switch is present but does not load as a boolean.
         fail("config_error")
@@ -1893,18 +1897,33 @@ def _cleared_memory_related(root: Path, related_db: Path, memory_id: str, limit:
                 raise
             raise NotFoundError(f"Memory not found: {memory_id}") from exc
         runtime.require_visible(document)
-        rows = RelatedIndex(related_db).related(
-            "memory", memory_id, limit=sys.maxsize, tenant=runtime.tenant
+        if not from_vault:
+            rows = RelatedIndex(related_db).related(
+                "memory", memory_id, limit=sys.maxsize, tenant=runtime.tenant
+            )
+            for row in rows:
+                for field in ("title", "path"):
+                    if not isinstance(row.get(field), str | None):
+                        raise TypeError("related row field is not text")
+            found = visible_related_rows(repository, rows, runtime.visible)
+            return json.dumps(
+                {"memory_id": memory_id, "related": found[: max(0, limit)]},
+                ensure_ascii=False,
+                indent=2,
+            )
+        found = collect_related_from_vault(
+            related_db,
+            repository,
+            memory_id,
+            limit,
+            tenant=runtime.tenant,
+            visible=runtime.visible,
         )
-        for row in rows:
-            for field in ("title", "path"):
-                if not isinstance(row.get(field), str | None):
-                    raise TypeError("related row field is not text")
-        found = visible_related_rows(repository, rows, runtime.visible)
         return json.dumps(
-            {"memory_id": memory_id, "related": found[: max(0, limit)]},
+            {"memory_id": memory_id, "related": found},
             ensure_ascii=False,
             indent=2,
+            allow_nan=False,
         )
     except NotFoundError:
         fail(f"Memory not found: {memory_id}")
