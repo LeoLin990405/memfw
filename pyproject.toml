@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 license-files = ["LICENSE", "NOTICE", "licenses/gitleaks-LICENSE"]
-dependencies = ["pydantic>=2.8", "PyYAML>=6.0", "typer>=0.12", "zstandard>=0.23", "filelock>=3.15", "jieba>=0.42.1"]
+dependencies = ["pydantic>=2.8", "PyYAML>=6.0", "typer>=0.12", "zstandard>=0.23", "filelock>=4.3.0", "jieba>=0.42.1"]
 
 [project.optional-dependencies]
 dev = [
