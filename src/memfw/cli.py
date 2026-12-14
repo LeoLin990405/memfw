@@ -2603,6 +2603,8 @@ def delete(
     dry_run: Annotated[bool, typer.Option("--dry-run/--apply")] = False,
 ) -> None:
     """Hard delete content and retain a hash-only tombstone event."""
+    from .storage.transactions import VaultUnreadableError
+
     try:
         repository = _repo(root)
         repository.tombstone_check_enabled()
@@ -2624,6 +2626,9 @@ def delete(
             typer.echo(f"Deleted {memory_id}; rollback is unavailable")
     except ConfigFlagError as exc:
         _fail_config_error(exc)
+    except VaultUnreadableError:
+        typer.echo("error: vault_unreadable", err=True)
+        raise typer.Exit(2) from None
     except MemfwError as exc:
         raise typer.BadParameter(str(exc)) from exc
 
