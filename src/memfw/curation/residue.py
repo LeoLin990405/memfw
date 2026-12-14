@@ -107,6 +107,8 @@ from urllib.parse import quote
 
 import yaml
 
+from .. import edges
+from ..core import local_data
 from ..core.models import EventKind
 from ..core.repository import Repository
 from ..corroboration import legacy_path as corroboration_legacy_path
@@ -182,6 +184,7 @@ REMEDIES: Final = {
     "corroboration": "memfw corroboration rebuild",
     "corroboration_legacy": "delete corroboration.sqlite3 at the vault root (no longer used)",
     "usage": "reset the usage projection (it holds signals only)",
+    "edges": "memfw graph rebuild",
     "entities": "rebuild the entity projection",
     "catalog": "memfw catalog build",
     "bm25s": "rebuild the bm25s projection",
@@ -668,6 +671,27 @@ def _strict_catalog(path: Path, memory_id: str, gone: bool, *, follow: bool = Fa
     return result
 
 
+def _strict_edges(path: Path, memory_id: str, state: str, *, repository: Repository) -> StoreCheck:
+    """Check one typed-edge projection through ``derived_read`` (fail closed)."""
+
+    present = derived_read.regular_file(path)
+    check = StoreCheck(store="edges", present=present)
+    if not present:
+        return check
+    derived_read.sqlite_check(path)
+    identity = local_data.vault_identity(repository)
+    outgoing, incoming = _read_stable(
+        path,
+        lambda connection: edges.count_memory_edges(connection, memory_id, identity=identity),
+    )
+    check.rows = {"outgoing": outgoing, "incoming": incoming}
+    if state in ("deleted", "absent"):
+        check.residue = outgoing > 0 or incoming > 0
+    elif state == "closed":
+        check.retained = outgoing > 0 or incoming > 0
+    return check
+
+
 def _strict_located(
     store: str,
     flag: Path | str | None,
@@ -1143,6 +1167,24 @@ def _cascade_checks(
             )
 
     checks.append(_strict_candidates(root, memory_id, gone))
+    try:
+        current = derived_read.attempt(
+            partial(edges.projection_path, root, home=home), location=True
+        )
+        plain = derived_read.attempt(
+            partial(derived.projection_paths, root, edges.KIND, home), location=True
+        )
+    except derived_read.Unverified as exc:
+        checks.append(_failed("edges", None, exc))
+    else:
+        for path in [current, *(current.with_name(p.name) for p in plain[1:])]:
+            checks.append(
+                _strict(
+                    "edges",
+                    None,
+                    partial(_strict_edges, path, memory_id, state, repository=repository),
+                )
+            )
     if worker_state is not None:
         checks.append(_strict_summaries(Path(worker_state), memory_id))
     if handoff_dir is not None:
