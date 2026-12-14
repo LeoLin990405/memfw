@@ -97,7 +97,9 @@ from urllib.parse import quote
 
 import yaml
 
+from .. import edges
 from ..core import local_data
+from ..core.repository import Repository
 from . import derived_read
 from .candidate_files import parse_candidate_bytes, validate_candidate_hash
 
@@ -879,18 +881,40 @@ def candidates_base(root: Path | str) -> Path:
     return derived_read.attempt(lambda: Path(root).expanduser().resolve()) / "_candidates"
 
 
+_OCR_LEDGER_NAME: Final = "ledger.jsonl"
+_TRASH_DIR_NAME: Final = "_trash"
+
+
+def _skip_candidate_dir(directory: Path, listing: list[os.DirEntry[str]] | None) -> bool:
+    """Skip ``_trash`` at any depth and directories directly holding ``ledger.jsonl``.
+
+    Relies solely on ``directory.name`` and ``os.scandir`` entry names so
+    ``ledger.jsonl`` is never opened or stated (regardless of entry type).
+    """
+
+    if directory.name == _TRASH_DIR_NAME:
+        return True
+    if listing is None:
+        return False
+    return any(entry.name == _OCR_LEDGER_NAME for entry in listing)
+
+
 def candidate_files(root: Path | str) -> Iterator[Path]:
     """Markdown and JSON files under ``_candidates/`` that may be memory candidates.
 
-    Skips ``forget/``, ``dream-rejections/`` and the settled-outcome
-    directories, and symlinked directories and files inside the tree (never
+    Skips ``forget/``, ``dream-rejections/``, the settled-outcome directories,
+    ``_trash/`` at any depth, any directory directly containing an entry named
+    ``ledger.jsonl``, and symlinked directories and files inside the tree (never
     followed, so nothing outside the vault is read). ``_candidates`` itself
     missing yields nothing; a symlink or a file in its place, or a directory
     that cannot be listed, raises :class:`derived_read.Unverified`.
     """
 
     yield from derived_read.walk_files(
-        candidates_base(root), keep=_candidate_name, skip_top=CANDIDATE_SKIP_DIRS
+        candidates_base(root),
+        keep=_candidate_name,
+        skip_top=CANDIDATE_SKIP_DIRS,
+        skip_dir=_skip_candidate_dir,
     )
 
 
@@ -1117,6 +1141,40 @@ def _purge_column(path: Path, table: str, memory_id: str) -> int:
     return int(removed)
 
 
+def _purge_edges(
+    vault: Path,
+    memory_id: str,
+    *,
+    config: Mapping[str, Any] | None = None,
+    home: Path | None = None,
+) -> int:
+    """Delete ``memory_id`` endpoint rows from the vault's typed-edge projections."""
+
+    removed = 0
+    unverified = False
+    identity: local_data.VaultIdentity | None = None
+    for plain in derived_read.attempt(
+        lambda: projection_paths(vault, edges.KIND, home), location=True
+    ):
+        try:
+            if not derived_read.regular_file(plain):
+                continue
+            current = derived_read.attempt(
+                lambda: edges.projection_path(vault, home=home), location=True
+            )
+            if identity is None:
+                identity = local_data.vault_identity(Repository(vault), config=config)
+            target = current.with_name(plain.name)
+            with closing(_connect_rw(target)) as connection:
+                removed += edges.delete_memory_edges(connection, memory_id, identity=identity)
+        except Exception:  # noqa: BLE001 - fail closed per file without touching others
+            unverified = True
+            continue
+    if unverified:
+        raise OSError("a typed-edge projection cannot be verified")
+    return removed
+
+
 def projection_paths(vault: Path | str, kind: str, home: Path | None = None) -> list[Path]:
     """The plain paths the vault's ``kind`` projection may have, one per :func:`vault_keys` key."""
 
@@ -1218,6 +1276,10 @@ _NAMING: Final = {
     "catalog": ("objects", "ref = ?"),
     "corroboration": ("mentions", "memory_id = ?"),
     "usage": ("used", "memory_id = ?"),
+    "edges": (
+        "edges",
+        "(source_kind = 'memory' AND source = ?) OR (target_kind = 'memory' AND target = ?)",
+    ),
 }
 
 
@@ -1259,6 +1321,7 @@ def _ro_count(path: Path, kind: str, memory_id: str) -> int:
 
     table, where = _NAMING[kind]
     value = f"mem:{memory_id}" if kind == "catalog" else memory_id
+    params: tuple[str, ...] = (value, value) if kind == "edges" else (value,)
     if not derived_read.regular_file(path):
         return 0
     derived_read.sqlite_check(path)
@@ -1266,7 +1329,7 @@ def _ro_count(path: Path, kind: str, memory_id: str) -> int:
     with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
         if table not in _tables(connection):
             return 0
-        row = connection.execute(f'SELECT COUNT(*) FROM "{table}" WHERE {where}', (value,))
+        row = connection.execute(f'SELECT COUNT(*) FROM "{table}" WHERE {where}', params)
         return int(row.fetchone()[0])
 
 
@@ -1363,7 +1426,7 @@ def other_key_stores(
         reason = _scan_reason(exc)
         return [
             OtherKeyStore(kind, None, None, False, reason)
-            for kind in ("corroboration", "usage", "bm25s", *REGISTRY_KINDS)
+            for kind in ("corroboration", "usage", "edges", "bm25s", *REGISTRY_KINDS)
         ]
     try:
         mine = _fold(canonical_path(root))
@@ -1391,7 +1454,7 @@ def other_key_stores(
         base = None
 
     if base is not None:
-        for kind in ("corroboration", "usage"):
+        for kind in ("corroboration", "usage", "edges"):
 
             def projections(kind: str = kind, base: Path = base) -> None:
                 for key, path, ok in _other_keys(base / kind, keys, files=True):
@@ -1850,6 +1913,7 @@ def cascade_delete(
     for kind, table in (("corroboration", "mentions"), ("usage", "used")):
         _step(report, kind, partial(_purge_projection, vault, kind, table, memory_id, home))
     _step(report, "candidates", partial(mark_candidates, vault, memory_id))
+    _step(report, "edges", partial(_purge_edges, vault, memory_id, config=config, home=home))
     # Stores left under another vault key by an earlier release (the vault
     # named in another letter case): claimed ones are cleaned, the others fail
     # their step so the delete does not read as complete.
