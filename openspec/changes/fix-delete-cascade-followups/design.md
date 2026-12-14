@@ -32,9 +32,9 @@ Without this change: (a) deleted memory IDs, tenants, and privacy levels linger 
 
 ### 3.1 Typed-edge cascade (`_step("edges", ...)` in `cascade.py` + append-only helpers in `edges.py`)
 - **Chosen**: Add `_step("edges", ...)` in `cascade_delete` after `candidates` and before the `other_key` scan. Append `verify_projection`, `count_memory_edges`, and `delete_memory_edges` to `src/memfw/edges.py` (strictly append-only; `collect_edges`, `rebuild`, and `query` untouched).
-  - Resolve candidate paths via `cascade.projection_paths(vault, edges.KIND, home)` (`vault_keys` canonical + literal spelling) and validate outside-vault / non-symlink via `edges.projection_path`.
+  - Resolve candidate paths via `cascade.projection_paths(vault, EDGES_KIND, home)` (`vault_keys` canonical + literal spelling) and validate outside-vault / non-symlink via `local_data.projection_file(vault, EDGES_KIND, home=home)` (in `residue.py`, via `edges.KIND` / `edges.projection_path`).
   - All filesystem checks go through `derived_read` (`regular_file`, `sqlite_check`, `attempt(..., location=True)`). Missing files (`ENOENT`/`ENOTDIR`) are no-ops.
-  - Open RW only after `regular_file` & `sqlite_check`; verify schema (`meta` and `edges` tables and required columns), `schema_version == SCHEMA_VERSION`, and `vault_identity(Repository(vault), config=config).mismatch(meta) is None` via `edges.verify_projection`. On mismatch or SQLite error, do not modify the file and fail the step (`_step` records `"edges"`).
+  - Open RW only after `regular_file` & `sqlite_check`; verify schema (`meta` and `edges` tables and required columns), `schema_version == SCHEMA_VERSION`, and `vault_identity(_VaultIdentityHost(vault), config=config).mismatch(meta) is None` via `cascade._delete_edges_rows` (keeping `L2-kernel-parts` free of upward imports into `edges` or `Repository`; `residue.py` calls `edges.count_memory_edges` / `edges.verify_projection` with `Repository`). On mismatch or SQLite error, do not modify the file and fail the step (`_step` records `"edges"`).
   - Delete rows matching `(source_kind = 'memory' AND source = ?) OR (target_kind = 'memory' AND target = ?)` with `PRAGMA secure_delete=ON` in a single transaction, only committing when at least one row matches (so a projection with zero matching rows is byte-unchanged). Do not `VACUUM`, and do not rewrite `meta.version` (see Deviation Q7).
   - `other_key` handling matches `usage`: `other_key_stores` scans `<cache root>/edges/<key>.sqlite3` for keys outside `vault_keys(root)`. Any other-key store listing `memory_id` (outgoing or incoming `memory` endpoint) or unreadable is left untouched (`claimed=False`), fails `"edges"` in `cascade_delete`, and is reported by `forget residue` with `origin: "other_key"`.
   - `memfw recover` already replays `cascade_delete` (`transactions.py:389`), requiring no change to `transactions.py`.
@@ -67,7 +67,7 @@ Without this change: (a) deleted memory IDs, tenants, and privacy levels linger 
 
 ## 4. Data Flow and State
 
-- **Cascade write path**: `Repository.delete` commits DELETE event → `cascade_delete` checks `cascade_enabled` → `candidates` (`candidate_files` → `walk_files` with `_skip_candidate_dir`) → `edges` (`projection_paths` → `derived_read` checks → `_connect_rw` → `edges.delete_memory_edges`) → `other_key_stores` (includes `edges`, read-only count via `_ro_count`).
+- **Cascade write path**: `Repository.delete` commits DELETE event → `cascade_delete` checks `cascade_enabled` → `candidates` (`candidate_files` → `walk_files` with `_skip_candidate_dir`) → `edges` (`projection_paths` → `derived_read` checks → `_connect_rw` → `cascade._delete_edges_rows`) → `other_key_stores` (includes `edges`, read-only count via `_ro_count`).
 - **Residue read path**: `projection_residue` → `_cascade_checks` → `edges` (`projection_paths` → `derived_read.regular_file` & `sqlite_check` → `_read_stable` (`immutable=1` or temp copy with `-wal`/`-journal`) → `edges.count_memory_edges`) and `candidates` (`cascade.candidate_files`).
 - **State**: `<cache root>/edges/<vault key>.sqlite3` (`meta` and `edges` tables); `<vault>/_candidates/**`. No new config keys, registry entries, or files created.
 
@@ -75,7 +75,7 @@ Without this change: (a) deleted memory IDs, tenants, and privacy levels linger 
 
 | Failure | Discovery | Behavior / Recovery |
 |---|---|---|
-| Projection `0000` / dir `0000` / symlink / non-SQLite / schema or `vault_identity` mismatch | `derived_read` + `edges._verify_projection` | File bytes untouched; `delete` exits 0 with 1 warning line naming `edges`; `forget residue` exits 1 with `error: "unverified"` + `reason` (`permission_denied` / `os_error` / `parse_error`); user fixes permissions or runs `memfw graph rebuild` |
+| Projection `0000` / dir `0000` / symlink / non-SQLite / schema or `vault_identity` mismatch | `derived_read` + `edges.verify_projection` / `cascade._delete_edges_rows` | File bytes untouched; `delete` exits 0 with 1 warning line naming `edges`; `forget residue` exits 1 with `error: "unverified"` + `reason` (`permission_denied` / `os_error` / `parse_error`); user fixes permissions or runs `memfw graph rebuild` |
 | Process killed after DELETE commit before `edges` step completes | `cascade._STEP_HOOK` / crash | `memfw recover -r <vault>` replays `cascade_delete` and cleans `edges`; second `recover` is a no-op |
 | Concurrent `memfw graph rebuild` writes stale edges after `delete` | `forget residue` checks `edges` | `forget residue` detects `rows.outgoing` / `rows.incoming` > 0 and reports `edges` residue with remedy `memfw graph rebuild` |
 | Unlistable `_candidates/ocr/` (`0000`) | `derived_read.entries` raises `Unverified` | `delete` warns `(candidates)` without touching files; `forget residue` reports `candidates` `unreadable >= 1` |
