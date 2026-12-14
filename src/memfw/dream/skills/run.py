@@ -189,12 +189,22 @@ def _safe(text: str) -> bool:
     return not has_secret(text) and not any(marker in text for marker in _HOME_PATH)
 
 
+def _stamp_privacy(text: str, privacy: str) -> str:
+    """Write the fixed privacy line after masking, so a term cannot rename it."""
+
+    if not text.startswith("---\n"):
+        return f"---\nprivacy: {privacy}\n---\n\n{text}"
+    return text.replace("---\n", f"---\nprivacy: {privacy}\n", 1)
+
+
 def build(
     procedure: Procedure,
     options: SkillOptions,
     drafter: Any,
     created_at: str,
     private: PrivateTerms | None = None,
+    *,
+    inherit_privacy: bool = False,
 ) -> SkillCandidate | None:
     """One candidate, or None when its text cannot be made safe.
 
@@ -231,7 +241,13 @@ def build(
         draft.steps = [{**step, "text": private.mask(step["text"])} for step in draft.steps]
     candidate_id = procedure.candidate_id
     confidence = procedure.confidence(options.min_sessions)
-    skill_md = private.mask(render_skill(candidate_id, draft, procedure, confidence))
+    # Episodes carry no privacy field. With the switch on there is no traceable
+    # source level, so the draft fails closed to local-private.
+    privacy = "local-private" if inherit_privacy else None
+    rendered = render_skill(candidate_id, draft, procedure, confidence, privacy=None)
+    skill_md = private.mask(rendered) if private else rendered
+    if privacy is not None:
+        skill_md = _stamp_privacy(skill_md, privacy)
     evidence = {
         "candidate_id": candidate_id,
         "procedure_key": procedure.procedure_key,
@@ -261,8 +277,10 @@ def build(
         "drafter_notes": list(draft.notes),
         "created_at": created_at,
     }
-    evidence = private.mask_all(evidence)
-    record = private.mask_all(record)
+    evidence = private.mask_all(evidence) if private else evidence
+    record = private.mask_all(record) if private else record
+    if privacy is not None:
+        record["privacy"] = privacy
     blob = skill_md + json.dumps(evidence) + json.dumps(record)
     if not _safe(blob):
         return None
@@ -423,9 +441,7 @@ def _check_skill_write_gate(
     stage_on_quarantine: bool | None = None,
 ) -> tuple[bool, str, bool]:
     hook = (
-        write_gate_hook
-        if write_gate_hook is not None
-        else resolve_default_write_gate_hook(vault)
+        write_gate_hook if write_gate_hook is not None else resolve_default_write_gate_hook(vault)
     )
     if hook is not None and hook.mode != "off":
         do_stage = (hook.mode == "enforce") if stage_on_quarantine is None else stage_on_quarantine
@@ -554,7 +570,11 @@ def run_skills(
     repository = Repository(root)
     if not repository.config_path.exists():
         raise ValueError(f"not a memfw vault: {root}")
+    from memfw.core.content_tombstone import tombstone_check_enabled
+
     config = repository.read_config()
+    repository.privacy_missing_unified()
+    tombstone_check_enabled(repository.root)
     private = PrivateTerms.from_config(config, repository.root)
     drafter = load_drafter(options.drafter)
     created_at = now.isoformat().replace("+00:00", "Z")
@@ -593,7 +613,14 @@ def run_skills(
         candidates: list[SkillCandidate] = []
         unsafe = 0
         for procedure in procedures:
-            candidate = build(procedure, options, drafter, created_at, private)
+            candidate = build(
+                procedure,
+                options,
+                drafter,
+                created_at,
+                private,
+                inherit_privacy=repository.privacy_missing_unified(),
+            )
             if candidate is None:
                 unsafe += 1
                 continue
@@ -637,11 +664,7 @@ def run_skills(
                                     write_gate_hook=effective_hook,
                                 )
                                 if q_blocked:
-                                    if (
-                                        q_ref
-                                        and q_ref != "quarantined"
-                                        and not idempotent_reuse
-                                    ):
+                                    if q_ref and q_ref != "quarantined" and not idempotent_reuse:
                                         newly_quarantined.append(q_ref)
                                     candidate.status = "quarantined"
                                     candidate.path = q_ref
@@ -659,9 +682,7 @@ def run_skills(
                     else:
                         candidate.path = (SKILLS_DIR / staged_id).as_posix()
                 completed = not (
-                    effective_hook is not None
-                    and effective_hook.mode == "enforce"
-                    and errors > 0
+                    effective_hook is not None and effective_hook.mode == "enforce" and errors > 0
                 )
             finally:
                 if not completed:

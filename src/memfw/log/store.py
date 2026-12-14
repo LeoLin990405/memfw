@@ -1080,6 +1080,9 @@ _SUMMARY_DETAIL_KEYS = frozenset(
         "before_config_hash",
         "after_config_hash",
         "target_snapshot_hash_mode",
+        # DELETE tombstone truth. The write gate also reads compacted summaries,
+        # so dropping this key would let the same body be added again.
+        "content_hash",
     }
 )
 

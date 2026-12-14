@@ -157,6 +157,13 @@ def stage_remember(
     )
     suggestion_rows = [item.as_dict() for item in suggestions]
     related_ids = list(related) if related else [item.memory_id for item in suggestions]
+    from memfw.core.content_tombstone import TombstoneUnreadable, is_tombstoned
+
+    try:
+        tombstoned = is_tombstoned(root, text)
+    except TombstoneUnreadable as exc:
+        raise ValueError("tombstone_unreadable") from exc
+    tombstone_extra: dict[str, Any] | None = {"tombstoned": True} if tombstoned else None
     if gate_outcome is not None and hook.mode == "enforce" and gate_outcome.quarantined:
         request = WriteRequest(
             entry_path="remember",
@@ -168,6 +175,7 @@ def stage_remember(
             tenant=tenant,
             proposal_id=first_proposal_id,
             source_session=stable_session or None,
+            extra=tombstone_extra or {},
         )
         if isinstance(hook, MetaWriteGateHook):
             stage_res = stage_write(
@@ -201,6 +209,7 @@ def stage_remember(
     for attempt in range(5):
         proposal_id = first_proposal_id if attempt == 0 else f"mcp-{uuid.uuid4().hex}"
         filename = f"{stamp}-{_slug(title)}-{proposal_id}.md"
+        extra = tombstone_extra
         document = candidate_document(
             title=title,
             text=text,
@@ -210,6 +219,7 @@ def stage_remember(
             related=list(related_ids),
             suggestions=suggestion_rows,
             privacy=privacy,
+            extra=extra,
         )
         try:
             publish_candidate(root, filename, document)

@@ -40,6 +40,7 @@ search returns (``SegmentResolution``).
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import math
 import re
@@ -456,10 +457,13 @@ class Coordinator:
         if not self._registry.reserve(key, limit, self.fanout_limit):
             return None
         slot = _Slot()
+        # The request thread binds the privacy switch. Provider workers must
+        # see it; a fresh thread does not inherit context on Python 3.14.
+        context = contextvars.copy_context()
 
         def run() -> None:
             try:
-                slot.value = call()
+                slot.value = context.run(call)
             except BaseException as exc:  # noqa: BLE001 - reported as degraded
                 slot.error = exc
             finally:
