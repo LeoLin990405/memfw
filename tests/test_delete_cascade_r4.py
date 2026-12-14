@@ -39,6 +39,7 @@ from memfw.index import MemoryIndex
 from memfw.related import RelatedIndex
 from memfw.storage import cascade
 from memfw.usage import projection_path as usage_path
+from tests._case_fs import skip_or_fail_case_insensitive
 
 runner = CliRunner()
 
@@ -710,7 +711,9 @@ def _case_insensitive(directory: Path) -> bool:
 
 def _case_vault(tmp_path: Path, *, switch_off: bool) -> Repository:
     if not _case_insensitive(tmp_path):
-        pytest.skip("the file system is case-sensitive: one spelling per directory")
+        skip_or_fail_case_insensitive(
+            "the file system is case-sensitive: one spelling per directory"
+        )
     repository = Repository(tmp_path / "MemVault")
     repository.init()
     extra = "legacy_privacy_default: public\n"

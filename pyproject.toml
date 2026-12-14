@@ -103,10 +103,14 @@ target-version = "py311"
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.per-file-ignores]
-# Frozen, MANIFEST-pinned independent acceptance suites: the suite authors own
-# their style, so lint findings there are waived instead of editing them
-# (0.8.2 release audit I-2).
-"tests/acceptance/**" = ["F811", "E501", "I001", "B010", "F401", "UP035", "UP037"]
+# Frozen, MANIFEST-pinned acceptance suites: the suite authors own their style,
+# so only the violations measured on each existing suite are waived here; new
+# acceptance suites are checked with the full rule set (0.8.2 release audit I-2,
+# r2 m-2).
+"tests/acceptance/add-native-hooks/**" = ["E501"]
+"tests/acceptance/conv_truncation/**" = ["E501", "F811", "I001"]
+"tests/acceptance/delete_cascade/**" = ["E501", "F401", "I001"]
+"tests/acceptance/fix-cjk-short-term-scoring/**" = ["B010", "F401", "I001", "UP035", "UP037"]
 
 [tool.mypy]
 python_version = "3.11"
