@@ -278,16 +278,16 @@ def test_usage_errors(argv: list[str], tmp_path: Path) -> None:
     assert "usage error" in err
 
 
-def test_default_timeout_is_one_hour() -> None:
-    """A loaded py3.14 run took 1892.94 s, over the old 1800 s default (N1)."""
+def test_default_timeout_is_two_hours() -> None:
+    """Loaded runs took 2766 s (py3.14) / 2399 s (py3.11) vs 3600 s (M-2)."""
 
-    assert rm.DEFAULT_TIMEOUT == 3600.0
-    assert rm._parser().parse_args([]).timeout == 3600.0
+    assert rm.DEFAULT_TIMEOUT == 7200.0
+    assert rm._parser().parse_args([]).timeout == 7200.0
 
 
 @pytest.mark.parametrize(
     ("extra", "expected"),
-    [([], 3600.0), (["--timeout", "7200"], 7200.0), (["--timeout", "0.5"], 0.5)],
+    [([], 7200.0), (["--timeout", "3600"], 3600.0), (["--timeout", "0.5"], 0.5)],
 )
 def test_timeout_reaches_run_suite(
     extra: list[str], expected: float, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -678,11 +678,18 @@ _HIDING_FILES = {
 
 def test_hiding_paths_turn_red(tmp_path: Path) -> None:
     suite = _suite(tmp_path / "suite", _HIDING_FILES)
+    try:
+        expected_suite = suite.resolve().relative_to(rm.REPO).as_posix()
+    except ValueError:
+        expected_suite = "<external>"
     code, out, _err = _main(["--suite", str(suite), "--quiet"])
     assert code == 1
     assert _MARK not in out
+    assert str(suite) not in out
     report = json.loads(out)
-    kinds = {row["id"].split("::")[-1]: row["kind"] for row in report["new_failures"]}
+    kinds = {
+        row["id"].split("::")[-1].rsplit("/", 1)[-1]: row["kind"] for row in report["new_failures"]
+    }
     assert kinds["test_setup_assert_gap"] == "xfail_outside_call"
     assert kinds["test_teardown_error_masked"] == "xfail_outside_call"
     assert kinds["test_imperative_xfail_in_gap"] == "xfail_not_assertion"
@@ -693,7 +700,7 @@ def test_hiding_paths_turn_red(tmp_path: Path) -> None:
     assert report["channels"]["R1"]["known_gaps"] == 0
     assert report["channels"]["R4"]["status"] == "all_skipped"
     assert {"id": "R4", "problem": "all_skipped"} in report["contract_errors"]
-    assert report["suite"] == "<external>"
+    assert report["suite"] == expected_suite
 
 
 def test_rerun_that_hides_a_failure_is_red(tmp_path: Path) -> None:

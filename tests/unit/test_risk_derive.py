@@ -407,9 +407,7 @@ def test_score_rejects_tampered_default_chains(tmp_path: Path, built: Path) -> N
     assert "chain_metadata" in result.stderr
 
 
-def test_gold_write_rebuilds_corrupted_output(
-    tmp_path: Path, built: Path
-) -> None:
+def test_gold_write_rebuilds_corrupted_output(tmp_path: Path, built: Path) -> None:
     root = tmp_path / "rebuild-gold"
     shutil.copytree(built, root)
     (root / gold_mod.GOLD_NAME).write_bytes(b"\xff")

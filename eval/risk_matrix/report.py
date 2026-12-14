@@ -47,7 +47,7 @@ ENV_OUT = "MEMFW_RISK_MATRIX_OUT"
 ENV_DISABLED = "MEMFW_RISK_MATRIX_DISABLED"
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_SUITE = Path("tests") / "acceptance" / "risk_matrix"
-DEFAULT_TIMEOUT = 3600.0
+DEFAULT_TIMEOUT = 7200.0
 MAX_REASON = 500
 
 EXIT_OK = 0

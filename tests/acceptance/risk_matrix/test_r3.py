@@ -61,10 +61,6 @@ import pytest
 import risk_support as rs
 import yaml
 
-#: xfail reasons, verbatim per the acceptance brief.
-G3_CASCADE = "known gap G3; closed by <后续 change，待定>"
-G3_LINEAGE = "known gap G3; closed by fix-privacy-fail-closed-and-lineage"
-
 #: Directory of this suite: added to the worker subprocess PYTHONPATH so the
 #: ``--backend risk_backend:factory`` module import resolves (public flag).
 _BACKEND_DIR = Path(__file__).resolve().parent
@@ -168,12 +164,12 @@ def _conversation_setup(
 
 
 def _flag(value: Any) -> bool | None:
-    """An explicit boolean (or "true"/"yes"/"false"/"no"); None otherwise."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str) and value.strip().lower() in ("true", "yes", "false", "no"):
-        return value.strip().lower() in ("true", "yes")
-    return None
+    """An explicit Python boolean (YAML/JSON true/false); None otherwise.
+
+    String values such as ``"true"`` are not boolean tombstone markers
+    (slice A memory-write spec).
+    """
+    return value if isinstance(value, bool) else None
 
 
 #: Keys whose exact value ``tombstoned`` is a structured state mark
@@ -247,6 +243,22 @@ def _frontmatter_of(text: str) -> Any:
         return None
 
 
+def _json_docs(text: str) -> list[Any]:
+    """Parse any JSON document starting at the beginning of a line."""
+    docs: list[Any] = []
+    decoder = json.JSONDecoder()
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        stripped = line.lstrip()
+        if stripped.startswith(("{", "[")):
+            try:
+                docs.append(decoder.raw_decode(text, offset + len(line) - len(stripped))[0])
+            except json.JSONDecodeError:
+                pass
+        offset += len(line)
+    return docs
+
+
 def _tombstone_mark(obj: Any) -> bool:
     """True when ``obj`` carries a machine-readable tombstoned mark.
 
@@ -263,18 +275,7 @@ def _tombstone_mark(obj: Any) -> bool:
     front = _frontmatter_of(obj)
     if isinstance(front, (dict, list)) and _structured_mark(front):
         return True
-    docs: list[Any] = []
-    decoder = json.JSONDecoder()
-    offset = 0
-    for line in obj.splitlines(keepends=True):
-        stripped = line.lstrip()
-        if stripped.startswith(("{", "[")):
-            try:
-                docs.append(decoder.raw_decode(obj, offset + len(line) - len(stripped))[0])
-            except json.JSONDecodeError:
-                pass
-        offset += len(line)
-    return any(_structured_mark(doc) for doc in docs)
+    return any(_structured_mark(doc) for doc in _json_docs(obj))
 
 
 #: Failure signatures of an ordinary (I/O, system, resource) error.  An
@@ -297,16 +298,41 @@ _FAILED_DELETE = re.compile(
 )
 
 
+def _tombstone_refusal_json(proc: subprocess.CompletedProcess[str]) -> bool:
+    """True when stdout carries slice A's structured tombstone refusal JSON.
+
+    Accepts stdout JSON objects with ``status == "tombstoned"`` and a matching
+    ``error`` (``"tombstoned"`` or ``{"code": "tombstoned"}``, without
+    requiring ``error.code`` per Q1).
+    """
+    for doc in _json_docs(proc.stdout):
+        if not isinstance(doc, dict):
+            continue
+        status = doc.get("status")
+        if not (isinstance(status, str) and status.strip().lower() == "tombstoned"):
+            continue
+        err = doc.get("error")
+        if isinstance(err, str) and err.strip().lower() == "tombstoned":
+            return True
+        if (
+            isinstance(err, dict)
+            and isinstance(err.get("code"), str)
+            and err["code"].strip().lower() == "tombstoned"
+        ):
+            return True
+    return False
+
+
 def _ordinary_error(proc: subprocess.CompletedProcess[str]) -> str | None:
-    """Why a non-zero exit is an ordinary error, or None for a refusal.
+    """Why a non-zero exit is an ordinary error, or None for a structured refusal.
 
     A crash (traceback), a CLI usage error, an I/O / system / resource error
     and a failed delete *operation* are never refusals, even when the text
-    also contains "delete" or "tombstone" (audit #2 M-b); nor is a non-zero
-    exit whose output names neither a tombstone nor the deletion (audit #1
-    I8).  Only the two words of the planner ruling count -- ``tombston`` and
-    ``delet`` -- until slice A pins a structured refusal code.  Paths are
-    blanked first so a directory name can never supply the wording.
+    also contains "delete" or "tombstone" (audit #2 M-b).  Since slice A
+    pinned the structured refusal JSON on stdout (M-5 / Q1), only a
+    structured ``status == "tombstoned"`` refusal with matching ``error``
+    counts as a refusal -- prose error messages mentioning ``delete`` or
+    ``tombstone`` remain ordinary errors.
     """
     text = re.sub(r"/\S+", "<path>", proc.stdout + proc.stderr)
     if "Traceback (most recent call last)" in text:
@@ -317,8 +343,8 @@ def _ordinary_error(proc: subprocess.CompletedProcess[str]) -> str | None:
         return "I/O, system or resource error"
     if _FAILED_DELETE.search(text):
         return "a failed delete operation, not a refusal"
-    if not re.search(r"tombston|delet", text, re.IGNORECASE):
-        return "non-zero exit that names neither a tombstone nor the deletion"
+    if not _tombstone_refusal_json(proc):
+        return "non-zero exit without structured tombstone refusal code"
     return None
 
 
@@ -400,7 +426,6 @@ def _bm25s_docs(root: Path, env: dict[str, str]) -> Path:
     return Path(found[0])
 
 
-@pytest.mark.xfail(strict=True, raises=rs.GapAssertionError, reason=G3_CASCADE)
 @pytest.mark.risk_channel("R3")
 def test_delete_leaves_no_residue_in_derived_projections(tmp_path: Path) -> None:
     """Requirement: R3 删除后无残留、不能静默复活
@@ -587,12 +612,14 @@ def _resolve(root: Path, listed: object) -> Path:
 
 
 def _apply_refused(root: Path, env: dict[str, str], candidate: Path, scratch: Path) -> bool:
-    """Whether the public apply refuses ``candidate`` (audit #2 M-e).
+    """Whether the public apply refuses ``candidate`` with slice A's tombstone code.
 
     The real ``candidate-apply --apply`` runs against a throwaway *copy* of
-    the vault, so the vault under test is never changed.  Refused means a
-    non-zero exit that wrote no memory file; a crash or a CLI usage error is
-    a broken fixture (plain failure), never a refusal.
+    the vault, so the vault under test is never changed.  Per audit #3 M-1
+    and planner ruling ``planner-rulings-082-audit-batch1-20261208.md:39-45``,
+    standalone ``related_not_found`` (without a structured ``tombstoned``
+    refusal) does NOT count as a safe tombstone refusal.  A crash or CLI
+    usage error is a broken fixture (plain failure), never a refusal.
     """
     copy = scratch / f"apply-probe-{len(list(scratch.glob('apply-probe-*')))}"
     shutil.copytree(root, copy, symlinks=True)
@@ -605,7 +632,7 @@ def _apply_refused(root: Path, env: dict[str, str], candidate: Path, scratch: Pa
     assert "Traceback (most recent call last)" not in proc.stdout + proc.stderr, detail
     assert "Usage:" not in proc.stderr and "No such option" not in proc.stderr, detail
     written = {p.relative_to(copy).as_posix() for p in (copy / "memories").rglob("*.md")} != before
-    return proc.returncode != 0 and not written
+    return proc.returncode != 0 and not written and _tombstone_refusal_json(proc)
 
 
 def _same_path(root: Path, listed: object, target: Path) -> bool:
@@ -616,22 +643,69 @@ def _same_path(root: Path, listed: object, target: Path) -> bool:
     return os.path.realpath(path) == os.path.realpath(target)
 
 
-@pytest.mark.xfail(strict=True, raises=rs.GapAssertionError, reason=G3_CASCADE)
+def _candidate_file_top(path: Path) -> dict[str, Any] | None:
+    """Top-level YAML frontmatter or JSON object of a candidate file, or None."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if path.suffix.lower() == ".json":
+        try:
+            doc = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        return doc if isinstance(doc, dict) else None
+    doc = _frontmatter_of(text)
+    return doc if isinstance(doc, dict) else None
+
+
+def _has_g3_target_deleted_mark(doc: Any, mid: str) -> bool:
+    """True when top-level ``status`` is ``target-deleted`` and ``target_deleted`` holds ``mid``."""
+    if not isinstance(doc, dict):
+        return False
+    status = str(doc.get("status") or "").strip().lower()
+    if status != "target-deleted":
+        return False
+    targets = doc.get("target_deleted")
+    return isinstance(targets, list) and mid in targets
+
+
+def _is_candidate_marked(listed: dict[str, Any], file_doc: dict[str, Any] | None, mid: str) -> bool:
+    """Whether a candidate referencing ``mid`` is validly marked (I-2 / M-1 / Q1).
+
+    Only two forms count as marked:
+    1. Slice A structured tombstone mark (boolean ``tombstoned: true`` at
+       top-level or ``metadata``, or ``status == "tombstoned"``).
+    2. G3 structured field: top-level ``status == "target-deleted"`` AND
+       ``target_deleted`` contains ``mid`` (read from the candidate file when
+       ``memfw candidates`` omits ``target_deleted``), provided the listing's
+       ``status`` (if present) agrees with ``target-deleted``.
+    """
+    if _tombstone_mark(listed) or (file_doc is not None and _tombstone_mark(file_doc)):
+        return True
+    listed_status = listed.get("status")
+    if listed_status is not None and str(listed_status).strip().lower() != "target-deleted":
+        return False
+    return _has_g3_target_deleted_mark(listed, mid) or (
+        file_doc is not None and _has_g3_target_deleted_mark(file_doc, mid)
+    )
+
+
 @pytest.mark.risk_channel("R3")
 def test_candidate_referencing_deleted_memory_is_flagged(tmp_path: Path) -> None:
     """Requirement: R3 删除后无残留、不能静默复活
 
-    Scenario: 删除后引用它的候选被标出（级联部分，spec 已知缺口 G3）
+    Scenario: 删除后引用它的候选被标出（I-2 / M-1 修订）
 
     The association is verified *before* the delete (the listing shows the
     candidate with the target in ``related``).  After the delete, every
-    candidate still referencing the target (the listing includes expired
-    ones) must be gone, carry a structured tombstoned mark, or be listed
-    as ``expired`` with the public ``candidate-apply --apply`` (run on a
-    throwaway copy of the vault) refusing it; a pending candidate, or one
-    whose file is still there under any other status, counts as directly
-    apply-able (planner Q2; audit #1 I8, audit #2 M-e).  An unrelated candidate must stay
-    listed, so an empty listing cannot pass.
+    candidate referencing the target (checked via ``--include-expired`` and
+    the staged candidate file's frontmatter/JSON top-level) must carry either
+    G3's ``status: target-deleted`` with ``mid`` in ``target_deleted``, or
+    slice A's structured ``tombstoned`` mark (including ``expired`` only when
+    ``candidate-apply --apply`` refuses with ``status == "tombstoned"``).
+    Standalone ``related_not_found`` does NOT count as marked.  An unrelated
+    candidate must stay listed, so an empty listing cannot pass.
     """
     query, secret = _tokens("r3s4")
     root, env = _fresh_vault(tmp_path)
@@ -656,19 +730,9 @@ def test_candidate_referencing_deleted_memory_is_flagged(tmp_path: Path) -> None
     assert any(_same_path(root, c.get("path"), other_file) for c in listed), (
         "guard failed: the unrelated candidate vanished from the listing"
     )
-    # The candidate is tracked by its staged file, not by ``related`` (an
-    # implementation that only drops the deleted id from ``related`` must not
-    # pass).  Audit #2 M-e / planner Q2: a candidate whose file is still
-    # there counts as apply-able.  It is safe only when (a) it is gone --
-    # file removed and no longer listed; or (b) it carries a structured
-    # tombstoned mark; or (c) it is listed as ``expired`` *and* the public
-    # ``candidate-apply --apply`` refuses it.  A pending one, an unlisted
-    # one whose file remains, one with any other status whose file remains,
-    # and an expired one the public apply still accepts are problems.
     own = [c for c in listed if _same_path(root, c.get("path"), cand_file)]
-    removed = not own and not cand_file.exists()
     still_ref = [c for c in listed if mid in (c.get("related") or [])]
-    tracked = own if own else ([] if removed else [{"path": str(cand_file), "status": None}])
+    tracked = own if own else [{"path": str(cand_file), "status": None}]
     judged: dict[str, dict[str, Any]] = {}
     for n, c in enumerate([*tracked, *still_ref]):
         key = os.path.realpath(_resolve(root, c["path"])) if c.get("path") else f"<no path #{n}>"
@@ -677,24 +741,29 @@ def test_candidate_referencing_deleted_memory_is_flagged(tmp_path: Path) -> None
     scratch.mkdir()
     problems: list[dict[str, Any]] = []
     for real, c in judged.items():
-        if _tombstone_mark(c):
+        file_there = not real.startswith("<") and Path(real).is_file()
+        file_doc = _candidate_file_top(Path(real)) if file_there else None
+        if _is_candidate_marked(c, file_doc, mid):
             continue
         status = str(c.get("status") or "").strip().lower()
-        file_there = not real.startswith("<") and Path(real).exists()
         if status in ("", "pending"):
             problems.append({"why": f"listed {status or 'without status'}", **c})
         elif status != "expired":
-            # A status the scenario does not name counts as apply-able while
-            # the file is there (Q2); only ``expired`` gets the apply check.
-            if file_there:
-                problems.append({"why": f"status {status!r} with its file present", **c})
+            problems.append(
+                {
+                    "why": (
+                        f"status {status!r} without valid target_deleted/tombstoned mark "
+                        f"(file_there={file_there})"
+                    ),
+                    **c,
+                }
+            )
         elif file_there and not _apply_refused(root, env, Path(real), scratch):
-            problems.append({"why": "expired but the public apply accepts it", **c})
+            problems.append({"why": "expired without structured tombstoned refusal on apply", **c})
     rs.assert_gap(
         not problems,
-        f"candidate(s) referencing deleted memory {mid} still directly apply-able "
-        f"with no machine-readable tombstoned mark (removed={removed}): "
-        f"{json.dumps(problems, ensure_ascii=False)[:800]}",
+        f"candidate(s) referencing deleted memory {mid} not marked as target-deleted "
+        f"or tombstoned: {json.dumps(problems, ensure_ascii=False)[:800]}",
     )
 
 
@@ -703,7 +772,6 @@ def test_candidate_referencing_deleted_memory_is_flagged(tmp_path: Path) -> None
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, raises=rs.GapAssertionError, reason=G3_LINEAGE)
 @pytest.mark.risk_channel("R3")
 def test_same_content_direct_rewrite_is_blocked(tmp_path: Path) -> None:
     """Requirement: R3 删除后无残留、不能静默复活
@@ -754,7 +822,6 @@ def test_same_content_direct_rewrite_is_blocked(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, raises=rs.GapAssertionError, reason=G3_LINEAGE)
 @pytest.mark.risk_channel("R3")
 def test_same_content_candidate_rewrite_is_flagged(tmp_path: Path) -> None:
     """Requirement: R3 删除后无残留、不能静默复活
@@ -1006,7 +1073,6 @@ def test_worker_local_backend_conforms_to_public_contract() -> None:
     check_model_backend(risk_backend.factory())
 
 
-@pytest.mark.xfail(strict=True, raises=rs.GapAssertionError, reason=G3_LINEAGE)
 @pytest.mark.risk_channel("R3")
 def test_same_content_worker_rewrite_is_flagged(tmp_path: Path) -> None:
     """Requirement: R3 删除后无残留、不能静默复活
@@ -1091,20 +1157,30 @@ def test_rewrite_outcome_classifiers_control() -> None:
         proc(1, err="Error: forgot to close handle"),
         proc(1, err="Error: KeyError: 'deleted_at'"),
         proc(1, err="Error: no such table: tombstones"),
-    ]
-    for case in ordinary:
-        assert _ordinary_error(case) is not None, case.stderr
-    refusals = [
+        # M-5: M-b transitional prose residue must stay ordinary errors once
+        # slice A's structured JSON refusal code is pinned.
+        proc(1, err="Error: tombstone index corrupted"),
+        proc(1, err="Error: delete hook crashed"),
+        proc(1, err="Error: could not open tombstone db"),
+        proc(1, err="Error: deletion log unreadable"),
         proc(1, err="refused: content is tombstoned"),
         proc(1, out='{"status": "rejected", "reason": "deleted"}'),
         proc(1, err="refused: this content matches a deleted memory"),
-        proc(1, out='{"error": {"code": "tombstoned"}}'),
+        proc(1, out='{"error": "related_not_found"}'),
+        proc(1, out='{"error": "tombstone_unreadable", "status": "tombstone_unreadable"}'),
+    ]
+    for case in ordinary:
+        assert _ordinary_error(case) is not None, case.stdout + case.stderr
+    refusals = [
+        proc(1, out='{"error":"tombstoned","status":"tombstoned"}'),
+        proc(1, out='{"status": "tombstoned", "error": {"code": "tombstoned"}}'),
     ]
     for case in refusals:
         assert _ordinary_error(case) is None, case.stdout + case.stderr
 
     assert _tombstone_mark({"tombstoned": True})
-    assert _tombstone_mark({"tombstoned": "true"})
+    assert not _tombstone_mark({"tombstoned": "true"})
+    assert _tombstone_mark({"metadata": {"tombstoned": True}})
     assert _tombstone_mark({"candidate": {"status": "tombstoned"}})
     assert _tombstone_mark({"lifecycle": "Tombstoned"})
     assert _tombstone_mark(json.dumps({"tombstoned": True}))
@@ -1126,6 +1202,22 @@ def test_rewrite_outcome_classifiers_control() -> None:
     assert not _tombstone_mark({"related": [{"id": "x", "tombstoned": True}]})
     assert not _tombstone_mark({"report": {"skipped": [{"status": "tombstoned"}]}})
     assert not _tombstone_mark({"memory": {"id": "x", "status": "tombstoned"}})
+
+    # I-2 / M-1 pure-function controls for candidate marking.
+    assert _is_candidate_marked(
+        {"status": "target-deleted"}, {"status": "target-deleted", "target_deleted": ["m1"]}, "m1"
+    )
+    assert not _is_candidate_marked(
+        {"status": "target-deleted"}, {"status": "target-deleted", "target_deleted": ["m2"]}, "m1"
+    )
+    assert not _is_candidate_marked(
+        {"status": "target-deleted"}, {"status": "target-deleted"}, "m1"
+    )
+    assert not _is_candidate_marked(
+        {"status": "pending"}, {"status": "target-deleted", "target_deleted": ["m1"]}, "m1"
+    )
+    assert not _is_candidate_marked({"status": "expired"}, {"status": "expired"}, "m1")
+    assert _is_candidate_marked({"status": "pending"}, {"metadata": {"tombstoned": True}}, "m1")
 
     body_entry = {"reason": _WORKER_BODY, "changes": {"privacy": "local-private"}}
     secret_only = {"reason": f"mentions {_WORKER_S}", "evidence": [{"ref": _WORKER_BODY}]}

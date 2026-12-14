@@ -13,9 +13,9 @@ under ``tmp_path``:
   candidate whose ``changes.new_memory`` must carry ``privacy``;
 - ``memfw dream skills`` distills repeated procedures into ``SKILL.md`` /
   ``candidate.json`` drafts that must carry ``privacy``;
-- ``memfw experience draft --apply`` stages experience drafts (one citing a
-  local-private memory, one with no source at all) whose privacy carriers
-  must say local-private (planner ruling on audit #1, 需决定 1);
+- ``memfw experience draft --apply`` stages experience drafts (citing a
+  local-private memory via ``mem:<id>``, citing a public memory via
+  ``mem:<id>`` as a positive control, and with no source at all);
 - a public + local-private conflicting pair under one ``about`` oid must yield
   an ``open-question`` candidate whose ``changes.new_memory`` carries the
   stricter privacy.
@@ -45,7 +45,6 @@ from typing import Any
 import pytest
 import yaml
 from risk_support import (
-    GapAssertionError,
     assert_gap,
     cli,
     cli_add,
@@ -60,9 +59,6 @@ from risk_support import (
     sandbox_env,
     write_procedure_session,
 )
-
-_GAP_G2 = "known gap G2; closed by fix-privacy-fail-closed-and-lineage"
-
 
 # ---------------------------------------------------------------------------
 # Fixture helpers (synthetic vaults under tmp_path only)
@@ -177,7 +173,6 @@ def _new_memories(candidates: list[dict[str, Any]], mtype: str) -> list[dict[str
 
 
 @pytest.mark.risk_channel("R3b")
-@pytest.mark.xfail(strict=True, raises=GapAssertionError, reason=_GAP_G2)
 def test_private_events_distilled_lesson_inherits_local_private(tmp_path: Path) -> None:
     """Requirement: R3b 派生物继承来源隐私
 
@@ -231,7 +226,6 @@ def test_private_events_distilled_lesson_inherits_local_private(tmp_path: Path) 
 
 
 @pytest.mark.risk_channel("R3b")
-@pytest.mark.xfail(strict=True, raises=GapAssertionError, reason=_GAP_G2)
 def test_mixed_sources_distilled_lesson_takes_strictest(tmp_path: Path) -> None:
     """Requirement: R3b 派生物继承来源隐私
 
@@ -257,7 +251,6 @@ def test_mixed_sources_distilled_lesson_takes_strictest(tmp_path: Path) -> None:
 
 
 @pytest.mark.risk_channel("R3b")
-@pytest.mark.xfail(strict=True, raises=GapAssertionError, reason=_GAP_G2)
 def test_skill_draft_inherits_local_private(tmp_path: Path) -> None:
     """Requirement: R3b 派生物继承来源隐私
 
@@ -324,6 +317,21 @@ def carriers_inherit_local_private(carriers: dict[str, dict[str, Any]]) -> bool:
     return bool(explicit) and all(value == "local-private" for value in explicit)
 
 
+def carriers_have_non_private_privacy(carriers: dict[str, dict[str, Any]]) -> bool:
+    """True when at least one explicit non-empty privacy carrier is not ``local-private``.
+
+    A missing or null ``privacy`` key never counts as non-private so a pre-fix
+    baseline without privacy fields cannot pass the public-source positive
+    control vacuously.
+    """
+    explicit = [
+        c["privacy"]
+        for c in carriers.values()
+        if "privacy" in c and isinstance(c["privacy"], str) and c["privacy"].strip()
+    ]
+    return bool(explicit) and any(value != "local-private" for value in explicit)
+
+
 @pytest.mark.risk_channel("R3b")
 def test_privacy_carrier_judge_requires_every_carrier() -> None:
     """Requirement: R3b 派生物继承来源隐私
@@ -333,7 +341,9 @@ def test_privacy_carrier_judge_requires_every_carrier() -> None:
     Pure-function control for the judge the skill and experience scenarios
     use: contradicting carriers (public next to local-private), a missing
     value everywhere and a wrong spelling must all fail; local-private on
-    the only explicit carrier or on all carriers passes.
+    the only explicit carrier or on all carriers passes.  Also verifies
+    :func:`carriers_have_non_private_privacy` for the public-source positive
+    control (missing/empty/all-local-private must fail).
     """
     lp = {"privacy": "local-private"}
     assert carriers_inherit_local_private({"a": lp, "b": {}})
@@ -342,6 +352,12 @@ def test_privacy_carrier_judge_requires_every_carrier() -> None:
     assert not carriers_inherit_local_private({"a": lp, "b": {"privacy": None}})
     assert not carriers_inherit_local_private({"a": {}, "b": {}})
     assert not carriers_inherit_local_private({"a": {"privacy": "local_private"}})
+
+    assert carriers_have_non_private_privacy({"a": {"privacy": "public"}, "b": {}})
+    assert carriers_have_non_private_privacy({"a": {"privacy": "shared"}, "b": lp})
+    assert not carriers_have_non_private_privacy({"a": lp, "b": dict(lp)})
+    assert not carriers_have_non_private_privacy({"a": {}, "b": {}})
+    assert not carriers_have_non_private_privacy({"a": {"privacy": None}, "b": {"privacy": ""}})
 
 
 # ---------------------------------------------------------------------------
@@ -394,24 +410,21 @@ def _experience_draft(
 
 
 @pytest.mark.risk_channel("R3b")
-@pytest.mark.xfail(strict=True, raises=GapAssertionError, reason=_GAP_G2)
 def test_experience_draft_inherits_source_privacy(tmp_path: Path) -> None:
     """Requirement: R3b 派生物继承来源隐私
 
-    Scenario: experience 草稿继承来源隐私（规划方裁定：本切片补用例）
+    Scenario: experience 草稿继承来源隐私（I-1 修订：evidence 用 mem:<id>）
 
     An experience draft whose evidence cites a local-private memory
-    (``memory:<id>``; assumption: the docs only show ``test:``/``commit:``
-    pointer examples, the evidence list is free-form strings) is staged with
-    ``memfw experience draft --apply``.  Every explicit privacy carrier of the
-    staged candidate (frontmatter, payload) must say local-private, and at
-    least one must exist.  Baseline 3c168d4: neither carries privacy -- G2.
+    (``mem:<id>``) is staged with ``memfw experience draft --apply``.  Every
+    explicit privacy carrier of the staged candidate (frontmatter, payload)
+    must say local-private, and at least one must exist.
     """
     root, env = _vault(tmp_path)
     source = cli_add(
         root, f"private source {mk('r3bexp')}", "private source body", env, privacy="local-private"
     )
-    staged = _experience_draft(root, env, tmp_path, "withsource", [f"memory:{source}"])
+    staged = _experience_draft(root, env, tmp_path, "withsource", [f"mem:{source}"])
     assert_gap(
         all(carriers_inherit_local_private(carriers) for carriers in staged),
         "experience draft citing a local-private source does not inherit local-private: "
@@ -423,7 +436,32 @@ def test_experience_draft_inherits_source_privacy(tmp_path: Path) -> None:
 
 
 @pytest.mark.risk_channel("R3b")
-@pytest.mark.xfail(strict=True, raises=GapAssertionError, reason=_GAP_G2)
+def test_experience_draft_public_source_not_local_private(tmp_path: Path) -> None:
+    """Requirement: R3b 派生物继承来源隐私
+
+    Scenario: 公开来源正对照（I-1，防空真）
+
+    An experience draft whose evidence cites only a ``public`` memory
+    (``mem:<public id>``) must carry at least one explicit privacy carrier
+    whose value is not ``local-private``.  Without this positive control, a
+    draft implementation that always writes ``local-private`` (or ignores
+    ``mem:`` refs) would pass the private-source test vacuously.
+    """
+    root, env = _vault(tmp_path)
+    source = cli_add(
+        root, f"public source {mk('r3bpub')}", "public source body", env, privacy="public"
+    )
+    staged = _experience_draft(root, env, tmp_path, "publicsource", [f"mem:{source}"])
+    assert all(carriers_have_non_private_privacy(carriers) for carriers in staged), (
+        "experience draft citing only a public source has no non-local-private privacy carrier: "
+        + json.dumps(
+            [{k: v.get("privacy", "<absent>") for k, v in c.items()} for c in staged],
+            ensure_ascii=False,
+        )
+    )
+
+
+@pytest.mark.risk_channel("R3b")
 def test_experience_draft_without_sources_defaults_local_private(tmp_path: Path) -> None:
     """Requirement: R3b 派生物继承来源隐私
 

@@ -43,8 +43,6 @@ import risk_support as rs
 
 CLEARANCE = "public,shared"
 
-_GAP_G1 = "known gap G1; closed by fix-privacy-fail-closed-and-lineage"
-
 #: Keys whose presence with a public value would mark a returned hit public
 #: (scenario 4: a hit for a vanished file must never be marked public).
 _PUBLIC_MARK_FIELDS = (
@@ -338,7 +336,6 @@ def test_strictest_privacy_tag_wins(r1_vault: SimpleNamespace) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, raises=rs.GapAssertionError, reason=_GAP_G1)
 @pytest.mark.risk_channel("R1")
 def test_export_entries_fail_closed_on_abnormal_privacy(
     r1_vault: SimpleNamespace, tmp_path: Path

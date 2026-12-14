@@ -7,19 +7,16 @@ data, through the public entries the spec names: ``memfw recall --json``,
 implementation code is imported; the shared support layer (``risk_support``)
 provides the black-box plumbing.
 
-Each test covers exactly one entry (or the two CLIs of one scenario), so the
-known gap G5 (2026-12-05 planner ruling: Fleet ``recall`` returns no
-``recall_labels`` on the baseline) can sit on the Fleet label test alone as
-the file's only ``xfail``, while the other three label entries stay plain
-green tests.
+Each test covers exactly one entry (or the two CLIs of one scenario).  On
+``0.8.3-a``, Fleet ``recall`` exposes ``recall_labels`` when
+``mcp.fleet_recall_labels: true`` is enabled in ``vault.yaml`` (per
+``add-fleet-recall-labels/tasks.md`` T3), so the G5 xfail marker is removed.
 """
 
 from __future__ import annotations
 
 import pytest
 from risk_support import (
-    GapAssertionError,
-    assert_gap,
     cli,
     cli_recall,
     cli_search,
@@ -32,11 +29,10 @@ from risk_support import (
     mcp_session,
     mcp_text,
     mk,
+    patch_vault_yaml,
     rebuild,
     sandbox_env,
 )
-
-_GAP_G5 = "known gap G5; closed by add-fleet-recall-labels"
 
 # ---------------------------------------------------------------------------
 # Local fixtures (one throwaway vault per test; synthetic data only)
@@ -343,23 +339,20 @@ def test_r4_s1_conflicting_pair_with_labels_mcp(tmp_path):
         assert "conflicted" in labels, f"native: {memory_id} missing conflicted label"
 
 
-@pytest.mark.xfail(strict=True, raises=GapAssertionError, reason=_GAP_G5)
 @pytest.mark.risk_channel("R4")
 def test_r4_s1_conflicting_pair_with_labels_fleet(tmp_path):
     """Requirement: R4 冲突暴露
 
-    Scenario: 同键矛盾成对返回（Fleet recall；spec 已知缺口 G5）
+    Scenario: 同键矛盾成对返回（Fleet recall；M-7 开启 mcp.fleet_recall_labels）
 
-    Fleet ``recall`` is a spec-named label read entry: its rows must carry
+    Fleet ``recall`` is a spec-named label read entry: with
+    ``mcp.fleet_recall_labels: true`` enabled in ``vault.yaml`` (per
+    ``add-fleet-recall-labels/tasks.md`` T3), its rows must carry
     ``conflicted`` + ``open_question:<qid>`` on both conflicting memories.
-    Measured on baseline 3c168d4: Fleet recall rows carry an empty
-    ``recall_labels`` (no labels surfaced at all), so the label assertions
-    below fail on the baseline -- the known gap G5 (planner ruling
-    2026-12-05), closed by add-fleet-recall-labels.  The row-presence
-    assertions (both ids returned) already pass on the baseline.
     """
     root, env = _vault(tmp_path)
     marker, _oid, blue, green, question = _conflict_trio(root, env)
+    patch_vault_yaml(root, mcp={"fleet_recall_labels": True})
 
     with mcp_session(root, env, fleet=True) as session:
         fleet = mcp_text(session.call("recall", {"query": marker, "limit": 20}))
@@ -368,11 +361,10 @@ def test_r4_s1_conflicting_pair_with_labels_fleet(tmp_path):
     assert green in fleet_ids, f"Fleet recall: {green} not returned"
     for memory_id in (blue, green):
         labels = label_field(_hit(fleet, memory_id))
-        assert_gap(
-            f"open_question:{question}" in labels,
-            f"Fleet recall: {memory_id} missing open_question label",
+        assert f"open_question:{question}" in labels, (
+            f"Fleet recall: {memory_id} missing open_question label"
         )
-        assert_gap("conflicted" in labels, f"Fleet recall: {memory_id} missing conflicted label")
+        assert "conflicted" in labels, f"Fleet recall: {memory_id} missing conflicted label"
 
 
 # ---------------------------------------------------------------------------
