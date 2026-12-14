@@ -50,7 +50,7 @@ def _cli(home: Path, *args: str, timeout: float = 120) -> subprocess.CompletedPr
     )
 
 
-def _setup_vault(tmp_path: Path, switch_literal: str | None) -> tuple[Repository, list[Path]]:
+def _setup_vault(tmp_path: Path, switch_literal: str | None) -> Repository:
     repo = Repository(tmp_path / "vault")
     repo.init()
     extra = "legacy_privacy_default: public\n"
@@ -63,13 +63,13 @@ def _setup_vault(tmp_path: Path, switch_literal: str | None) -> tuple[Repository
     repo.add("Ev", "ev body", memory_id="m-ev", privacy="public")
     repo.add("Keep", "keep body", memory_id="m-keep", privacy="public", related=["m-del"])
     MemoryIndex(repo.index_path).rebuild(repo)
-    return repo, []
+    return repo
 
 
 def _prepare(
     tmp_path: Path, home: Path, switch_literal: str | None, *, with_edges: bool = True
 ) -> tuple[Repository, Path | None, list[Path]]:
-    repo, _ = _setup_vault(tmp_path, switch_literal)
+    repo = _setup_vault(tmp_path, switch_literal)
     edge_db: Path | None = None
     if with_edges:
         res = _cli(home, "graph", "rebuild", "-r", str(repo.root))
@@ -162,7 +162,7 @@ def test_non_boolean_false_string_keeps_cascade_enabled(tmp_path: Path, home: Pa
 def test_default_state_without_edges_or_ocr_has_only_edges_placeholder(
     tmp_path: Path, home: Path
 ) -> None:
-    repo, _ = _setup_vault(tmp_path, None)
+    repo = _setup_vault(tmp_path, None)
     pending = repo.root / "_candidates" / "pending-1.md"
     pending.parent.mkdir(parents=True)
     pending.write_text("---\nstatus: pending\n---\n\nmem:m-del\n", encoding="utf-8")

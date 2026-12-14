@@ -333,6 +333,7 @@ def test_residue_never_rebuilt_live_and_closed_states(tmp_path: Path, home: Path
         ("not-sqlite", "parse_error"),
         ("wrong-identity", "parse_error"),
         ("wrong-schema", "parse_error"),
+        ("missing-columns", "parse_error"),
     ],
 )
 def test_edges_fail_closed_matrix_on_delete_and_residue(
@@ -372,11 +373,19 @@ def test_edges_fail_closed_matrix_on_delete_and_residue(
         shutil.copyfile(other_db, db)
         watched.append(db)
         before_hashes = {p: _sha256(p) for p in watched}
-    else:  # wrong-schema
+    elif mode == "wrong-schema":
         db.unlink()
         with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
             conn.execute("INSERT INTO meta VALUES ('schema_version', '1')")
+        watched.append(db)
+        before_hashes = {p: _sha256(p) for p in watched}
+    else:  # missing-columns
+        db.unlink()
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("INSERT INTO meta VALUES ('schema_version', '2')")
+            conn.execute("CREATE TABLE edges (relation TEXT, source TEXT, target TEXT)")
         watched.append(db)
         before_hashes = {p: _sha256(p) for p in watched}
 
@@ -538,3 +547,32 @@ def test_other_key_edges_projection_left_untouched_and_reported(tmp_path: Path, 
     assert other[0]["store"] == "edges"
     assert other[0]["residue"] is True
     assert other[0]["detail"] == f"vault key {old_key}"
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permissions enforced for a non-root user",
+)
+def test_other_key_unreadable_edges_projection_is_unverified(tmp_path: Path, home: Path) -> None:
+    repo = _setup_vault(tmp_path)
+    old_key = "c" * 24
+    other_db = home / ".local" / "share" / "memfw" / "edges" / f"{old_key}.sqlite3"
+    other_db.parent.mkdir(parents=True, exist_ok=True)
+    other_db.write_bytes(b"unreadable")
+    other_db.chmod(0)
+    try:
+        deleted = _cli(home, "delete", "m-del", "--apply", "-r", str(repo.root))
+        residue = _cli(home, "forget", "residue", "m-del", "-r", str(repo.root))
+    finally:
+        other_db.chmod(0o600)
+
+    assert deleted.returncode == 0
+    assert "edges" in deleted.stderr
+    assert residue.returncode == 1
+    assert "edges: permission_denied" in residue.stderr
+    report = json.loads(residue.stdout)
+    (other,) = [c for c in report["checks"] if c.get("origin") == cascade.OTHER_KEY_ORIGIN]
+    assert other["store"] == "edges"
+    assert other["error"] == "unverified"
+    assert other["reason"] == "permission_denied"
+    assert other["residue"] is True
