@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 from memfw.core import local_data
-from memfw.core.sqlite_snapshot import open_sqlite_snapshot
+from memfw.core.sqlite_snapshot import SqliteSnapshotTimeoutError, open_sqlite_snapshot
 from memfw.ports.refs import is_valid_evidence_ref
 from memfw.ports.working import (
     CUSTOM_TYPE_RULE,
@@ -1092,7 +1092,10 @@ class SqliteWorkingGraphStore:
                         use_snapshot = True
                 if use_snapshot:
                     conn, _info = open_sqlite_snapshot(
-                        Path(filename), dir_fd=dir_fd, expected_id=file_id
+                        Path(filename),
+                        dir_fd=dir_fd,
+                        expected_id=file_id,
+                        timeout=_connect_timeout(),
                     )
                     stack.enter_context(closing(conn))
                     self._verify_same_regular_file(
@@ -1104,6 +1107,8 @@ class SqliteWorkingGraphStore:
                     )
                     self._verify_meta_rows(conn)
                 yield conn
+            except SqliteSnapshotTimeoutError as exc:
+                raise WorkingTimeoutError() from exc
             except (sqlite3.Error, OSError) as exc:
                 raise WorkingStoreError("store_unavailable") from exc
 
