@@ -41,7 +41,7 @@ from .epistemic import (
     validate_proposed_open_question,
     validate_proposed_write,
 )
-from .errors import IntegrityError, MemfwError, NotFoundError
+from .errors import IntegrityError, MemfwError, NotFoundError, PendingTransactionError
 from .models import (
     CaptureState,
     Event,
@@ -693,7 +693,7 @@ class Repository(
             and not getattr(self._mutation_local, "depth", 0)
             and not self._recovering
         ):
-            raise IntegrityError("A pending transaction needs explicit `memfw recover`")
+            raise PendingTransactionError("A pending transaction needs explicit `memfw recover`")
 
     def _now(self) -> datetime:
         value = self.clock()

@@ -20,6 +20,7 @@ import re
 import sqlite3
 import stat
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -2485,6 +2486,7 @@ def _collect_visible_concept_latest(
     legacy_privacy: str,
     lifecycle: Lifecycle | None,
     now: datetime,
+    deadline: float | None = None,
 ) -> tuple[dict[str, tuple[datetime, str]], dict[str, _LiveMemory]]:
     """Map ``concept -> (newest_ts, newest_memory_id)`` over visible, active memories."""
 
@@ -2498,6 +2500,8 @@ def _collect_visible_concept_latest(
     except OSError:
         return {}, {}
     for entry in entries:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError
         try:
             if (
                 not entry.name.endswith(".md")
@@ -2635,6 +2639,11 @@ FLEET_RECALL_LABELS_KEY = "fleet_recall_labels"
 FLEET_RECALL_LABELS_DEFAULT = False
 #: Upper bound on the label step, inside the memory deadline when one is set.
 FLEET_RECALL_LABELS_BUDGET_SECONDS = 1.5
+#: Bounded caller grace wait after timeout for ``memory_labels`` / ``memory_metadata``.
+RECALL_WORKER_GRACE_SECONDS = 0.1
+_RECALL_GRACE_SOURCES = frozenset({"memory_labels", "memory_metadata"})
+#: ``vault.yaml`` ``runtime.recall.memory_metadata_deadline`` (repair exception: default on).
+MEMORY_METADATA_DEADLINE_KEY = "memory_metadata_deadline"
 
 
 def _fleet_recall_labels_enabled(vault_yaml: VaultYamlSnapshot | None) -> bool:
@@ -2651,6 +2660,26 @@ def _fleet_recall_labels_enabled(vault_yaml: VaultYamlSnapshot | None) -> bool:
     if FLEET_RECALL_LABELS_KEY not in mcp_map:
         return FLEET_RECALL_LABELS_DEFAULT
     return mcp_map[FLEET_RECALL_LABELS_KEY] is True
+
+
+def _memory_metadata_deadline_enabled(vault_yaml: VaultYamlSnapshot | None) -> bool:
+    """Whether ``memory_metadata`` enforces its recall deadline (repair exception).
+
+    Only YAML boolean ``false`` turns it off; missing keys, ``true``, any
+    non-boolean value, or unreadable snapshots keep it on without ``config_error``.
+    """
+
+    if vault_yaml is None or vault_yaml.error_code or not isinstance(vault_yaml.config, Mapping):
+        return True
+    runtime_map = vault_yaml.config.get("runtime")
+    if not isinstance(runtime_map, Mapping):
+        return True
+    recall_map = runtime_map.get("recall")
+    if not isinstance(recall_map, Mapping):
+        return True
+    if MEMORY_METADATA_DEADLINE_KEY not in recall_map:
+        return True
+    return recall_map[MEMORY_METADATA_DEADLINE_KEY] is not False
 
 
 def _projection_keep(
@@ -5690,6 +5719,7 @@ class FleetCompatEngine:
             error_status: Literal["error", "unavailable"] = "error",
             error_reason: str = "",
             deadline: float = math.inf,
+            grace_seconds: float = 0.0,
         ) -> tuple[SourceScope, Any]:
             if wiring_error is not None:
                 return SourceScope(source, "error", wiring_reason(wiring_error), 0, 0, 0), None
@@ -5710,6 +5740,15 @@ class FleetCompatEngine:
                 total_limit=total_cap,
             )
             status, value = pending.wait(cutoff)
+            if status == "timeout" and grace_seconds > 0.0 and source in _RECALL_GRACE_SOURCES:
+                grace = min(
+                    grace_seconds,
+                    max(0.0, recall_deadline + RECALL_WORKER_GRACE_SECONDS - time.monotonic()),
+                )
+                if grace > 0.0:
+                    done_event = threading.Event()
+                    pending.add_done_callback(done_event.set)
+                    done_event.wait(grace)
             elapsed = int((time.monotonic() - began) * 1000)
             if status == "ok":
                 return SourceScope(source, "ok", "", 0, elapsed, 0), value
@@ -6425,6 +6464,16 @@ class FleetCompatEngine:
         # Stale concept tagging (visible non-retired memories only)
         has_memory_hits = any(r.get("source") == "memory" for r in final_results)
         if has_memory_hits:
+            metadata_deadline_on = _memory_metadata_deadline_enabled(vault_yaml)
+            metadata_deadline = min(
+                memory_deadline,
+                started_mono + limits.timeout_for("memory_metadata", math.inf),
+            )
+            worker_metadata_deadline = (
+                metadata_deadline
+                if metadata_deadline_on and math.isfinite(metadata_deadline)
+                else None
+            )
             concept_scope, latest = run_source(
                 "memory_metadata",
                 functools.partial(
@@ -6436,8 +6485,10 @@ class FleetCompatEngine:
                     legacy_privacy=legacy_privacy,
                     lifecycle=lifecycle,
                     now=now,
+                    deadline=worker_metadata_deadline,
                 ),
-                deadline=memory_deadline,
+                deadline=metadata_deadline,
+                grace_seconds=RECALL_WORKER_GRACE_SECONDS if metadata_deadline_on else 0.0,
             )
             if latest is None:
                 scope_rows.append(concept_scope)
@@ -6504,8 +6555,10 @@ class FleetCompatEngine:
                     # step as ``source_error:memory_labels`` instead of
                     # silently dropping that file's labels.
                     raise_pending=True,
+                    max_bytes=_MAX_MEMORY_FILE_BYTES,
                 ),
                 deadline=labels_deadline,
+                grace_seconds=RECALL_WORKER_GRACE_SECONDS,
             )
             if found_labels is None:
                 scope_rows.append(labels_scope)
