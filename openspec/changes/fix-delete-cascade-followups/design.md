@@ -97,7 +97,7 @@ Without this change: (a) deleted memory IDs, tenants, and privacy levels linger 
 
 ## 8. D0 Ruling & Deviations (偏离节)
 
-- **D0 Facts Location**: `/Users/leo/conductor-wt/inbox/reports/agy-g3f-d0-20261211.md` §1 (and final report §1).
+- **D0 Facts Location**: `inbox/reports/agy-g3f-d0-20261211.md` §1 (and final report §1).
 - **D0 Counts**: `m-del` outgoing: `3` rows / `m-del` incoming (`memory` kind): `0` in (a), `2` (`related` + `evidence`) + `1` (`superseded_by`) in (b)/(c); `graph rebuild` after delete: `0` memory-endpoint rows regenerated (`related` and `superseded_by` dropped; `evidence` degraded to `external`).
 - **Ruling**: **Implement full `edges` cascade + `edges` residue + M-9 skip rule** (NOT downgraded; waived/ruled by Leo on 2026-12-13).
 - **Deviations from draft (`inbox/openspec-draft/changes/fix-delete-cascade-followups/`)**:

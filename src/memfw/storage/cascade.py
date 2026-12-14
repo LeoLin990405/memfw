@@ -97,9 +97,8 @@ from urllib.parse import quote
 
 import yaml
 
-from .. import edges
 from ..core import local_data
-from ..core.repository import Repository
+from ..core.vault_yaml import read_vault_yaml
 from . import derived_read
 from .candidate_files import parse_candidate_bytes, validate_candidate_hash
 
@@ -1141,6 +1140,67 @@ def _purge_column(path: Path, table: str, memory_id: str) -> int:
     return int(removed)
 
 
+#: Typed-edge projection (K3) cache kind and schema metadata.
+EDGES_KIND: Final = "edges"
+EDGES_SCHEMA_VERSION: Final = "2"
+_EDGES_META_REQUIRED: Final = frozenset({"key", "value"})
+_EDGES_COLUMNS_REQUIRED: Final = frozenset(
+    {"relation", "source", "target", "source_kind", "target_kind"}
+)
+
+
+class _VaultIdentityHost:
+    """Minimal ``local_data.VaultHost`` for checking ``edges`` meta without upward imports."""
+
+    def __init__(self, vault: Path) -> None:
+        self.root = vault.expanduser().resolve()
+        self.config_path = self.root / "vault.yaml"
+        self.events_path = self.root / "events.jsonl"
+        self.log_catalog_path = self.root / ".log" / "catalog.json"
+
+    def read_config(self) -> dict[str, Any]:
+        return read_vault_yaml(self.root).checked_config() or {}
+
+    def events(self) -> list[Any]:
+        raise ValueError("cannot verify typed-edge projection genesis without catalog/events")
+
+
+def _delete_edges_rows(
+    connection: sqlite3.Connection, memory_id: str, identity: local_data.VaultIdentity
+) -> int:
+    tables = _tables(connection)
+    if not {"meta", "edges"} <= tables:
+        raise ValueError("edge projection is missing required tables")
+    if not (
+        _has_columns(connection, "meta", set(_EDGES_META_REQUIRED))
+        and _has_columns(connection, "edges", set(_EDGES_COLUMNS_REQUIRED))
+    ):
+        raise ValueError("edge projection schema is invalid")
+    meta = {str(row[0]): str(row[1]) for row in connection.execute("SELECT key, value FROM meta")}
+    if meta.get("schema_version") != EDGES_SCHEMA_VERSION:
+        raise ValueError("edge projection has another schema version")
+    reason = identity.mismatch(meta)
+    if reason is not None:
+        raise ValueError(reason)
+    present = connection.execute(
+        "SELECT 1 FROM edges WHERE (source_kind = 'memory' AND source = ?) "
+        "OR (target_kind = 'memory' AND target = ?) LIMIT 1",
+        (memory_id, memory_id),
+    ).fetchone()
+    if present is None:
+        return 0
+    connection.execute("PRAGMA secure_delete=ON")
+    cursor = connection.execute(
+        "DELETE FROM edges WHERE (source_kind = 'memory' AND source = ?) "
+        "OR (target_kind = 'memory' AND target = ?)",
+        (memory_id, memory_id),
+    )
+    removed = int(cursor.rowcount)
+    if removed:
+        connection.commit()
+    return removed
+
+
 def _purge_edges(
     vault: Path,
     memory_id: str,
@@ -1154,19 +1214,19 @@ def _purge_edges(
     unverified = False
     identity: local_data.VaultIdentity | None = None
     for plain in derived_read.attempt(
-        lambda: projection_paths(vault, edges.KIND, home), location=True
+        lambda: projection_paths(vault, EDGES_KIND, home), location=True
     ):
         try:
             if not derived_read.regular_file(plain):
                 continue
             current = derived_read.attempt(
-                lambda: edges.projection_path(vault, home=home), location=True
+                lambda: local_data.projection_file(vault, EDGES_KIND, home=home), location=True
             )
             if identity is None:
-                identity = local_data.vault_identity(Repository(vault), config=config)
+                identity = local_data.vault_identity(_VaultIdentityHost(vault), config=config)
             target = current.with_name(plain.name)
             with closing(_connect_rw(target)) as connection:
-                removed += edges.delete_memory_edges(connection, memory_id, identity=identity)
+                removed += _delete_edges_rows(connection, memory_id, identity)
         except Exception:  # noqa: BLE001 - fail closed per file without touching others
             unverified = True
             continue
