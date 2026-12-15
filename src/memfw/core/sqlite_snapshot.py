@@ -23,7 +23,12 @@ import struct
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+
+# ``typing`` is only needed by type checkers. The anchored snapshot runs this
+# file in a ``-I -B -S`` child for every read, so it must not import it.
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
 
 _WAL_MAGIC = (0x377F0682, 0x377F0683)
 _WAL_VERSION = 3007000

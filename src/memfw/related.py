@@ -1046,7 +1046,14 @@ def iter_related_batches(
         raise
     except RelatedProjectionError:
         raise
-    except (sqlite3.Error, OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+    except (
+        sqlite3.Error,
+        OSError,
+        json.JSONDecodeError,
+        TypeError,
+        ValueError,
+        RecursionError,  # evidence JSON nested too deeply to decode
+    ) as exc:
         raise RelatedProjectionError from exc
     finally:
         if connection is not None:

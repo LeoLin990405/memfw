@@ -6054,6 +6054,13 @@ class FleetCompatEngine:
                 memory_hits_list: list[dict[str, Any]] = []
                 progress_events: list[dict[str, Any]] = []
                 rejected = admission_rejections.copy()
+                # A hit whose live file is gone (or refused by the strict parse)
+                # is counted by its recovered privacy only while the switch is
+                # on; ``false`` restores the v0.8.2 ``other``, as Fleet
+                # ``memory_search`` gates the same branch.
+                missing_unified = vault_yaml is None or config_flag(
+                    vault_yaml.config, "privacy", "missing_default_unified", default=True
+                )
 
                 for hit in cand_hits:
                     if time.monotonic() >= memory_deadline:
@@ -6067,6 +6074,9 @@ class FleetCompatEngine:
                             expected_id=hit.memory_id,
                         )
                     except FileNotFoundError:
+                        if not missing_unified:
+                            rejected[hit.memory_id] = "other"
+                            continue
                         level = _disappeared_privacy_level(
                             resolved_root, hit.memory_id, legacy_privacy
                         )

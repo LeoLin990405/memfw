@@ -885,10 +885,13 @@ _TRASH_DIR_NAME: Final = "_trash"
 
 
 def _skip_candidate_dir(directory: Path, listing: list[os.DirEntry[str]] | None) -> bool:
-    """Skip ``_trash`` at any depth and directories directly holding ``ledger.jsonl``.
+    """Skip ``_trash`` at any depth and subdirectories directly holding ``ledger.jsonl``.
 
     Relies solely on ``directory.name`` and ``os.scandir`` entry names so
     ``ledger.jsonl`` is never opened or stated (regardless of entry type).
+    Only directories below ``_candidates/`` are asked: the scan root itself is
+    always scanned (``derived_read.walk_files``), even when it holds
+    ``ledger.jsonl``.
     """
 
     if directory.name == _TRASH_DIR_NAME:
@@ -902,8 +905,9 @@ def candidate_files(root: Path | str) -> Iterator[Path]:
     """Markdown and JSON files under ``_candidates/`` that may be memory candidates.
 
     Skips ``forget/``, ``dream-rejections/``, the settled-outcome directories,
-    ``_trash/`` at any depth, any directory directly containing an entry named
-    ``ledger.jsonl``, and symlinked directories and files inside the tree (never
+    ``_trash/`` at any depth, any subdirectory directly containing an entry
+    named ``ledger.jsonl`` (``_candidates/`` itself is scanned even when it
+    holds one), and symlinked directories and files inside the tree (never
     followed, so nothing outside the vault is read). ``_candidates`` itself
     missing yields nothing; a symlink or a file in its place, or a directory
     that cannot be listed, raises :class:`derived_read.Unverified`.
