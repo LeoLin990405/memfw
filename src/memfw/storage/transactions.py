@@ -24,10 +24,14 @@ _LOG = logging.getLogger(__name__)
 
 
 class VaultUnreadableError(OSError):
-    """Raised when a vault file outside ``concepts/`` cannot be read."""
+    """Raised when a vault file outside ``concepts/`` cannot be read.
 
-    def __init__(self) -> None:
-        super().__init__("vault_unreadable")
+    ``message`` exists so pickle and copy (``type(e)(*e.args)``) can rebuild it;
+    callers raise it without arguments.
+    """
+
+    def __init__(self, message: str = "vault_unreadable") -> None:
+        super().__init__(message)
 
 
 P = ParamSpec("P")
