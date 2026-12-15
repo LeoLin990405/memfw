@@ -261,6 +261,7 @@ def _add(repository: Repository, spec: dict[str, Any]) -> None:
         limitations=spec.get("limitations"),
         source="fleet-import",
         provenance="imported",
+        privacy=spec.get("privacy", "public"),
     )
 
 

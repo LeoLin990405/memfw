@@ -116,7 +116,8 @@ def test_candidate_apply_rejects_blank_or_non_string_proposal_id(
     payload = json.loads(result.stdout)
     assert payload["error"] == error
     if error == "missing_proposal_id":
-        assert "/stage" in payload["message"] and payload["title"]
+        assert "/stage" in payload["message"]
+        assert "title" not in payload and "body" not in payload
     assert len(vault.list()) == before
 
 

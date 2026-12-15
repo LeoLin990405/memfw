@@ -15,6 +15,132 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
+## [0.8.3] — 2026-12-05
+
+### Fixed
+
+- An absent privacy key or YAML null is read as the vault's legacy default
+  (`local-private` unless configured otherwise) on CLI search, CLI recall,
+  MCP search, and Fleet search, explore, and recall. An empty string, a
+  whitespace-only value, or a non-string (number, list, bool, mapping) is
+  `local-private` even when that default is `public`. A Fleet hit whose file
+  disappeared after indexing is withheld from a remote clearance when its
+  last history or index frontmatter is not admitted (missing copies count as
+  `local-private`). An admitted public or shared copy still returns, labeled
+  no wider than that level, including a transient `source_error`. Fleet
+  recall workers see the same switch as the request. Set
+  `privacy.missing_default_unified: false` to restore the previous reading.
+- Dream lessons, skill drafts, and experience drafts take the strictest privacy
+  of their sources. An applied experience candidate stores that value at the
+  frontmatter top level; the dry-run JSON keeps it on `document` beside
+  `title` and `tags`. Evidence tokens are `mem:<id>`. With no traceable source
+  they are `local-private`. `memfw
+  handoff --format json` reports that level and, under `MEMFW_MCP_CLEARANCE`,
+  omits memories the clearance cannot read, including a body `build_pack` has
+  already cut to the turn or goal limit. A withheld body shorter than eight
+  characters cannot be scrubbed, so the pack is `local-private`. The same
+  switch turns this off.
+- Deleting a memory records a normalized content hash. `memfw add --apply` and
+  `memfw candidate-apply --apply` refuse that text. Remember, dream, and OKF
+  import still stage a candidate, marked with a real boolean `tombstoned:
+  true` on the candidate file's frontmatter when the body matches.
+  The conversation worker marks only a claim that already passed verify-first,
+  and that mark is the same frontmatter boolean. A refusal is JSON
+  `{"error":"tombstoned","status":"tombstoned"}`; an unreadable tombstone
+  state uses `tombstone_unreadable` in those two fields and stores nothing.
+  `candidate-apply --override-tombstone` admits it and writes a
+  `tombstone_override` event. The hash survives log compaction. Set
+  `write.tombstone_check: false` to skip the check: a `tombstoned: true`
+  candidate is applied, and old sidecars are not read. `memfw okf export`,
+  `memfw project obsidian`, and `memfw projection export` (`--skip-privacy
+  local-private`, or an off-host export) treat an empty, whitespace-only, or
+  non-string privacy value as `local-private` under the privacy switch. A
+  missing key does the same unless the vault legacy default says otherwise.
+  The QMD=1 default projection export withholds an empty, whitespace,
+  missing, non-string, or unknown privacy body even when that legacy default
+  is public. QMD=0 with no `--skip-privacy` writes a malformed value the same
+  way as explicit `local-private`. A missing key follows the legacy default.
+  An unknown string such as `confidential` is still withheld. `--skip-privacy
+  local-private` also withholds that unknown string. `--skip-privacy unknown`
+  withholds only unknown strings. `memfw search` (FTS) under a full local
+  clearance returns a malformed privacy row, because that row is
+  `local-private`. Handoff resolves `mem:<id>` in every stored turn, not only
+  the last 600. A disappeared file whose newest history object is missing is
+  withheld instead of falling back to an older copy. A candidate-apply
+  refusal omits `suggestions[].title` when that memory is gone. In that
+  filtering mode, and for `--skip-privacy` or off-host,
+  `export-failures.jsonl` stores counts by reason and not per-item ids.
+  A resolve filter whose clearance names `public`, `shared`, or
+  `local-private` uses that missing-key level, so it does not keep a body
+  the export withheld. A clearance of only `none` stays on the catalogue
+  verdict. A clearance that also says `none` expands it to `public` and
+  `shared` before that check, so `{none, local-private}` keeps a missing
+  key whose legacy default is public or shared. Off-host still drops a
+  stamped `local-private`. The strings `none` and `null` stay catalogue
+  spellings of public.
+  `memfw privacy
+  audit` prints how many memories a remote clearance would lose under the new
+  reading. Malformed values are included in that count.
+
+### Upgrade notes
+
+- Run `memfw privacy audit` before upgrading. It is read-only and prints counts
+  only. Historically untagged memories disappear from remote views (CLI search,
+  recall, MCP, and Fleet) because a missing privacy field is now
+  `local-private`. Explicit `public` memories stay visible. The two switches
+  are independent. Only a real boolean `false` turns a switch off.
+  - `privacy.missing_default_unified: false` restores the previous remote
+    *read* behavior and nothing else. Leave `write.tombstone_check` on unless
+    you mean to stop recording deletes.
+  - `write.tombstone_check: false` stops tombstone checks. A delete performed
+    while it is off is never recorded, and turning the switch back on does
+    not block that text. Do not turn it off to recover the old remote reads.
+  - A candidate file may still contain a deleted body. `candidate-apply`
+    judges the body again; the stored flag is not the only check.
+- With `privacy.missing_default_unified` on, an OKF v0.2 package writes a
+  malformed privacy value (empty, whitespace-only, or non-string) as the
+  literal `local-private`. The switch off keeps the baseline bytes.
+- Derived lessons, skills, experience drafts, and handoff JSON gain a privacy
+  field. Open questions keep their existing stricter-of-the-two rule. A deleted
+  memory's normalized text cannot be added again until
+  `memfw candidate-apply --override-tombstone`, which records the override and
+  not the body. A delete performed while `write.tombstone_check` is false is
+  not recorded, and turning the switch back on does not block that text.
+  `memfw update --body`, `memfw supersede`, restoring a file by hand, and a
+  candidate that already contains a deleted body are not covered. CLI `memfw
+  memory-related` still ignores clearance (known gap G6). If
+  `MEMFW_CATALOG_DB` points at a file that exists but is not a usable catalog
+  database, `memfw delete --apply` can record the DELETE and then leave a
+  pending transaction. That case is a separate change. The strings `none`
+  and `null` remain explicit public spellings. The read-only HTTP service is
+  unchanged.
+
+### Added
+
+- `python -m eval.risk_matrix` runs the risk matrix acceptance suite
+  (`tests/acceptance/risk_matrix/`, channels R1, R2, R3, R3b, R4) and prints a
+  per-channel JSON report: cases, passed, failed, known gaps (one
+  unconditional `xfail(strict=True, raises=GapAssertionError)` with a
+  `known gap G<n>` reason) and new failures. A strict XPASS, a known gap that
+  fails with anything but `GapAssertionError`, and a test whose channel or
+  xfail marker breaks the contract (including a known-gap xfail without
+  `raises=`, `xfail_missing_raises`, and a repeated `risk_channel` marker) go
+  into `new_failures`. Contract problems also go into `contract_errors`, which
+  alone carries channel-level problems such as an empty enabled channel.
+  Callers decide on `ok` or the exit code (1 when either array is non-empty).
+  Parametrized cases appear as `test[p<n>]`, never with their parameter text.
+  `--disable <channel> --reason <text>` switches one channel off and records
+  the reason. The child pytest gets 3600 seconds by default (a loaded run
+  took over 1800); `--timeout <seconds>` overrides it, and a run that does not
+  finish in time exits 3 with no report. No product code changes.
+- `zero_flip` gate for the eval tool: every question the baseline got right
+  must stay right; flipped question ids are listed.
+  `python -m eval.tool.tuning zero-flip --baseline <run> --candidate <run>`
+  compares two `items.jsonl` files, and `accept(..., zero_flip=True)` adds it
+  to a held-out acceptance. A result directory with `manifest.json` and
+  `summary.json` must hold `summary.n` distinct questions for every arm, or
+  the command exits 2 (`items_incomplete`). `no_regression` and the default
+  `eval.tool.tune` output are unchanged.
 ## [0.8.2] — 未发布
 
 Integration branch `release/0.8.2-int` on top of `v0.8.1`. New features are

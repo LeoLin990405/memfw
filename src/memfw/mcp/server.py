@@ -174,8 +174,12 @@ class Gateway(
         """``tools/list``: the mixins' list, plus the attachment/compat tools when enabled."""
 
         snapshot = self.runtime.vault_yaml_snapshot()
-        listed = TOOLS if snapshot.error_code else self._tools_with_options(
-            self.runtime.options(vault_yaml=snapshot),
+        listed = (
+            TOOLS
+            if snapshot.error_code
+            else self._tools_with_options(
+                self.runtime.options(vault_yaml=snapshot),
+            )
         )
         if not snapshot.error_code and self.attachment_tools_enabled(vault_yaml=snapshot):
             listed = [*listed, *ATTACHMENT_TOOLS]
@@ -224,7 +228,9 @@ class Gateway(
             return handlers
         if self.runtime.options(vault_yaml=snapshot).usage_enabled:
             handlers["memory_used"] = lambda args: self.memory_used(
-                args.get("ids"), args.get("session_ref"), vault_yaml=snapshot,
+                args.get("ids"),
+                args.get("session_ref"),
+                vault_yaml=snapshot,
             )
         if self.attachment_tools_enabled(vault_yaml=snapshot):
             handlers.update(self.attachment_handlers(vault_yaml=snapshot))
@@ -237,7 +243,9 @@ class Gateway(
         return handler(args)
 
     def _registered_handlers(
-        self, *, requested: str | None = None,
+        self,
+        *,
+        requested: str | None = None,
     ) -> dict[str, Callable[[dict[str, Any]], Any]]:
         table = self._handlers()
         if os.environ.get("MEMFW_KNOWLEDGE_LINKS") == "1":
@@ -251,7 +259,11 @@ class Gateway(
             for name in self._optional_handlers():
                 table[name] = partial(self._call_optional, name)
         elif requested in {
-            "memory_used", "attachment_get", "attachment_search", "working_update", "working_read",
+            "memory_used",
+            "attachment_get",
+            "attachment_search",
+            "working_update",
+            "working_read",
         }:
             table.update(self._optional_handlers())
         if self.fleet_compat_enabled():
@@ -267,12 +279,23 @@ class Gateway(
         return table
 
     def _tool_handler(
-        self, name: str, *, started_mono: float,
+        self,
+        name: str,
+        *,
+        started_mono: float,
     ) -> Callable[[dict[str, Any]], Any] | None:
         if self._fleet_startup_config_error and name in {"notes_search", "notes_explore"}:
             return _unreadable_fleet_config
         if name == "recall" and self.fleet_compat_enabled():
-            return partial(self._engine()._compat_recall, started_mono=started_mono)
+            engine = self._engine()
+
+            def _compat_recall_bound(args: dict[str, Any]) -> Any:
+                return engine._compat_recall(
+                    args,
+                    started_mono=started_mono if started_mono > 0.0 else None,
+                )
+
+            return _compat_recall_bound
         # Preserve an application's custom handler table. The built-in table can
         # resolve fixed tools without inspecting the optional registration switches.
         if getattr(self.handlers, "__func__", None) is Gateway.handlers:
@@ -403,7 +426,10 @@ def serve(
     vault_yaml: VaultYamlSnapshot | None = None,
 ) -> int:
     gateway = Gateway(
-        root, app=app, fleet_compat=fleet_compat, notes_gateway=notes_gateway,
+        root,
+        app=app,
+        fleet_compat=fleet_compat,
+        notes_gateway=notes_gateway,
         vault_yaml=vault_yaml,
     )
     try:

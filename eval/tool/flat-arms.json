@@ -1,0 +1,12 @@
+[
+  {
+    "name": "flat-bm25",
+    "memory": false,
+    "bm25s": true,
+    "qdrant": false,
+    "multihop": false,
+    "fusion": "fill",
+    "weights": {},
+    "rerank": false
+  }
+]

@@ -101,6 +101,7 @@ def export(vault: Path, tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     result = export_projection(vault, tmp_path / "projection", lifecycle_source=meta, now=NOW)
+    # QMD=0 writes a missing key as local-private, the same as m-private.
     assert result["counts"]["projected"] == len(ids), result["counts"]
     return Path(result["tree"])
 

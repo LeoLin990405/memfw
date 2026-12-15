@@ -14,8 +14,8 @@ from memfw.core.errors import MemfwError
 from memfw.core.local_data import IDENTITY_KEYS, vault_identity
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
+from memfw.core.sqlite_snapshot import open_sqlite_snapshot
 from memfw.edges import SCHEMA_VERSION, collect_edges, projection_path
-from memfw.graph_health._sqlite_snapshot import open_sqlite_snapshot
 from memfw.graph_health.metrics import MemoryNode, ProjectionStatus, build_health_report
 from memfw.ontology.model import OntologyError
 from memfw.ports.projection_store import edge_set_version

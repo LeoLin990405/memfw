@@ -299,7 +299,9 @@ def test_repeated_procedure_across_agents_becomes_a_candidate(tmp_path: Path) ->
     assert set(files) == {"SKILL.md", "candidate.json", "evidence.json"}
     _, front, body = files["SKILL.md"].split("---\n", 2)
     meta = yaml.safe_load(front)
-    assert set(meta) == {"name", "description"}
+    # Sessions carry no privacy field, so a skill draft fails closed.
+    assert set(meta) == {"name", "description", "privacy"}
+    assert meta["privacy"] == "local-private"
     assert meta["name"] == candidate.record["name"]
     assert "widget" in meta["name"] and "release" in meta["name"]
     assert "## When to use" in body and "## Steps" in body

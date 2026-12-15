@@ -233,7 +233,7 @@ def test_related_missing_and_unreadable_files_fail_closed(
         pytest.param(None, (), "shared", "shared", ["main"], id="missing-shared-default"),
         pytest.param(None, (), "invalid", "local-private", ["main"], id="invalid-default"),
         pytest.param('""', (), "public", "public", [], id="empty-public"),
-        pytest.param('""', (), "public", "local-private", [], id="empty-private"),
+        pytest.param('""', (), "public", "local-private", ["main"], id="empty-private"),
         pytest.param("none", (), "public", "public", [], id="legacy-none-is-unknown"),
     ],
 )

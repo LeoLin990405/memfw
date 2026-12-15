@@ -316,6 +316,7 @@ def _legacy_metadata_privacy(raw: str, metadata: dict[str, Any], legacy: str) ->
         return "unknown"
     return str(read_path.metadata_level(metadata, legacy))
 
+
 metadata_privacy = _legacy_metadata_privacy
 
 
@@ -459,13 +460,17 @@ class _StandaloneVaultLoader(yaml.SafeLoader):
     """The vault's duplicate-key policy for standalone deployments."""
 
     def construct_mapping(
-        self, node: yaml.nodes.MappingNode, deep: bool = False,
+        self,
+        node: yaml.nodes.MappingNode,
+        deep: bool = False,
     ) -> dict[Any, Any]:
         return _standalone_unique_mapping(self, node, deep)
 
 
 def _standalone_unique_mapping(
-    loader: yaml.SafeLoader, node: yaml.nodes.MappingNode, deep: bool = False,
+    loader: yaml.SafeLoader,
+    node: yaml.nodes.MappingNode,
+    deep: bool = False,
 ) -> dict[Any, Any]:
     if not isinstance(node, yaml.nodes.MappingNode):
         raise ValueError("expected a YAML mapping")
@@ -497,7 +502,8 @@ def _standalone_unique_mapping(
             continue
         # PyYAML treats the YAML 1.1 value key (=) as a string in mappings.
         key = (
-            key_node.value if key_node.tag == "tag:yaml.org,2002:value"
+            key_node.value
+            if key_node.tag == "tag:yaml.org,2002:value"
             else loader.construct_object(key_node, deep=deep)
         )
         if key in mapping:
@@ -509,7 +515,8 @@ def _standalone_unique_mapping(
 
 
 _StandaloneVaultLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _standalone_unique_mapping,
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _standalone_unique_mapping,
 )
 
 
@@ -605,6 +612,7 @@ def _legacy_vault_legacy_privacy(root: Path) -> str:
 
     return str(read_path.legacy_default_from_config(_read_vault_config(root)))
 
+
 vault_legacy_privacy = _legacy_vault_legacy_privacy
 
 
@@ -617,8 +625,48 @@ def checked_clearance(clearance: Any) -> frozenset[str] | None:
     return parsed
 
 
+def _search_unified(config: Mapping[str, Any] | None) -> bool:
+    """Vault privacy switch. A standalone HTTP copy without ``memfw`` stays off."""
+
+    try:
+        from memfw.ports.privacy import ConfigFlagError, config_flag
+    except ImportError:
+        return False
+    try:
+        return config_flag(config, "privacy", "missing_default_unified", default=True)
+    except ConfigFlagError as exc:
+        raise ServiceError(500, "config_error", code="config_error") from exc
+
+
+def _fts_privacy(text: str, metadata: dict[str, Any], legacy: str, *, unified: bool) -> str:
+    """MM0 level, with malformed privacy read as ``local-private`` when unified."""
+
+    classified = metadata_privacy(text, metadata, legacy)
+    if not unified:
+        return classified
+    try:
+        from memfw.ports.privacy import malformed_privacy, unified_read_level
+    except ImportError:
+        return classified
+    present = "privacy" in metadata
+    raw = metadata.get("privacy") if present else None
+    if not malformed_privacy(raw, present=present):
+        return classified
+    tags = metadata.get("tags")
+    return str(
+        unified_read_level(
+            raw,
+            tags if isinstance(tags, list) else (),
+            present=True,
+            legacy=legacy,
+            sensitivity=metadata.get("sensitivity"),
+            unified=True,
+        )
+    )
+
+
 def document_payload(
-    root: Path, identifier: str, *, legacy_privacy: str | None = None
+    root: Path, identifier: str, *, legacy_privacy: str | None = None, unified: bool = False
 ) -> dict[str, Any] | None:
     """Read one memory document's authoritative Markdown for the result payload.
 
@@ -640,16 +688,19 @@ def document_payload(
     return _document_payload_from_metadata(
         raw,
         metadata,
-        metadata_privacy(
+        _fts_privacy(
             text,
             metadata,
             legacy_privacy if legacy_privacy is not None else vault_legacy_privacy(root),
+            unified=unified,
         ),
     )
 
 
 def _document_payload_from_metadata(
-    raw: bytes, metadata: dict[str, Any], privacy: str,
+    raw: bytes,
+    metadata: dict[str, Any],
+    privacy: str,
 ) -> dict[str, Any]:
     return {
         "tenant": str(metadata.get("tenant") or ""),
@@ -670,7 +721,12 @@ def _document_payload_from_metadata(
 
 def _file_signature(info: os.stat_result) -> _FileSignature:
     return (
-        info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
     )
 
 
@@ -685,7 +741,10 @@ def _index_generation(base: Path) -> _IndexGeneration:
 
 
 def cjk_file_signature(
-    base: Path, identifier: str, *, directory_fd: int | None = None,
+    base: Path,
+    identifier: str,
+    *,
+    directory_fd: int | None = None,
 ) -> _FileSignature | None:
     """Check readability and pin a regular Markdown revision without parsing it."""
     if not identifier or "/" in identifier or ".." in identifier or "\\" in identifier:
@@ -695,9 +754,7 @@ def cjk_file_signature(
         if directory_fd is None:
             fd = _open_regular_markdown(str(base / "memories" / name), os.O_RDONLY)
         else:
-            fd = os.open(
-                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd
-            )
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
         try:
             info = os.fstat(fd)
             return _file_signature(info) if stat.S_ISREG(info.st_mode) else None
@@ -710,9 +767,7 @@ def cjk_file_signature(
 def _open_cjk_directory(base: Path) -> int | None:
     if not getattr(os, "O_NOFOLLOW", 0) or os.open not in os.supports_dir_fd:
         return None  # The regular Markdown opener supplies the portable fallback.
-    return os.open(
-        base / "memories", os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_NONBLOCK
-    )
+    return os.open(base / "memories", os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_NONBLOCK)
 
 
 # LibYAML is optional. Both loaders use the same SafeLoader constructors and
@@ -732,7 +787,11 @@ _CjkUniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_T
 
 @lru_cache(maxsize=4096)
 def _cached_cjk_document_payload(
-    base: Path, identifier: str, legacy_privacy: str, key: CjkShortDocumentKey
+    base: Path,
+    identifier: str,
+    legacy_privacy: str,
+    key: CjkShortDocumentKey,
+    unified: bool = False,
 ) -> dict[str, Any]:
     path = base / "memories" / f"{identifier}.md"
     with open(path, "rb", opener=_open_regular_markdown) as stream:
@@ -749,7 +808,7 @@ def _cached_cjk_document_payload(
             pass
     if isinstance(metadata, dict):
         metadata = fold_temporal_aliases(metadata, strict=False)
-        privacy = str(read_path.metadata_level(metadata, legacy_privacy))
+        privacy = _fts_privacy(text, metadata, legacy_privacy, unified=unified)
     else:
         # Preserve the legacy payload for a caller that has no clearance filter.
         metadata = fold_temporal_aliases(_metadata_from_text(text), strict=False)
@@ -762,7 +821,9 @@ def _catalog_admission_enabled() -> bool:
 
 
 def _load_catalog_tombstones(
-    *, strict_readonly: bool = False, diagnostic: bool = False,
+    *,
+    strict_readonly: bool = False,
+    diagnostic: bool = False,
 ) -> dict[str, Any]:
     database = os.environ.get("MEMFW_CATALOG_DB")
     if not database:
@@ -842,7 +903,12 @@ def _catalog_admit_document(
             if isinstance(raw_tags, list)
             else metadata
         )
-        privacy = metadata_privacy(text, mm0_metadata, legacy_privacy)
+        privacy = _fts_privacy(
+            text,
+            mm0_metadata,
+            legacy_privacy,
+            unified=_search_unified(_read_vault_config(root)),
+        )
 
         verdict = admit(
             object_record_from_metadata(
@@ -890,7 +956,12 @@ def _legacy_visible_related(
         try:
             tombstones = _load_catalog_tombstones()
         except (
-            ImportError, OSError, RuntimeError, sqlite3.Error, TypeError, ValueError,
+            ImportError,
+            OSError,
+            RuntimeError,
+            sqlite3.Error,
+            TypeError,
+            ValueError,
             UnicodeError,
         ):
             return []
@@ -917,6 +988,7 @@ def _legacy_visible_related(
         if seen[identifier]:
             kept.append(identifier)
     return kept
+
 
 visible_related = _legacy_visible_related
 
@@ -953,7 +1025,8 @@ def has_cjk(text: str) -> bool:
 
 
 def cjk_id_admission(
-    query: str, admission: CjkShortAdmission | None,
+    query: str,
+    admission: CjkShortAdmission | None,
 ) -> Callable[[str], bool] | None:
     """Adapt caller admission for CJK providers with their own tokenizer."""
     if admission is None or not has_cjk(query):
@@ -1225,23 +1298,13 @@ def _rank_short_rows(
         all_tfs.append([sum(field.count(term) for field in fields) for term in lowered_terms])
 
     n_docs = max(corpus_size, len(rows))
-    avg_length = (
-        corpus_avg_length if corpus_avg_length >= 1.0 else sum(lengths) / len(lengths)
-    )
-    dfs = [
-        sum(1 for tfs in all_tfs if tfs[idx] > 0)
-        for idx in range(len(lowered_terms))
-    ]
-    idfs = [
-        math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5)) if df > 0 else 0.0
-        for df in dfs
-    ]
+    avg_length = corpus_avg_length if corpus_avg_length >= 1.0 else sum(lengths) / len(lengths)
+    dfs = [sum(1 for tfs in all_tfs if tfs[idx] > 0) for idx in range(len(lowered_terms))]
+    idfs = [math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5)) if df > 0 else 0.0 for df in dfs]
 
     scored: list[tuple[float, str, dict[str, Any]]] = []
     for row, length, tfs in zip(rows, lengths, all_tfs, strict=True):
-        dl_norm = _SHORT_BM25_K1 * (
-            1.0 - _SHORT_BM25_B + _SHORT_BM25_B * (length / avg_length)
-        )
+        dl_norm = _SHORT_BM25_K1 * (1.0 - _SHORT_BM25_B + _SHORT_BM25_B * (length / avg_length))
         bm25 = 0.0
         for tf, idf in zip(tfs, idfs, strict=True):
             if tf > 0 and idf > 0.0:
@@ -1310,8 +1373,7 @@ def _search_cjk_short(
         f"SELECT {_ROW_COLUMNS}, r.tags AS tags, NULL AS raw_score, {clause} AS short_match, "
         "LENGTH(COALESCE(r.title, '')) + LENGTH(COALESCE(r.search_body, '')) "
         "+ LENGTH(COALESCE(r.summary, '')) + LENGTH(COALESCE(r.tags, '')) AS char_length "
-        "FROM memory_rows r JOIN memory_access a ON a.id = r.id WHERE "
-        + " AND ".join(filters)
+        "FROM memory_rows r JOIN memory_access a ON a.id = r.id WHERE " + " AND ".join(filters)
     )
     match = quoted_or(long_terms)
     long_match_ids: set[str] = set()
@@ -1445,6 +1507,7 @@ def _search_batch(
             f"{fts_select} UNION ALL {substring_select} "
             "ORDER BY branch, raw_score, id LIMIT ? OFFSET ?"
         )
+
         def _bind(expr: str) -> list[Any]:
             replaced = [expr if item == match else item for item in substring_params]
             return [expr, *filter_params, *replaced, limit, offset]
@@ -1532,6 +1595,7 @@ def _alias_expansion(
     include_change_events: bool = False,
     events: list[dict[str, Any]] | None = None,
     extra_admission: CjkShortAdmission | None = None,
+    unified: bool = False,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Fuse alias hits into ``results``. No ``concepts/`` directory costs one stat.
 
@@ -1582,7 +1646,7 @@ def _alias_expansion(
     alias_rows: list[dict[str, Any]] = []
     alias_event_rows: list[dict[str, Any]] = []
     for memory_id, why in hits:
-        payload = document_payload(base, memory_id, legacy_privacy=legacy_privacy)
+        payload = document_payload(base, memory_id, legacy_privacy=legacy_privacy, unified=unified)
         if payload is None:
             continue
         if catalog_enabled:
@@ -1832,15 +1896,22 @@ def search_vault(
     elif not index_path.is_file():
         raise internal_error()
     legacy_privacy = str(read_path.legacy_default_from_config(config))
+    unified = _search_unified(config)
     catalog_enabled = _catalog_admission_enabled()
     tombstones: dict[str, Any] = {}
     if catalog_enabled:
         try:
             tombstones = _load_catalog_tombstones(
-                strict_readonly=immutable, diagnostic=diagnostic,
+                strict_readonly=immutable,
+                diagnostic=diagnostic,
             )
         except (
-            ImportError, OSError, RuntimeError, sqlite3.Error, TypeError, ValueError,
+            ImportError,
+            OSError,
+            RuntimeError,
+            sqlite3.Error,
+            TypeError,
+            ValueError,
             UnicodeError,
         ):
             return {
@@ -1863,11 +1934,15 @@ def search_vault(
         payload: dict[str, Any] | None
         if key is not None and key[1][3] <= _CJK_CACHEABLE_FILE_BYTES:
             try:
-                payload = _cached_cjk_document_payload(base, identifier, legacy_privacy, key)
+                payload = _cached_cjk_document_payload(
+                    base, identifier, legacy_privacy, key, unified
+                )
             except OSError:
                 return None
         else:
-            payload = document_payload(base, identifier, legacy_privacy=legacy_privacy)
+            payload = document_payload(
+                base, identifier, legacy_privacy=legacy_privacy, unified=unified
+            )
         if payload is None:
             return None
         if catalog_enabled:
@@ -1963,8 +2038,14 @@ def search_vault(
                     if callback_key is None:
                         callback_key = object()
                 visibility_key = (
-                    tenant, cleared, source, as_of_normalised, include_history, doc_scope,
-                    include_change_events, callback_key,
+                    tenant,
+                    cleared,
+                    source,
+                    as_of_normalised,
+                    include_history,
+                    doc_scope,
+                    include_change_events,
+                    callback_key,
                 )
                 filters, filter_params = _row_filters(
                     source=source,
@@ -1988,7 +2069,8 @@ def search_vault(
                         tokenizer=tokenizer,
                     )
                     if directory_fd is not None and not os.path.samestat(
-                        os.fstat(directory_fd), (base / "memories").lstat(),
+                        os.fstat(directory_fd),
+                        (base / "memories").lstat(),
                     ):
                         ranked_cjk, admitted_payloads = [], {}
                 except OSError:
@@ -2064,11 +2146,7 @@ def search_vault(
                 break
             if doc_scope == "events" and len(matched_events) >= pool:
                 break
-            if (
-                doc_scope == "all"
-                and len(matched_memories) >= pool
-                and len(matched_events) >= pool
-            ):
+            if doc_scope == "all" and len(matched_memories) >= pool and len(matched_events) >= pool:
                 break
 
     related_cache: dict[str, bool] = {}
@@ -2139,6 +2217,7 @@ def search_vault(
         include_change_events=include_change_events,
         events=events_list if doc_scope == "all" else None,
         extra_admission=extra_admission,
+        unified=unified,
     )
     errors: list[str] = []
     if term_note:

@@ -33,6 +33,7 @@ from memfw.related import RelatedIndex
 from memfw.storage import cascade
 from memfw.storage.candidate_files import read_candidate, staged_candidate_paths
 from memfw.storage.candidate_staging import body_content_hash
+from tests._case_fs import skip_or_fail_case_insensitive
 
 runner = CliRunner()
 
@@ -1735,7 +1736,9 @@ def test_vault_spelled_in_another_case_shares_one_key(tmp_path: Path, home: Path
     vault by its stored spelling, so another letter case is the same vault."""
 
     if not _case_insensitive(tmp_path):
-        pytest.skip("the file system is case-sensitive: one spelling per directory")
+        skip_or_fail_case_insensitive(
+            "the file system is case-sensitive: one spelling per directory"
+        )
     from memfw_adapter_bm25s import store as bm25s_store
     from memfw_adapter_bm25s.provider import factory
 

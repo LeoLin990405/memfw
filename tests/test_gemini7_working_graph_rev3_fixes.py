@@ -19,6 +19,7 @@ from memfw.core.repository import Repository
 from memfw.ports.working import WorkingStoreError
 from memfw.runtime.runtime import build_runtime
 from memfw.working.store import SqliteWorkingGraphStore, working_store_path
+from tests._case_fs import skip_or_fail_case_insensitive
 
 NOW = datetime(2026, 12, 2, 12, 0, 0, tzinfo=UTC)
 
@@ -323,7 +324,7 @@ def test_c2_case_insensitive_alias_rejected_without_touching_vault(tmp_path: Pat
 
     working_alias_dir = home / ".local" / "share" / "memfw" / "working"
     if not working_alias_dir.exists() or not os.path.samefile(vault, working_alias_dir):
-        pytest.skip("filesystem is case-sensitive")
+        skip_or_fail_case_insensitive("filesystem is case-sensitive")
 
     vault_files_before = sorted(p.name for p in vault.iterdir())
     vault_mode_before = os.stat(vault).st_mode & 0o777

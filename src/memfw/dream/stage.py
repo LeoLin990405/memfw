@@ -72,6 +72,10 @@ def render_concept(
         "authority": False,
         "candidates": [candidate.as_dict() for candidate in candidates],
     }
+    # The file's observation point is the frontmatter top level. A nested
+    # ``candidates[].tombstoned`` is not what readers of the staged file check.
+    if any(candidate.tombstoned is True for candidate in candidates):
+        front["tombstoned"] = True
     lines = [f"# Dream candidates for {oid}", ""]
     for candidate in candidates:
         targets = ", ".join(candidate.memory_ids) or "-"
@@ -131,6 +135,37 @@ def _exists(directory: int, name: str) -> bool:
     return True
 
 
+def _mark_tombstoned_candidates(vault: Path, candidates: list[Candidate]) -> None:
+    """Set ``tombstoned`` when a claim or new-memory body matches a content hash.
+
+    The write switch off leaves every candidate unmarked and does not read the
+    sidecar or the event log.
+    """
+
+    from memfw.core.content_tombstone import (
+        TombstoneUnreadable,
+        content_hash,
+        load_hashes,
+        tombstone_check_enabled,
+    )
+
+    if not tombstone_check_enabled(vault):
+        return
+    try:
+        hashes = load_hashes(vault)
+    except TombstoneUnreadable:
+        raise DreamStageError("tombstone_unreadable") from None
+    if not hashes:
+        return
+    for item in candidates:
+        texts = [item.reason]
+        new_memory = item.changes.get("new_memory") if isinstance(item.changes, dict) else None
+        if isinstance(new_memory, dict) and isinstance(new_memory.get("body"), str):
+            texts.append(new_memory["body"])
+        if any(text and content_hash(text) in hashes for text in texts):
+            item.tombstoned = True
+
+
 def stage(
     vault: Path,
     dream_id: str,
@@ -147,6 +182,7 @@ def stage(
     """
 
     check_dream_id(dream_id)
+    _mark_tombstoned_candidates(vault, candidates)
     grouped = group_by_concept(candidates)
     concept_payloads: dict[str, tuple[str, str]] = {}
     for oid, items in grouped.items():
@@ -188,12 +224,14 @@ def stage(
             raise DreamExistsError(f"dream {dream_id} is already staged")
         if effective_hook is not None and effective_hook.mode != "off":
             for oid, (item_pid, payload_text) in concept_payloads.items():
+                marked = any(item.tombstoned is True for item in grouped.get(oid, ()))
                 outcome = effective_hook.check_write(
                     vault,
                     entry_path="dream",
                     content=payload_text,
                     title=f"dream:{oid}",
                     proposal_id=item_pid,
+                    extra={"tombstoned": True} if marked else None,
                     stage_on_quarantine=(effective_hook.mode == "enforce"),
                 )
                 enforce_outcome_allowed(outcome)
