@@ -574,7 +574,12 @@ gone, and items whose status changed are rewritten; the others keep their
   - CI does not install the optional `memfw-adapter-agent-native` wheel by
     default, so about 50 hook tests that need its declarations are skipped
     there; they run where the wheel is installed. A separate CI-only change
-    that installs the wheel is pending and is not part of the 0.8.3 tree.
+    that installs the wheel is pending and is not part of the 0.8.3 tree;
+  - a directory named like a memory file (`memories/<name>.md`) leaks one
+    file descriptor each time a hook lists the memories (since 0.8.2). Each
+    hook event is a short process bounded by `--timeout`, so nothing builds
+    up; running out of descriptors would only skip context injection for
+    that event.
 - `fix-cjk-short-term-scoring` acceptance suite
   (`tests/acceptance/fix-cjk-short-term-scoring/`): its byte-identity goldens
   are recorded per `sqlite<version>+py<major.minor>` environment, and only two
