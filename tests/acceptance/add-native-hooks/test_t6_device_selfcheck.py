@@ -360,11 +360,11 @@ def test_fingerprint_detects_every_kind_of_change(tmp_path: Path) -> None:
 
     # a lock file created and deleted again between the two snapshots: the
     # root directory's mtime is the only witness.  The root's mtime is first set
-    # one hour back: Linux stamps files from a coarse (jiffy) clock, so the
-    # root's last change a moment ago and the lock written right after the
-    # snapshot can carry the same mtime_ns and the move would be invisible here
-    # (4 runs in 5 in a Linux container).  In the real tests a product process starts between
-    # the two snapshots, which takes far longer than one tick.
+    # one hour back: Linux stamps files from a coarse (jiffy) clock, so the root's
+    # last change and a lock written right after the snapshot can share one mtime_ns.
+    # Without this step two separate experiments in the 0.8.2 Linux CI-simulation container
+    # measured 4 red in 5 lone reruns (r2 I-5 acceptance) and 6 red in 12 runs (C-2 fix);
+    # see README.  The real tests start a product process between snapshots (far > a tick).
     stale = time.time_ns() - 3600 * 10**9
     os.utime(root, ns=(stale, stale))
     time0 = S.fingerprint(root)["."]["mtime_ns"]
