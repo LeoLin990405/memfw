@@ -1542,7 +1542,7 @@ wheels = [
 
 [[package]]
 name = "memfw"
-version = "0.8.2"
+version = "0.8.3"
 source = { editable = "." }
 dependencies = [
     { name = "filelock" },
@@ -1787,7 +1787,7 @@ requires-dist = [{ name = "memfw-ports", editable = "packages/memfw-ports" }]
 
 [[package]]
 name = "memfw-catalog"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "packages/memfw-catalog" }
 dependencies = [
     { name = "memfw-catalog-contract" },
