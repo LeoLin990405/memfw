@@ -1,12 +1,15 @@
 """0.8.3-a fix round 1, M-a (slice A audit #3 M-1): a FIFO sidecar never hangs a write.
 
 ``.memfw/content-tombstones.jsonl`` that is a FIFO, or a symlink to one, used to
-block ``add --apply`` (sidecar read) and ``delete --apply`` (append pre-check)
-forever: opening a FIFO for reading waits for a writer. Both entry points must
-return promptly and refuse with the existing unreadable-tombstone semantics.
+block the sidecar read forever (``add --apply`` and MCP ``memory_remember``,
+native and Fleet): opening a FIFO for reading waits for a writer. A plain FIFO
+also blocked the append pre-check of ``delete --apply``; a symlink to a FIFO
+never did there (``O_NOFOLLOW`` refuses it), so that case is a guard. Every
+entry point must return promptly and refuse with the existing
+unreadable-tombstone semantics.
 
-The CLI runs in a child process with a timeout: a hang is a failure, never a
-stuck test run.
+Each entry point runs in a child process with a timeout: a hang is a failure,
+never a stuck test run.
 """
 
 from __future__ import annotations
@@ -121,7 +124,15 @@ def test_add_apply_refuses_a_fifo_sidecar_as_unreadable(
     _no_pending(repository)
 
 
-@pytest.mark.parametrize("kind", ["fifo", "symlink-to-fifo"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "fifo",
+        # Guard, not red->green: the append pre-check opens with O_NOFOLLOW,
+        # which already refused a symlinked sidecar before M-a.
+        pytest.param("symlink-to-fifo", id="symlink-to-fifo-guard"),
+    ],
+)
 def test_delete_apply_refuses_a_fifo_sidecar_as_unreadable(
     tmp_path: Path, home: Path, kind: str
 ) -> None:
@@ -140,3 +151,71 @@ def test_delete_apply_refuses_a_fifo_sidecar_as_unreadable(
     assert repository.events_path.read_bytes() == events_before
     assert live.read_bytes() == live_before
     _no_pending(repository)
+
+
+#: One MCP ``memory_remember`` call in a fresh process (argv: vault, mode, content).
+_MCP_CHILD = """
+import json
+import sys
+from pathlib import Path
+
+from memfw.mcp.server import Gateway
+
+gateway = Gateway(Path(sys.argv[1]), fleet_compat=sys.argv[2] == "fleet")
+requests = (
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2024-11-05", "capabilities": {},
+        "clientInfo": {"name": "test", "version": "1"}}},
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "memory_remember",
+        "arguments": {"content": sys.argv[3], "title": "Blocked"}}},
+)
+for request in requests:
+    reply = gateway.handle(request)
+    if reply is not None:
+        print(json.dumps(reply), flush=True)
+"""
+
+
+def _candidate_files(repository: Repository) -> list[str]:
+    base = repository.root / "_candidates"
+    return sorted(str(path.relative_to(base)) for path in base.rglob("*") if path.is_file())
+
+
+@pytest.mark.parametrize("mode", ["native", "fleet"])
+@pytest.mark.parametrize("kind", ["fifo", "symlink-to-fifo"])
+def test_mcp_memory_remember_refuses_a_fifo_sidecar_as_unreadable(
+    tmp_path: Path, home: Path, kind: str, mode: str
+) -> None:
+    repository = _vault(tmp_path)
+    _fifo_sidecar(repository, tmp_path, kind)
+    events_before = repository.events_path.read_bytes()
+    candidates_before = _candidate_files(repository)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("MEMFW_") and k.lower() not in _PROXY_VARS
+    }
+    env["HOME"] = str(home)
+
+    try:
+        child = subprocess.run(
+            [sys.executable, "-c", _MCP_CHILD, str(repository.root), mode, OTHER],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=_TIMEOUT,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"MCP memory_remember ({mode}) hung on a FIFO sidecar (> {_TIMEOUT:.0f} s)")
+
+    assert child.returncode == 0, child.stderr[-2000:]
+    replies = [json.loads(line) for line in child.stdout.splitlines() if line.startswith("{")]
+    (reply,) = [item for item in replies if item.get("id") == 2]
+    assert reply["result"]["isError"] is True
+    assert reply["result"]["content"] == [{"type": "text", "text": "tombstone_unreadable"}]
+    assert OTHER not in child.stdout + child.stderr
+    assert repository.events_path.read_bytes() == events_before
+    assert _candidate_files(repository) == candidates_before

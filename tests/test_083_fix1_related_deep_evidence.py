@@ -6,6 +6,11 @@ py3.11: "maximum recursion depth exceeded ..."). The CLI already failed closed
 with ``related_unavailable``; native and Fleet MCP ``memory_related`` returned
 the raw Python error text instead. All three entry points must answer exactly
 ``related_unavailable``.
+
+Two capture points do this and each has its own test: the projection reader
+(``related.iter_related_batches``) wraps the decoder's ``RecursionError`` in
+``RelatedProjectionError``, and ``memories.related_memories`` maps a
+``RecursionError`` that escapes the reader to ``related_unavailable``.
 """
 
 from __future__ import annotations
@@ -21,7 +26,8 @@ from typer.testing import CliRunner
 from memfw.cli import app
 from memfw.core.repository import Repository
 from memfw.mcp.server import Gateway
-from memfw.related import RelatedIndex
+from memfw.related import RelatedIndex, RelatedProjectionError, iter_related_batches
+from memfw.runtime import memories
 
 REMOTE = "public,shared"
 _DEPTH = 200_000
@@ -137,3 +143,40 @@ def test_cli_memory_related_deep_evidence_stays_related_unavailable(
     assert result.exit_code == 2
     assert result.stdout == ""
     assert result.stderr == "error: related_unavailable\n"
+
+
+def test_projection_reader_wraps_the_decoder_recursion_error(tmp_path: Path) -> None:
+    """Pins the ``related.py`` capture point on its own (no MCP mapping behind it)."""
+
+    repo = _deep_vault(tmp_path)
+
+    with pytest.raises(RelatedProjectionError, match="^related_unavailable$"):
+        for _batch in iter_related_batches(repo.root / ".memfw-related.sqlite", "memory", "m-pub"):
+            pass
+
+
+@pytest.mark.parametrize("fleet", [False, True], ids=["native", "fleet"])
+def test_mcp_memory_related_maps_a_recursion_error_escaping_the_reader(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fleet: bool,
+) -> None:
+    """Pins the ``memories.py`` capture point: the reader lets RecursionError through.
+
+    That is the reader's state before this fix; ``related_memories`` must still
+    answer ``related_unavailable``, not the Python message.
+    """
+
+    repo = _deep_vault(tmp_path)
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", REMOTE)
+
+    def escaping_reader(*_args: Any, **_kwargs: Any) -> Any:
+        raise RecursionError("synthetic: maximum recursion depth exceeded while decoding")
+
+    monkeypatch.setattr(memories, "iter_related_batches", escaping_reader)
+
+    result = _mcp_related(repo.root, "m-pub", fleet=fleet, capsys=capsys)
+
+    assert result["isError"] is True
+    assert result["content"] == [{"type": "text", "text": "related_unavailable"}]
