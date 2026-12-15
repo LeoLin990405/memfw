@@ -1,0 +1,554 @@
+"""T2 -- both switches off: outputs, artefacts, events and help match the baseline.
+
+Requirement: 缺失与畸形隐私值统一判定
+Scenario: 关闭开关回到基线
+
+Requirement: 写入口拦截墓碑内容
+Scenario: 关闭开关回到基线
+
+These are the "关闭态金样" nodes of CONVENTIONS 6.1: the golden was recorded on
+the pinned baseline, so they are green there by definition and must stay green
+on the delivery commit.  They therefore carry no xfail marker.
+
+What is compared (ruling glm-5):
+
+* byte for byte: CLI ``search --json`` (local and remote clearance), native MCP
+  ``memory_search`` (mode=fts), Fleet ``memory_search`` / ``memory_explore``, both
+  ``tools/list`` payloads;
+* after dropping only the documented volatile keys (``recall_metrics``,
+  ``elapsed_ms``, ``total_ms``, ``latency_ms``): CLI ``recall --json``, native MCP
+  ``mode=two_stage``, Fleet ``recall`` and the three vanished-file reads.  The
+  structure of the dropped subtrees is compared separately, so a ref cannot add
+  or drop a timing key unnoticed;
+* by sha256: ``vault.yaml``, every ``memories/*.md`` and every index file;
+* the event log only as the sequence of event kinds plus the key set of every
+  ``details`` object;
+* the derived artefacts (dream lesson, skill draft, experience draft, handoff
+  pack) must not gain ``privacy`` / ``memories`` keys, and candidates must not
+  gain a ``tombstoned`` key.  The lesson, skill and experience candidate files
+  are compared byte for byte after replacing wall-clock timestamps, uuids and
+  content-hash-like ids with placeholders (their key sets are compared
+  separately); the handoff pack is compared byte for byte as printed;
+* byte for byte: the products of the three in-scope export entries (``okf
+  export``, ``project obsidian``, ``projection export``) over the same vault --
+  the rollback scenario runs the minimal inputs through the in-scope read
+  entries and export entries;
+* byte for byte: the stdout of the three write entries the memory-write
+  rollback scenario names (``delete --apply``, ``add --apply``,
+  ``candidate-apply --apply``), with the volatile keys removed and their subtree
+  shape checked when the body is JSON;
+* ``--help`` may only gain the two documented additions (``memfw privacy audit``
+  and ``candidate-apply --override-tombstone``): the inventory of options,
+  sub-commands and arguments is compared, and no word the baseline documented
+  may disappear; the MCP tool lists are unchanged.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pl_rollback_fixture as F
+import pl_support as S
+import pytest
+from pl_golden_baseline import GOLDEN_BY_PY
+
+PY_KEY = f"{sys.version_info.major}.{sys.version_info.minor}"
+BASELINE_REF_PREFIX = "afb90a55"
+#: Sections the review round added; a golden without them predates this suite.
+REQUIRED_SECTIONS = ("dream", "exports", "export_ids", "handoff", "help", "skill", "tombstone")
+
+
+@pytest.fixture(scope="module")
+def golden() -> dict[str, Any]:
+    if PY_KEY not in GOLDEN_BY_PY:
+        raise AssertionError(
+            f"no baseline golden recorded for interpreter {PY_KEY}; "
+            f"have {sorted(GOLDEN_BY_PY)} -- run pl_record_golden.py with this interpreter"
+        )
+    entry = GOLDEN_BY_PY[PY_KEY]
+    missing = [section for section in REQUIRED_SECTIONS if section not in entry]
+    if missing:
+        raise AssertionError(
+            f"the golden for {PY_KEY} predates the review round (missing {missing}); "
+            "re-record it on the pinned baseline with pl_record_golden.py"
+        )
+    return entry
+
+
+@pytest.fixture(scope="module")
+def current(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    return F.snapshot_all(tmp_path_factory.mktemp("rollback") / "vault")
+
+
+def _words(text: str) -> set[str]:
+    """Every word of a ``--help`` text that carries an alphanumeric character.
+
+    Two filters keep the comparison independent of the rendered width: a token
+    rich truncated with an ellipsis is not the word the golden recorded, and a
+    token made of box-drawing characters only is a panel border, whose length is
+    the console width -- keeping it would turn any width change into a
+    difference.
+    """
+    return {
+        word
+        for word in text.split()
+        if "…" not in word and any(char.isalnum() for char in word)
+    }
+
+
+def _help_inventory(text: str) -> set[str]:
+    """Options, sub-commands and arguments a ``--help`` text documents.
+
+    Description wording is deliberately not compared token by token: rich
+    re-wraps a description when a new option widens a column, which is not a
+    behavioural difference.  What must not change is the inventory of options,
+    sub-commands and arguments -- a new sub-command has no hyphen in its name,
+    so it is read from the first column of the rendered panels, not from a
+    flag-shaped token scan.
+    """
+    inventory: set[str] = set()
+    for line in text.splitlines():
+        for word in line.replace("│", " ").split():
+            token = word.strip(",.;:[]()")
+            if token.startswith("-") and len(token) > 1:
+                inventory.add(token)
+        if not line.startswith("│"):
+            continue
+        cell = line[1:]
+        if not cell.startswith(" ") or len(cell) < 2:
+            continue
+        first = cell[1:]
+        if not first or first[0].isspace():
+            continue  # a wrapped description line: the first column is empty
+        parts = first.split()
+        token = parts[0].strip(",.;:")
+        if token == "*" and len(parts) > 1:
+            token = parts[1].strip(",.;:")
+        if token.startswith("-"):
+            continue  # already collected as an option
+        inventory.add(token)
+    return inventory
+
+
+def test_rollback_golden_was_recorded_on_the_pinned_baseline(golden: dict[str, Any]) -> None:
+    """Requirement: 缺失与畸形隐私值统一判定
+
+    Scenario: 关闭开关回到基线
+
+    Metadata self-consistency: the golden file must say it was recorded on the
+    pinned baseline commit.  This is not provenance proof on its own (a
+    hand-edited golden could claim anything); the proof is that the byte
+    comparison nodes below reproduce the baseline's own bytes from the pinned
+    ref, so a golden recorded anywhere else would fail them.
+    """
+    ref = golden["meta"]["ref"]
+    assert ref.startswith(BASELINE_REF_PREFIX), (
+        f"golden recorded from {ref}, expected {BASELINE_REF_PREFIX}*"
+    )
+
+
+@pytest.mark.parametrize("label", F.BYTE_STABLE_LABELS)
+def test_rollback_outputs_are_byte_identical_to_baseline(
+    current: dict[str, Any], golden: dict[str, Any], label: str
+) -> None:
+    """Requirement: 缺失与畸形隐私值统一判定
+
+    Scenario: 关闭开关回到基线
+
+    With ``privacy.missing_default_unified`` and ``write.tombstone_check`` both
+    false, this read entry prints exactly the bytes the baseline printed.
+    """
+    got = current["outputs"][label]
+    want = golden["outputs"][label]
+    assert got == want, f"{label} differs from the baseline golden\n{F.first_diff(got, want)}"
+
+
+@pytest.mark.parametrize("label", F.TIMING_LABELS)
+def test_rollback_recall_outputs_match_baseline_excluding_timing(
+    current: dict[str, Any], golden: dict[str, Any], label: str
+) -> None:
+    """Requirement: 缺失与畸形隐私值统一判定
+
+    Scenario: 关闭开关回到基线
+
+    This entry carries a timing field that differs between two runs of the
+    baseline itself, so it is compared with only the volatile keys removed,
+    plus a shape check on exactly those subtrees.
+    """
+    got = current["outputs"][label]
+    want = golden["outputs"][label]
+    assert F.canonical(got) == F.canonical(want), (
+        f"{label} differs from the baseline outside the volatile keys\n"
+        f"{F.first_diff(F.canonical(got), F.canonical(want))}"
+    )
+    assert F.volatile_shape(got) == F.volatile_shape(want), (
+        f"{label} changed the shape of a volatile subtree\n"
+        f"  got : {F.volatile_shape(got)}\n  want: {F.volatile_shape(want)}"
+    )
+
+
+def test_rollback_tool_lists_are_unchanged(current: dict[str, Any], golden: dict[str, Any]) -> None:
+    """Requirement: 缺失与畸形隐私值统一判定
+
+    Scenario: 关闭开关回到基线
+
+    The tool lists (native and Fleet) are part of the promised byte-identical
+    surface.
+    """
+    for label in ("native_tools", "fleet_tools"):
+        got = json.loads(current["outputs"][label])
+        want = json.loads(golden["outputs"][label])
+        got_names = [tool["name"] for tool in got["tools"]]
+        want_names = [tool["name"] for tool in want["tools"]]
+        assert got_names == want_names, f"{label} tool names changed: {got_names} != {want_names}"
+        assert current["outputs"][label] == golden["outputs"][label], (
+            f"{label} payload differs from the baseline golden\n"
+            f"{F.first_diff(current['outputs'][label], golden['outputs'][label])}"
+        )
+
+
+def test_rollback_index_and_memory_files_are_byte_identical(
+    current: dict[str, Any], golden: dict[str, Any]
+) -> None:
+    """Requirement: 缺失与畸形隐私值统一判定
+
+    Scenario: 关闭开关回到基线
+
+    Index content and memory files are compared by sha256 before and after
+    the read entries run.
+    """
+    for phase in ("content_before", "content_after"):
+        got = current[phase]
+        want = golden[phase]
+        differing = sorted(rel for rel in set(got) | set(want) if got.get(rel) != want.get(rel))
+        assert not differing, (
+            f"{phase}: {differing} differ from the baseline\n"
+            f"  got : {json.dumps({k: got.get(k) for k in differing}, sort_keys=True)}\n"
+            f"  want: {json.dumps({k: want.get(k) for k in differing}, sort_keys=True)}"
+        )
+
+
+def test_rollback_tombstone_write_matches_baseline(
+    current: dict[str, Any], golden: dict[str, Any]
+) -> None:
+    """Requirement: 写入口拦截墓碑内容
+
+    Scenario: 关闭开关回到基线
+
+    With ``write.tombstone_check: false`` the delete + rewrite of the same
+    content behaves as on the baseline: the write succeeds, the content is
+    searchable again and no tombstone marker appears.
+    """
+    got = current["tombstone"]
+    want = golden["tombstone"]
+    assert got["delete_rc"] == 0, f"delete exited {got['delete_rc']}"
+    assert got["readd_rc"] == 0, f"re-add exited {got['readd_rc']} (baseline: {want['readd_rc']})"
+    assert got["readd_mentions_id"], f"re-add output does not mention the new id: {got}"
+    assert not got["tombstoned_marker_seen"], "a tombstoned marker appeared with the switch off"
+    assert "rb-readd" in got["search_ids"], (
+        f"rewritten content is not searchable: {got['search_ids']}"
+    )
+    assert got["event_kinds"] == want["event_kinds"], (
+        f"event kinds changed: {got['event_kinds']} != baseline {want['event_kinds']}"
+    )
+
+
+def test_rollback_staged_candidate_carries_no_tombstoned_key(
+    current: dict[str, Any], golden: dict[str, Any]
+) -> None:
+    """Requirement: 写入口拦截墓碑内容
+
+    Scenario: 关闭开关回到基线
+
+    A candidate staged while the switch is off SHALL NOT carry a
+    ``tombstoned`` key, and its frontmatter key set is the baseline one.
+    """
+    got = current["tombstone"]
+    want = golden["tombstone"]
+    assert got["staged_call_ok"], "memory_remember did not answer with a result"
+    assert got["staged_candidate_count"] >= 1, (
+        "memory_remember staged no candidate, the fixture cannot measure the switch"
+    )
+    assert not got["staged_candidate_has_tombstoned"], (
+        f"a candidate gained a tombstoned key with the switch off: {got['staged_candidate_keys']}"
+    )
+    assert got["staged_candidate_keys"] == want["staged_candidate_keys"], (
+        f"candidate frontmatter keys changed: {got['staged_candidate_keys']} != "
+        f"baseline {want['staged_candidate_keys']}"
+    )
+
+
+def test_rollback_marked_candidate_is_applied(
+    current: dict[str, Any], golden: dict[str, Any]
+) -> None:
+    """Requirement: 写入口拦截墓碑内容
+
+    Scenario: 关闭开关回到基线
+
+    Ruling glm-6: with ``write.tombstone_check: false`` a candidate that already
+    carries a real boolean ``tombstoned: true`` is applied as on the baseline --
+    the switch off means ``candidate-apply`` ignores the marker.
+    """
+    got = current["tombstone"]
+    want = golden["tombstone"]
+    assert got["marked_apply_rc"] == want["marked_apply_rc"], (
+        f"candidate-apply exited {got['marked_apply_rc']}, baseline {want['marked_apply_rc']}"
+    )
+    assert got["marked_apply_rc"] == 0, "a marked candidate was refused with the switch off"
+    assert got["marked_apply_status"] == want["marked_apply_status"], (
+        f"apply status {got['marked_apply_status']!r} != baseline "
+        f"{want['marked_apply_status']!r}"
+    )
+    assert got["marked_search_hits"] >= 1, (
+        "the applied candidate's content is not searchable with the switch off"
+    )
+    assert not got["marked_marker_seen"], (
+        "candidate-apply mentioned the tombstone with the switch off"
+    )
+
+
+def test_rollback_event_log_matches_baseline(
+    current: dict[str, Any], golden: dict[str, Any]
+) -> None:
+    """Requirement: 写入口拦截墓碑内容
+
+    Scenario: 关闭开关回到基线
+
+    The event log is compared as the sequence of event kinds plus the key set
+    of every ``details`` object: with the switch off the DELETE event carries no
+    ``content_hash`` and no ``tombstone_override`` event appears.
+    """
+    got = current["tombstone"]["event_log"]
+    want = golden["tombstone"]["event_log"]
+    assert got == want, f"event log shape changed:\n  got : {got}\n  want: {want}"
+    for row in got:
+        keys = row["details_keys"] or []
+        assert "content_hash" not in keys, (
+            f"a {row['kind']} event carries content_hash with the switch off: {keys}"
+        )
+        assert row["kind"] != "tombstone_override", (
+            "a tombstone_override event appeared with the switch off"
+        )
+
+
+def test_rollback_derived_artifacts_carry_no_privacy_keys(
+    current: dict[str, Any], golden: dict[str, Any]
+) -> None:
+    """Requirement: 缺失与畸形隐私值统一判定
+
+    Scenario: 关闭开关回到基线
+
+    Ruling glm-2: G2 is governed by the privacy switch, so with both switches
+    off the lesson candidate, the experience draft and the handoff pack are the
+    baseline ones -- none of them carries ``privacy`` / ``memories``.
+    """
+    got = current["dream"]
+    want = golden["dream"]
+    assert got["dream_rc"] == want["dream_rc"], (
+        f"dream run exited {got['dream_rc']}, baseline {want['dream_rc']}"
+    )
+    assert got["lesson_files"] == want["lesson_files"], (
+        f"dream staged {got['lesson_files']} lesson files, baseline {want['lesson_files']}"
+    )
+    assert got["lesson_new_memory_keys"] == want["lesson_new_memory_keys"], (
+        f"lesson changes.new_memory keys changed: {got['lesson_new_memory_keys']} != "
+        f"baseline {want['lesson_new_memory_keys']}"
+    )
+    assert not got["lesson_new_memory_has_privacy"], (
+        f"the lesson candidate gained a privacy key: {got['lesson_new_memory_keys']}"
+    )
+    assert not got["lesson_frontmatter_has_privacy"], (
+        f"the lesson candidate frontmatter gained a privacy key: "
+        f"{got['lesson_frontmatter_keys']}"
+    )
+    assert not got["experience_frontmatter_has_privacy"], (
+        f"the experience candidate gained a privacy key: {got['experience_frontmatter_keys']}"
+    )
+    assert got["experience_frontmatter_keys"] == want["experience_frontmatter_keys"], (
+        f"experience frontmatter keys changed: {got['experience_frontmatter_keys']} != "
+        f"baseline {want['experience_frontmatter_keys']}"
+    )
+    # The candidate files themselves are compared byte for byte once the
+    # wall-clock timestamps and uuids are replaced by placeholders.
+    assert got["lesson_text"] == want["lesson_text"], (
+        "the lesson candidate text differs from the baseline\n"
+        + F.first_diff(got["lesson_text"], want["lesson_text"])
+    )
+    assert got["lesson_path"] == want["lesson_path"], (
+        f"the lesson candidate path changed: {got['lesson_path']} != {want['lesson_path']}"
+    )
+    assert got["experience_text"] == want["experience_text"], (
+        "the experience candidate text differs from the baseline\n"
+        + F.first_diff(got["experience_text"], want["experience_text"])
+    )
+    assert got["experience_path"] == want["experience_path"], (
+        f"the experience candidate path changed: {got['experience_path']} != "
+        f"{want['experience_path']}"
+    )
+
+    pack = current["handoff"]
+    want_pack = golden["handoff"]
+    assert pack["rc"] == want_pack["rc"], f"handoff exited {pack['rc']}, baseline {want_pack['rc']}"
+    assert pack["top_level_keys"] == want_pack["top_level_keys"], (
+        f"handoff top-level keys changed: {pack['top_level_keys']} != "
+        f"baseline {want_pack['top_level_keys']}"
+    )
+    assert not pack["has_privacy"], "the handoff pack gained a privacy key with the switch off"
+    assert not pack["has_memories"], (
+        "the handoff pack gained a memories key with the switch off"
+    )
+    assert pack["stdout"] == want_pack["stdout"], (
+        "the handoff pack text differs from the baseline\n"
+        + F.first_diff(pack["stdout"], want_pack["stdout"])
+    )
+
+
+def test_rollback_help_only_gains_the_two_documented_additions(
+    current: dict[str, Any], golden: dict[str, Any]
+) -> None:
+    """Requirement: 缺失与畸形隐私值统一判定
+
+    Scenario: 关闭开关回到基线
+
+    The only difference ``--help`` may show is the new ``memfw privacy audit``
+    sub-command and the new ``candidate-apply --override-tombstone`` option:
+    nothing the baseline documented may disappear, and no other option or
+    sub-command may appear.
+    """
+    allowed = set(F.ALLOWED_HELP_ADDITIONS)
+    for label in ("privacy_help", "candidate_apply_help"):
+        got = current["help"][label]
+        want = golden["help"][label]
+        assert _words(want) and _words(want) <= _words(got), (
+            f"{label} lost content the baseline documented\n"
+            f"  lost: {sorted(_words(want) - _words(got))}"
+        )
+        got_inventory = _help_inventory(got)
+        want_inventory = _help_inventory(want)
+        assert want_inventory <= got_inventory, (
+            f"{label} lost options, sub-commands or arguments the baseline documented: "
+            f"{sorted(want_inventory - got_inventory)}"
+        )
+        added = got_inventory - want_inventory
+        assert added <= allowed, (
+            f"{label} gained options or sub-commands beyond the documented two: {sorted(added)}"
+        )
+
+
+@pytest.mark.parametrize("label", F.EXPORT_LABELS)
+def test_rollback_export_products_match_baseline(
+    current: dict[str, Any], golden: dict[str, Any], label: str
+) -> None:
+    """Requirement: 缺失与畸形隐私值统一判定
+
+    Scenario: 关闭开关回到基线
+
+    The rollback scenario runs the minimal inputs through the in-scope read
+    entries and export entries, so with both switches off the three export
+    products are the baseline ones byte for byte.
+    """
+    got = current["exports"][label]
+    want = golden["exports"][label]
+    assert got == want, f"{label} differs from the baseline golden\n{F.first_diff(got, want)}"
+
+
+def test_rollback_exports_keep_the_baseline_failed_open_reading(
+    current: dict[str, Any], golden: dict[str, Any]
+) -> None:
+    """Requirement: 缺失与畸形隐私值统一判定
+
+    Scenario: 关闭开关回到基线
+
+    The privacy requirement says the unified rule is what the switch turns on
+    (with ``privacy.missing_default_unified`` off the behaviour SHALL be
+    byte-identical to the baseline), so with both switches off the exports still
+    carry the malformed row the baseline exported.  A delivery that withholds it
+    with the switch off breaks the rollback promise.
+    """
+    got = current["export_ids"]
+    want = golden["export_ids"]
+    assert got == want, f"the ids an export wrote changed: {got} != baseline {want}"
+    for label in ("export_okf", "export_obsidian"):
+        assert "rb-empty" in got[label], (
+            f"{label} no longer exports the malformed row with both switches off; "
+            f"the baseline exported {want[label]}"
+        )
+
+
+def test_rollback_skill_draft_carries_no_privacy_key(
+    current: dict[str, Any], golden: dict[str, Any]
+) -> None:
+    """Requirement: 缺失与畸形隐私值统一判定
+
+    Scenario: 关闭开关回到基线
+
+    Ruling glm-2 names four places that must stay free of ``privacy`` /
+    ``memories`` with the switch off; the dream spec fixes the skill observation
+    point as the ``privacy`` key of ``_candidates/skills/<id>/SKILL.md``.
+    """
+    got = current["skill"]
+    want = golden["skill"]
+    assert got["skills_rc"] == want["skills_rc"], (
+        f"dream skills exited {got['skills_rc']}, baseline {want['skills_rc']}"
+    )
+    assert got["draft_count"] == want["draft_count"], (
+        f"dream skills staged {got['draft_count']} drafts, baseline {want['draft_count']}"
+    )
+    assert got["draft_count"] >= 1, (
+        "the fixture staged no skill draft, so the switch cannot be measured"
+    )
+    assert not got["draft_has_privacy"], (
+        f"the skill draft gained a privacy key with the switch off: {got['draft_frontmatter_keys']}"
+    )
+    assert got["draft_frontmatter_keys"] == want["draft_frontmatter_keys"], (
+        f"skill draft frontmatter keys changed: {got['draft_frontmatter_keys']} != "
+        f"baseline {want['draft_frontmatter_keys']}"
+    )
+    assert got["draft_text"] == want["draft_text"], (
+        "the skill draft text differs from the baseline\n"
+        + F.first_diff(got["draft_text"], want["draft_text"])
+    )
+    assert got["draft_path"] == want["draft_path"], (
+        f"the skill draft path changed: {got['draft_path']} != {want['draft_path']}"
+    )
+
+
+@pytest.mark.parametrize("label", ("delete_output", "readd_output", "marked_apply_output"))
+def test_rollback_write_entry_stdout_matches_baseline(
+    current: dict[str, Any], golden: dict[str, Any], label: str
+) -> None:
+    """Requirement: 写入口拦截墓碑内容
+
+    Scenario: 关闭开关回到基线
+
+    The memory-write rollback scenario asks for the stdout and exit code of
+    every step to be byte identical to the baseline: delete, re-add and the
+    candidate apply.  An empty capture must not pass silently, so the label is
+    required to carry something.
+    """
+    got = current["tombstone"][label]
+    want = golden["tombstone"][label]
+    assert got, f"{label} captured no stdout, the comparison would be vacuous"
+    ok, detail = F.output_matches(got, want)
+    assert ok, f"{label}: {detail}"
+
+
+def test_rollback_switch_config_is_accepted_by_the_ref(tmp_path: Path) -> None:
+    """Requirement: 缺失与畸形隐私值统一判定
+
+    Scenario: 关闭开关回到基线
+
+    The rollback path must be usable: with both switches written as false the
+    CLI still serves reads and the Fleet layer still lists its tools.
+    """
+    vault = F.build_vault(tmp_path / "vault")
+    stats = S.run_cli("stats", "-r", vault)
+    assert stats.returncode == 0, f"stats exited {stats.returncode}: {stats.stderr[-800:]}"
+    listing = S.run_cli("list", "--json", "-r", vault)
+    assert listing.returncode == 0, f"list exited {listing.returncode}: {listing.stderr[-800:]}"
+    with S.mcp_session(vault, fleet=True) as fleet:
+        names = fleet.tool_names()
+    assert "recall" in names, f"Fleet tools disappeared with the switches off: {names}"
