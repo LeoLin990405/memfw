@@ -22,10 +22,14 @@ explicit 'local-private' was written; R3: 'confidential' body written under
 '--skip-privacy local-private' with QMD unset/0; R4: the deleted memory's
 title echoed in 'suggestions[].title').
 
-One parameter carries a strict xfail: the r7 T6 residue of R2(b) found on
+One parameter carried a strict xfail: the r7 T6 residue of R2(b) found on
 5f9b1cf6 (QMD=0 '--skip-privacy unknown' with a lifecycle source that
-mirrors a malformed frontmatter value -> row skipped as 'unknown').  Its
-'meta-public' twin -- the original r6 trigger -- passes.
+mirrors a malformed frontmatter value -> row skipped as 'unknown'; N-r7-1).
+Its 'meta-public' twin -- the original r6 trigger -- passes.  r8 T
+(2026-12-15): r8 fixed N-r7-1 together with I1/I2 and the parameter
+'meta-mirrors-qmd0-skip-unknown' XPASSed(strict) on the 0.8.3-a integration
+tip 9c281d89, so the mark is gone (已交付，去标); the node is unchanged
+otherwise.
 """
 
 from __future__ import annotations
@@ -131,23 +135,6 @@ def _export(vp: SimpleNamespace, out: Path, skip: str | None, qmd: str | None) -
     return {name: _body(name) in blob for name in R7_SHAPES}
 
 
-#: r7 T6 new residue (found 2026-12-07 on tip 5f9b1cf6): with QMD=0 and
-#: '--skip-privacy unknown', a lifecycle source that carries the same malformed
-#: value (blank / number / list / bool / mapping) makes the projection skip the
-#: row as 'unknown' although an explicit local-private row is written.  Fail
-#: closed (over-withholding), not a leak.  The 'meta-public' twin passes.
-_R2B_META_RESIDUE = pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=P.xfail_reason(
-        "r7 T6 residue R2(b) (found 2026-12-07 on tip 5f9b1cf6): QMD=0 "
-        "--skip-privacy unknown still reads a malformed lifecycle-source privacy "
-        "value as 'unknown' and withholds the row, while explicit local-private "
-        "is written (over-withholding, not a leak)"
-    ),
-)
-
-
 def _r2b_params() -> list[Any]:
     out: list[Any] = []
     for skip, qmd, sid in (
@@ -161,7 +148,6 @@ def _r2b_params() -> list[Any]:
 
 @pytest.mark.parametrize(("skip", "qmd"), _r2b_params())
 def test_projection_reads_malformed_privacy_like_explicit_local_private(
-    request: pytest.FixtureRequest,
     r7_vault: SimpleNamespace,
     tmp_path: Path,
     skip: str | None,
@@ -184,8 +170,6 @@ def test_projection_reads_malformed_privacy_like_explicit_local_private(
     THEN 显式 local-private 被写出（前提）；六种畸形值与缺键同样被写出；
     confidential 不写出；public 与 shared 写出
     """
-    if r7_vault.meta == "meta-mirrors" and skip == "unknown" and qmd == "0":
-        request.applymarker(_R2B_META_RESIDUE)
     written = _export(r7_vault, tmp_path / "out", skip, qmd)
     assert written["private"], (
         f"precondition: this mode must write the explicit local-private body; written={written}"

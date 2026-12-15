@@ -41,6 +41,20 @@ What is compared (ruling glm-5):
   and ``candidate-apply --override-tombstone``): the inventory of options,
   sub-commands and arguments is compared, and no word the baseline documented
   may disappear; the MCP tool lists are unchanged.
+
+r8 T (2026-12-15, card agy-sliceA-r8 「T 验收」T1): the golden is re-recorded on
+``v0.8.2`` (``4438e615``) -- the r7 golden was recorded on ``afb90a55`` and its
+index bytes drifted with v0.8.2 itself (基线漂移, not a delivery defect).  The
+card adds four samples to the rollback scenario, each compared here:
+
+* I3 -- ``privacy: null`` / ``~`` / bare ``privacy:`` read with a full and a
+  ``local-private`` clearance, and under ``legacy_privacy_default: public`` with
+  ``public,shared`` (``memfw search``, ``memfw recall --json``, native MCP
+  ``memory_search`` fts/two_stage, ``memory_get``);
+* M2 -- the ``export-failures.jsonl`` a ``--skip-privacy`` projection export
+  writes (also with ``MEMFW_CATALOG_ADMIT_QMD=1``);
+* M3 -- the ``title`` key of a ``related_not_found`` refusal;
+* M4 -- a successful ``candidate-apply`` dry run that names a deleted memory.
 """
 
 from __future__ import annotations
@@ -56,9 +70,19 @@ import pytest
 from pl_golden_baseline import GOLDEN_BY_PY
 
 PY_KEY = f"{sys.version_info.major}.{sys.version_info.minor}"
-BASELINE_REF_PREFIX = "afb90a55"
+BASELINE_REF_PREFIX = "4438e615"
 #: Sections the review round added; a golden without them predates this suite.
-REQUIRED_SECTIONS = ("dream", "exports", "export_ids", "handoff", "help", "skill", "tombstone")
+REQUIRED_SECTIONS = (
+    "candidate",
+    "dream",
+    "exports",
+    "export_ids",
+    "handoff",
+    "help",
+    "i3",
+    "skill",
+    "tombstone",
+)
 
 
 @pytest.fixture(scope="module")
@@ -552,3 +576,131 @@ def test_rollback_switch_config_is_accepted_by_the_ref(tmp_path: Path) -> None:
     with S.mcp_session(vault, fleet=True) as fleet:
         names = fleet.tool_names()
     assert "recall" in names, f"Fleet tools disappeared with the switches off: {names}"
+
+
+# ---------------------------------------------------------------------------
+# r8 T (2026-12-15): the samples card agy-sliceA-r8 adds to the rollback golden
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("label", F.I3_LABELS)
+def test_rollback_null_privacy_spellings_read_as_on_the_baseline(
+    current: dict[str, Any], golden: dict[str, Any], label: str
+) -> None:
+    """Requirement: 开关关闭时 null 隐私值按基线处理（I3）
+
+    Scenario: 完整 clearance 能读到自己的 null 条目
+
+    Both switches false; three rows whose frontmatter says ``privacy: null``,
+    ``privacy: ~`` and a bare ``privacy:`` (plus public / local-private /
+    missing-key controls).  Read with ``MEMFW_MCP_CLEARANCE=local-private`` and
+    ``public,shared,local-private`` -- and, in a vault with
+    ``legacy_privacy_default: public``, with ``public,shared`` -- through
+    ``memfw search``, ``memfw recall --json``, native MCP ``memory_search``
+    (``fts`` and ``two_stage``) and ``memory_get``: the output is the v0.8.2
+    one byte for byte (recall and two_stage with only the documented timing
+    keys removed, plus a shape check on exactly those subtrees).
+    """
+    got = current["i3"][label]
+    want = golden["i3"][label]
+    if F.i3_label_has_timing(label):
+        assert F.canonical(got) == F.canonical(want), (
+            f"{label} differs from the v0.8.2 golden outside the volatile keys\n"
+            f"{F.first_diff(F.canonical(got), F.canonical(want))}"
+        )
+        assert F.volatile_shape(got) == F.volatile_shape(want), (
+            f"{label} changed the shape of a volatile subtree\n"
+            f"  got : {F.volatile_shape(got)}\n  want: {F.volatile_shape(want)}"
+        )
+    else:
+        assert got == want, f"{label} differs from the v0.8.2 golden\n{F.first_diff(got, want)}"
+
+
+@pytest.mark.parametrize("clr", ["lp", "full"])
+def test_rollback_full_clearance_reads_its_own_null_rows(
+    current: dict[str, Any], clr: str
+) -> None:
+    """Requirement: 开关关闭时 null 隐私值按基线处理（I3）
+
+    Scenario: 完整 clearance 能读到自己的 null 条目
+
+    The scenario title, asserted directly (and the non-vacuity check of the
+    byte comparison above): with both switches false and a clearance that
+    admits ``local-private``, ``memfw search`` returns every one of the three
+    null spellings -- they take the legacy default (``local-private`` when
+    unset), as on the baseline.
+    """
+    text = current["i3"][f"i3_default_{clr}_cli_search"]
+    head, _, body = text.partition("\n")
+    assert head == "rc=0", f"memfw search failed: {text[:600]}"
+    ids = S.result_ids(json.loads(body))
+    missing = sorted(set(F.I3_RAW_ROWS) - set(ids))
+    assert not missing, (
+        f"clearance {clr!r}: memfw search does not return the null rows {missing}; got {ids}"
+    )
+
+
+@pytest.mark.parametrize("label", F.CANDIDATE_LABELS)
+def test_rollback_candidate_apply_outputs_match_baseline(
+    current: dict[str, Any], golden: dict[str, Any], label: str
+) -> None:
+    """Requirement: candidate-apply 成功预演不带出已删记忆标题（M4，随开关）
+
+    Scenario: 成功预演的输出过滤已删标题
+
+    The "AND 两个开关都关时 ... 与 v0.8.2 逐字节一致" half of the scenario
+    (M4), plus the card's M3 sample of the rollback scenario: the
+    ``related_not_found`` refusal (dry run and ``--apply``) keeps every key the
+    baseline prints, ``title`` included.  Compared byte for byte after the
+    wall-clock / random-id normalisation, then again as JSON.
+    """
+    got = current["candidate"][label]
+    want = golden["candidate"][label]
+    assert got, f"{label} captured no stdout, the comparison would be vacuous"
+    ok, detail = F.output_matches(got, want)
+    assert ok, f"{label}: {detail}"
+
+
+def test_rollback_candidate_golden_carries_what_the_switch_governs(
+    golden: dict[str, Any],
+) -> None:
+    """Requirement: candidate-apply 成功预演不带出已删记忆标题（M4，随开关）
+
+    Scenario: 成功预演的输出过滤已删标题
+
+    Self-consistency of the v0.8.2 golden: the baseline dry run *does* print
+    the deleted memory's suggestion title, and the ``related_not_found``
+    refusal *does* carry a ``title`` key -- otherwise the byte comparison above
+    could not tell a delivery that filters with the switch off.
+    """
+    m4 = golden["candidate"]["m4_success_dry_run"]
+    assert m4.startswith("rc=0\n"), f"the baseline dry run did not succeed: {m4[:300]}"
+    assert F.CAND_DEAD_TITLE in m4, "the baseline dry run does not print the deleted title"
+    for label in ("m3_related_not_found_dry_run", "m3_related_not_found_apply"):
+        payload = json.loads(golden["candidate"][label].partition("\n")[2])
+        assert payload.get("status") == "related_not_found", f"{label}: {payload}"
+        assert "title" in payload, f"{label}: the baseline refusal has no title key: {payload}"
+
+
+@pytest.mark.parametrize("label", ["export_projection", "export_projection_qmd1_skip"])
+def test_rollback_projection_export_failures_match_baseline(
+    current: dict[str, Any], golden: dict[str, Any], label: str
+) -> None:
+    """Requirement: 缺失与畸形隐私值统一判定
+
+    Scenario: 关闭开关回到基线
+
+    The card's M2 sample: a ``--skip-privacy`` projection export writes
+    ``export-failures.jsonl``; with both switches false the file is the v0.8.2
+    one (after the export normalisation).  The whole product is compared by
+    ``test_rollback_export_products_match_baseline``; this node makes sure the
+    file is actually part of that comparison.
+    """
+    name = "export-failures.jsonl"
+    got = {k: v for k, v in F.product_chunks(current["exports"][label]).items() if k.endswith(name)}
+    want = {k: v for k, v in F.product_chunks(golden["exports"][label]).items() if k.endswith(name)}
+    assert want, f"the v0.8.2 golden of {label} has no export-failures.jsonl"
+    assert got == want, (
+        f"{label}: export-failures.jsonl differs from the v0.8.2 golden\n"
+        f"  got : {got}\n  want: {want}"
+    )

@@ -25,10 +25,11 @@ baseline is a '新行为' node and carried a strict xfail whose reason starts
 with 'privacy-lineage:' until delivery (r6 T6, 2026-12-07: they XPASS(strict)
 on the development tip cd1839e2, so the marks are gone -- 已交付，去标); a node
 that already passes on the baseline is a '守卫' and carries no xfail.  The
-one exception is the CLI 'memfw memory-related' node: it is a known gap
-(G6, closed by a later change), so it carries a strict xfail whose reason
-is 'known gap G6; closed by fix-memory-related-clearance' and no
-Requirement:/Scenario: keys.
+CLI 'memfw memory-related' node (known gap G6) carries no Requirement:/
+Scenario: keys.  r8 T (2026-12-15): G6 shipped in v0.8.2
+('fix-memory-related-clearance'), so the node runs the command the way its
+help documents it -- 'cwd=<vault>', no '--root' (default '.') -- and its
+strict xfail is gone; it is a regression guard now.
 
 Everything here is black box: only the public 'memfw' CLI, the public stdio
 MCP servers ('memfw-mcp' native / '--fleet-compat', 'memfw notes serve') and
@@ -866,14 +867,15 @@ def test_okf_export_with_public_vault_default_returns_missing_privacy(
 
 
 # --------------------------------------------------------------------------
-# Known gap G6: CLI 'memfw memory-related' ignores the clearance.
-#   No spec scenario covers it, so no Requirement:/Scenario: keys here.
+# Known gap G6: CLI 'memfw memory-related' ignored the clearance.  Closed by
+#   'fix-memory-related-clearance' in v0.8.2; this node is now a regression
+#   guard.  No spec scenario of this change covers it, so no Requirement:/
+#   Scenario: keys here.
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="known gap G6; closed by fix-memory-related-clearance")
 def test_cli_memory_related_ignores_the_remote_clearance(vp: SimpleNamespace) -> None:
-    """CLI 'memfw memory-related' 不看 clearance（另立缺口 G6）。
+    """CLI 'memfw memory-related' 不看 clearance（缺口 G6，v0.8.2 已关闭）。
 
     2026-12-05 规划方裁定：CLI 'memfw memory-related' 完全不看 clearance，
     显式 'local-private' 的条目也返回 id 与标题；这不是缺失值问题，交后续
@@ -881,7 +883,14 @@ def test_cli_memory_related_ignores_the_remote_clearance(vp: SimpleNamespace) ->
     red-green。spec 里没有对应场景，所以本测试不挂 Requirement:/Scenario:。
 
     断言写的是应有行为：远程 clearance 'public,shared' 下，显式 local-private
-    条目的 id 与标题都不得出现。基线上该命令仍然返回它们 —— 这正是缺口本身。
+    条目的 id 与标题都不得出现。
+
+    r8 T（2026-12-15，卡 agy-sliceA-r8「T 验收」T1）：G6 已随 v0.8.2 发布。
+    按该版本 'memfw memory-related --help' 的公开写法调用：'--root' 默认 '.'，
+    只在设了 'MEMFW_MCP_CLEARANCE' 时读取，所以在 vault 目录里运行（cwd=vault）、
+    不传 '--root'。r7 的调用在隔离 HOME 里运行，'.' 不是 vault，命令拒绝，
+    节点因此一直是 XFAIL —— 原因是调用方式，不是缺口。去掉 strict xfail，
+    本节点改为回归守卫（v0.8.2 与交付 tip 都应为绿）。测试名沿用 r7，便于对照。
     """
     proc = P.run_cli(
         "memory-related",
@@ -891,6 +900,7 @@ def test_cli_memory_related_ignores_the_remote_clearance(vp: SimpleNamespace) ->
         "--limit",
         "50",
         env={"MEMFW_MCP_CLEARANCE": P.REMOTE_CLEARANCE},
+        cwd=vp.vault,
     )
     assert proc.returncode == 0, (
         f"memfw memory-related exited {proc.returncode}\n"

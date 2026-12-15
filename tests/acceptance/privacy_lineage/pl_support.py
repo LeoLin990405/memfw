@@ -42,6 +42,8 @@ import yaml
 #: r6 T6 (2026-12-07): the 新行为 nodes that XPASSed(strict) on the development
 #: tip cd1839e2 lost their marks (已交付，去标).  The prefix stays for the
 #: residual-defect nodes found in r6 T6 (C2/C3/I3 residues) and for any later one.
+#: r8 T (2026-12-15): the last such node (N-r7-1) lost its mark; the suite carries
+#: no privacy-lineage xfail, and pl_delivery_gate.py still fails if one comes back.
 XFAIL_REASON_PREFIX = "privacy-lineage:"
 
 #: Remote clearance as the specs define it: ``public,shared``.
@@ -144,15 +146,21 @@ def run_cli(
     stdin: str | None = None,
     timeout: float = 300.0,
     drop: Iterable[str] = (),
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run the public ``memfw`` CLI; never raises on a non-zero exit code."""
+    """Run the public ``memfw`` CLI; never raises on a non-zero exit code.
+
+    ``cwd`` defaults to the isolated HOME.  r8 T (2026-12-15): a command whose
+    documented default is ``--root .`` (``memfw memory-related``) is run with
+    ``cwd=<vault>`` instead of passing ``--root``.
+    """
     return subprocess.run(
         [str(BIN), *(str(a) for a in args)],
         input=stdin,
         text=True,
         capture_output=True,
         env=base_env(env, drop=drop),
-        cwd=str(HOME),
+        cwd=str(cwd if cwd is not None else HOME),
         timeout=timeout,
     )
 

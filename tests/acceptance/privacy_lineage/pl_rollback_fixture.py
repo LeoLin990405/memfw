@@ -23,6 +23,25 @@ command's stdout and exit code byte for byte, minus the documented timing keys
 index files by sha256; the event log only as the sequence of event kinds plus the
 key set of every ``details`` object.
 
+r8 T (2026-12-15, card agy-sliceA-r8 「T 验收」T1): the golden is re-recorded on
+``v0.8.2`` (``4438e615``) instead of ``afb90a55``, and the minimal inputs gain the
+four samples the card adds to the rollback scenario:
+
+* I3 -- a frontmatter ``privacy: null``, ``privacy: ~`` and a bare ``privacy:`` row,
+  read with ``MEMFW_MCP_CLEARANCE=local-private`` and ``public,shared,local-private``
+  through ``memfw search``, ``memfw recall --json``, native MCP ``memory_search``
+  (``fts`` and ``two_stage``) and ``memory_get``; and again in a vault with
+  ``legacy_privacy_default: public`` read with ``public,shared``
+  (:func:`run_i3_scenario`);
+* M2 -- ``projection export --skip-privacy`` writes ``export-failures.jsonl`` into
+  its tree, which the export product comparison already covers; the projection
+  export also runs with ``MEMFW_CATALOG_ADMIT_QMD=1`` with and without
+  ``--skip-privacy`` (``EXPORT_LABELS``);
+* M3 -- the ``related_not_found`` refusal of ``candidate-apply`` (dry run and
+  ``--apply``), whose ``title`` key the baseline prints;
+* M4 -- a successful ``candidate-apply`` dry run whose ``suggestions`` name a
+  deleted memory (:func:`run_candidate_scenario`).
+
 Only the public CLI, the public stdio MCP server (native and ``--fleet-compat``) and
 files the vault itself writes are used; nothing under ``src/`` or ``packages/`` is
 read.
@@ -30,6 +49,7 @@ read.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -93,7 +113,58 @@ ALLOWED_HELP_ADDITIONS = ("audit", "--override-tombstone")
 #: The export entries the privacy spec's entry table puts in scope.  The rollback
 #: scenario runs the minimal inputs "经上表在范围的读入口与导出入口", so their
 #: products belong to the comparison surface.
-EXPORT_LABELS: tuple[str, ...] = ("export_okf", "export_obsidian", "export_projection")
+EXPORT_LABELS: tuple[str, ...] = (
+    "export_okf",
+    "export_obsidian",
+    "export_projection",
+    "export_projection_qmd1_skip",
+    "export_projection_qmd1_default",
+)
+
+#: r8 (I3): the three YAML spellings of a null privacy value, written verbatim
+#: into the frontmatter (``yaml.safe_dump`` would only ever write ``null``).
+I3_TOKEN = "pli3null7q"
+I3_RAW_ROWS: dict[str, str] = {
+    "rb-i3-null": "privacy: null",
+    "rb-i3-tilde": "privacy: ~",
+    "rb-i3-bare": "privacy:",
+}
+#: Controls of the I3 vault (an explicit level each, plus a missing key).
+I3_CONTROL_ROWS: dict[str, object] = {
+    "rb-i3-public": "public",
+    "rb-i3-private": "local-private",
+    "rb-i3-missing": S.ABSENT,
+}
+#: ``(vault kind, clearance label, MEMFW_MCP_CLEARANCE)`` the I3 scenario reads with.
+I3_READS: tuple[tuple[str, str, str], ...] = (
+    ("default", "lp", "local-private"),
+    ("default", "full", "public,shared,local-private"),
+    ("legacy_public", "remote", "public,shared"),
+)
+#: The I3 read entries; the ``*_recall`` / ``*_two_stage`` ones carry timing keys.
+I3_ENTRIES: tuple[str, ...] = (
+    "cli_search",
+    "cli_recall",
+    "native_search_fts",
+    "native_search_two_stage",
+    "native_memory_get",
+)
+I3_LABELS: tuple[str, ...] = tuple(
+    f"i3_{kind}_{clr}_{entry}" for kind, clr, _ in I3_READS for entry in I3_ENTRIES
+)
+
+
+def i3_label_has_timing(label: str) -> bool:
+    """Whether an I3 label is compared with the volatile keys removed."""
+    return label.endswith("_cli_recall") or label.endswith("_two_stage")
+
+
+#: r8 (M3, M4): the candidate-apply outputs the rollback golden pins.
+CANDIDATE_LABELS: tuple[str, ...] = (
+    "m4_success_dry_run",
+    "m3_related_not_found_dry_run",
+    "m3_related_not_found_apply",
+)
 
 #: The fixed clock of the skill distillation (``--now``).
 SKILL_NOW = "2026-01-20T00:00:00Z"
@@ -762,11 +833,15 @@ def collect_exports(vault: Path, root: Path) -> tuple[dict[str, str], dict[str, 
     okf_out = base / f"{stem}-export-okf"
     obsidian_out = base / f"{stem}-export-obsidian"
     projection_out = base / f"{stem}-export-projection"
+    qmd1_skip_out = base / f"{stem}-export-projection-qmd1-skip"
+    qmd1_default_out = base / f"{stem}-export-projection-qmd1-default"
+    qmd1 = {"MEMFW_CATALOG_ADMIT_QMD": "1"}
     plans = (
         (
             "export_okf",
             ("okf", "export", str(okf_out), "-r", v, "--clearance", S.REMOTE_CLEARANCE),
             okf_out,
+            None,
         ),
         (
             "export_obsidian",
@@ -781,6 +856,7 @@ def collect_exports(vault: Path, root: Path) -> tuple[dict[str, str], dict[str, 
                 S.REMOTE_CLEARANCE,
             ),
             obsidian_out,
+            None,
         ),
         (
             "export_projection",
@@ -797,12 +873,45 @@ def collect_exports(vault: Path, root: Path) -> tuple[dict[str, str], dict[str, 
                 "local-private",
             ),
             projection_out,
+            None,
+        ),
+        (
+            "export_projection_qmd1_skip",
+            (
+                "projection",
+                "export",
+                "-r",
+                v,
+                "--out",
+                str(qmd1_skip_out),
+                "--lifecycle-source",
+                str(lifecycle),
+                "--skip-privacy",
+                "local-private",
+            ),
+            qmd1_skip_out,
+            qmd1,
+        ),
+        (
+            "export_projection_qmd1_default",
+            (
+                "projection",
+                "export",
+                "-r",
+                v,
+                "--out",
+                str(qmd1_default_out),
+                "--lifecycle-source",
+                str(lifecycle),
+            ),
+            qmd1_default_out,
+            qmd1,
         ),
     )
     texts: dict[str, str] = {}
     ids: dict[str, list[str]] = {}
-    for label, args, out_dir in plans:
-        proc = S.run_cli(*args)
+    for label, args, out_dir, env in plans:
+        proc = S.run_cli(*args, env=env)
         blob = product_text(out_dir)
         texts[label] = (
             f"rc={proc.returncode}\n{normalize_export(proc.stdout)}\n--- products ---\n{blob}"
@@ -930,6 +1039,173 @@ def run_skill_scenario(root: Path) -> dict[str, Any]:
     }
 
 
+def _write_raw_privacy_row(vault: Path, mid: str, raw_line: str) -> None:
+    """One memory whose frontmatter carries ``raw_line`` verbatim (I3 spellings)."""
+    head = S.frontmatter(mid, title=f"pl-i3-title-{mid}")
+    closing = "---\n\n"
+    if not head.endswith(closing):  # pragma: no cover - defensive
+        raise AssertionError(f"unexpected frontmatter layout: {head[-40:]!r}")
+    text = head[: -len(closing)] + raw_line + "\n" + closing + f"{I3_TOKEN}-{mid}\n"
+    memories = Path(vault) / "memories"
+    memories.mkdir(parents=True, exist_ok=True)
+    (memories / f"{mid}.md").write_text(text, encoding="utf-8")
+    parsed = S.parse_frontmatter(memories / f"{mid}.md")
+    if "privacy" not in parsed or parsed["privacy"] is not None:
+        raise AssertionError(f"{raw_line!r} did not load as a YAML null privacy key: {parsed!r}")
+
+
+def _build_i3_vault(root: Path, *, legacy_public: bool) -> Path:
+    vault = S.init_vault(Path(root))
+    for mid, raw_line in I3_RAW_ROWS.items():
+        _write_raw_privacy_row(vault, mid, raw_line)
+    for mid, level in I3_CONTROL_ROWS.items():
+        S.write_memory(
+            vault, mid, f"{I3_TOKEN}-{mid}\n", privacy=level, title=f"pl-i3-title-{mid}"
+        )
+    if legacy_public:
+        S.cli_ok("privacy", "legacy-default", "public", "--root", vault)
+    write_switches(vault, off=True)
+    S.rebuild_index(vault)
+    return vault
+
+
+def _mcp_result_text(response: dict[str, Any]) -> str:
+    """A ``tools/call`` answer without its JSON-RPC id (result or error kept)."""
+    kept = {key: response[key] for key in ("result", "error") if key in response}
+    return json.dumps(kept, sort_keys=True, ensure_ascii=False)
+
+
+def run_i3_scenario(root: Path) -> dict[str, str]:
+    """I3: YAML-null spellings with both switches off, read as on the baseline.
+
+    Card agy-sliceA-r8, Requirement「开关关闭时 null 隐私值按基线处理（I3）」--
+    Scenario「完整 clearance 能读到自己的 null 条目」.  The outputs are compared
+    with the v0.8.2 golden (byte for byte, timing keys removed where present).
+    """
+    root = Path(root)
+    vaults = {
+        "default": _build_i3_vault(root.parent / f"{root.name}-i3", legacy_public=False),
+        "legacy_public": _build_i3_vault(
+            root.parent / f"{root.name}-i3-legacy", legacy_public=True
+        ),
+    }
+    ids = (*I3_RAW_ROWS, *I3_CONTROL_ROWS)
+    out: dict[str, str] = {}
+    for kind, clr, clearance in I3_READS:
+        vault = vaults[kind]
+        v = str(vault)
+        env = {"MEMFW_MCP_CLEARANCE": clearance}
+        prefix = f"i3_{kind}_{clr}"
+        proc = S.run_cli("search", I3_TOKEN, "-r", v, "-n", "50", "--json", env=env)
+        out[f"{prefix}_cli_search"] = f"rc={proc.returncode}\n{proc.stdout}"
+        proc = S.run_cli("recall", I3_TOKEN, "-r", v, "-n", "50", "--json", env=env)
+        out[f"{prefix}_cli_recall"] = f"rc={proc.returncode}\n{proc.stdout}"
+        with S.mcp_session(vault, clearance=clearance) as session:
+            out[f"{prefix}_native_search_fts"] = session.call_text(
+                "memory_search", {"query": I3_TOKEN, "limit": 50, "mode": "fts"}
+            )
+            out[f"{prefix}_native_search_two_stage"] = session.call_text(
+                "memory_search", {"query": I3_TOKEN, "limit": 50, "mode": "two_stage"}
+            )
+            gets = {
+                mid: _mcp_result_text(session.call("memory_get", {"memory_id": mid}))
+                for mid in ids
+            }
+        out[f"{prefix}_native_memory_get"] = json.dumps(gets, sort_keys=True, ensure_ascii=False)
+    return out
+
+
+def stage_remember_candidate(
+    vault: Path, name: str, body: str, *, related: list[str], suggestions: list[tuple[str, str]]
+) -> Path:
+    """A ``_candidates/remember`` file of the shape ``memory_remember`` stages."""
+    path = Path(vault) / "_candidates" / "remember" / f"{name}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "---",
+        f"title: pl-rb-candidate-{name}",
+        f"proposal_id: prop-rb-{name}",
+        "source: synthetic",
+        "content_hash: sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest(),
+    ]
+    if related:
+        lines.append("related:")
+        lines += [f"  - {r}" for r in related]
+    if suggestions:
+        lines.append("suggestions:")
+        for mid, title in suggestions:
+            lines += [
+                f"  - memory_id: {mid}",
+                f"    title: {title}",
+                "    kind: lexical",
+                "    score: 0.5",
+            ]
+    lines += ["---", "", body]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+#: Titles of the two memories the M3/M4 candidates suggest (unique markers).
+CAND_DEAD_TITLE = "pl-rb-deleted-suggested-title"
+CAND_LIVE_TITLE = "pl-rb-live-suggested-title"
+
+
+def run_candidate_scenario(root: Path) -> dict[str, str]:
+    """M3 and M4 with both switches off: candidate-apply prints the baseline bytes.
+
+    Two candidates are staged while both suggested memories exist; one of the
+    memories is then deleted.  ``ok`` has no ``related`` entry, so its dry run
+    succeeds (M4); ``rel`` names a memory that does not exist, so it is refused
+    with ``related_not_found`` (M3, dry run and ``--apply``).  Construction after
+    the audit repro the card names (``tombstone/repro/D/r4x.py``), on synthetic
+    data only.
+    """
+    vault = S.init_vault(Path(root).parent / f"{Path(root).name}-candidate")
+    write_switches(vault, off=True)
+    v = str(vault)
+    S.cli_ok(
+        "add", "--id", "rb-cand-dead", "--title", CAND_DEAD_TITLE,
+        "--body", f"{CAND_TOKEN} body of the suggested memory that is deleted",
+        "-r", v, "--apply",
+    )
+    S.cli_ok(
+        "add", "--id", "rb-cand-live", "--title", CAND_LIVE_TITLE,
+        "--body", f"{CAND_TOKEN} body of the suggested memory that stays",
+        "-r", v, "--apply",
+    )
+    suggestions = [("rb-cand-dead", CAND_DEAD_TITLE), ("rb-cand-live", CAND_LIVE_TITLE)]
+    ok = stage_remember_candidate(
+        vault, "ok", f"{CAND_TOKEN} an unrelated note about kites", related=[],
+        suggestions=suggestions,
+    )
+    rel = stage_remember_candidate(
+        vault, "rel", f"{CAND_TOKEN} an unrelated note about tides",
+        related=["00000000-0000-0000-0000-00000000dead"], suggestions=suggestions,
+    )
+    S.cli_ok("delete", "rb-cand-dead", "-r", v, "--apply")
+    out: dict[str, str] = {}
+    for label, args in (
+        ("m4_success_dry_run", ("candidate-apply", ok, "-r", v)),
+        ("m3_related_not_found_dry_run", ("candidate-apply", rel, "-r", v)),
+        ("m3_related_not_found_apply", ("candidate-apply", rel, "-r", v, "--apply")),
+    ):
+        proc = S.run_cli(*args)
+        out[label] = f"rc={proc.returncode}\n{proc.stdout}"
+    return out
+
+
+def product_chunks(text: str) -> dict[str, str]:
+    """``== <path>`` sections of a stored export product, keyed by normalised path."""
+    _, _, blob = text.partition("--- products ---\n")
+    chunks: dict[str, str] = {}
+    for part in re.split(r"(?m)^== ", blob):
+        if not part:
+            continue
+        rel, _, body = part.partition("\n")
+        chunks[rel] = body
+    return chunks
+
+
 def output_matches(got: str, want: str) -> tuple[bool, str]:
     """Compare two ``rc=<n>\n<stdout>`` blobs the way the rollback promise asks.
 
@@ -983,6 +1259,8 @@ def snapshot_all(root: Path) -> dict[str, Any]:
     dream = run_dream_scenario(root.parent / f"{root.name}-dream")
     skill = run_skill_scenario(root.parent / f"{root.name}-skill")
     handoff = run_handoff_scenario(root.parent / f"{root.name}-handoff")
+    i3 = run_i3_scenario(root)
+    candidate = run_candidate_scenario(root)
 
     normalized: list[str] = []
     root_text = str(root)
@@ -996,7 +1274,13 @@ def snapshot_all(root: Path) -> dict[str, Any]:
         if changed:
             exports[label] = new_text
             normalized.append(label)
-    for section_name, section in (("tombstone", tombstone), ("skill", skill), ("handoff", handoff)):
+    for section_name, section in (
+        ("tombstone", tombstone),
+        ("skill", skill),
+        ("handoff", handoff),
+        ("i3", i3),
+        ("candidate", candidate),
+    ):
         for key, value in list(section.items()):
             if not isinstance(value, str):
                 continue
@@ -1015,5 +1299,7 @@ def snapshot_all(root: Path) -> dict[str, Any]:
         "skill": skill,
         "handoff": handoff,
         "help": help_texts,
+        "i3": i3,
+        "candidate": candidate,
         "normalized_labels": sorted(set(normalized)),
     }
