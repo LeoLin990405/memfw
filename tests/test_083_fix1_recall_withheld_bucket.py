@@ -11,6 +11,7 @@ the switch.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -48,7 +49,8 @@ def _vault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, switch: str | None) 
 
 
 def _recall_withheld(vault: Path, clearance: frozenset[str]) -> dict[str, Any]:
-    recall = Gateway(vault, clearance=clearance)._tool_handler("recall", started_mono=0.0)
+    gateway = Gateway(vault, clearance=clearance)
+    recall = gateway._tool_handler("recall", started_mono=time.monotonic())
     assert recall is not None
     result = recall({"query": TOKEN, "limit": 20})
     assert "m-anchor" not in {row.get("id") for row in result["results"]}
