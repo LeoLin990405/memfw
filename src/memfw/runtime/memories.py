@@ -288,7 +288,14 @@ def related_memories(
             visible=visible,
             max_neighbors=50,
         )
-    except (RelatedProjectionError, sqlite3.Error, OSError, json.JSONDecodeError, TypeError) as exc:
+    except (
+        RelatedProjectionError,
+        sqlite3.Error,
+        OSError,
+        json.JSONDecodeError,
+        TypeError,
+        RecursionError,
+    ) as exc:
         raise RelatedUnavailableError from exc
     return {"memory_id": memory_id, "related": found}
 
