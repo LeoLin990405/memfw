@@ -197,12 +197,18 @@ def _read_sidecar_text(path: Path) -> str:
 
     Opened non-blocking and checked with ``fstat`` first, so a FIFO (or a
     device, or a directory) in its place is unreadable instead of a hang.
+    The descriptor is closed on every path (``os.fdopen`` does not close it
+    when it refuses a directory).
     """
 
-    with os.fdopen(os.open(path, os.O_RDONLY | _NONBLOCK), "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+    fd = os.open(path, os.O_RDONLY | _NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise TombstoneUnreadable()
-        raw = stream.read()
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read()
+    finally:
+        os.close(fd)
     return raw.decode("utf-8")
 
 
