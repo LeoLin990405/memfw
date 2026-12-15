@@ -311,8 +311,9 @@ def walk_files(
     (the tree's own content rule); a directory that cannot be listed raises
     :class:`Unverified`. ``skip_top`` names subdirectories of ``base`` not
     entered. ``skip_dir``, when given, is called with ``(path, None)`` before
-    entering a subdirectory and with ``(path, listing)`` after listing a
-    directory; returning True skips the directory and its subtree.
+    entering a subdirectory and with ``(path, listing)`` after listing it;
+    returning True skips the subdirectory and its subtree. It is never called
+    for ``base`` itself: the scan root is always scanned.
     """
 
     stack: list[tuple[Path, bool]] = [(base, True)]
@@ -323,7 +324,7 @@ def walk_files(
         listing = entries(current)
         if listing is None:
             continue
-        if skip_dir is not None and skip_dir(current, listing):
+        if not top and skip_dir is not None and skip_dir(current, listing):
             continue
         subdirs: list[Path] = []
         for entry in listing:
