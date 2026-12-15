@@ -4,8 +4,8 @@ The suite is black box.  It never imports memfw: every observation comes
 from a real memfw / memfw-mcp / memfw-adapter-bm25s process started as a
 subprocess, plus the public JSON those commands print and the files they
 write.  Nothing here imports src/ or packages/; an adapter whose console
-script is not installed runs from its source tree in a child process (see
-ADAPTER_SOURCES).
+script is not installed runs from its source tree in a child process, with a
+warning, or fails under MEMFW_DELETE_CASCADE_STRICT=1 (see command_for).
 
 Isolation rules every helper obeys:
 
@@ -115,10 +115,10 @@ def command_for(binary: Path) -> tuple[list[str], dict[str, str]]:
     """argv prefix and extra environment that run one CLI under test.
 
     The installed console script wins.  Without it, an adapter listed in
-    ADAPTER_SOURCES runs from its source tree: ``python -c`` calling the same
-    main() the console script calls, with the source directory first on
-    PYTHONPATH.  argparse prog is fixed inside each main(), so usage and error
-    text are the same either way.
+    ADAPTER_SOURCES runs from its source tree (``python -c`` calling the same
+    main() the console script calls, source directory first on PYTHONPATH;
+    argparse prog is fixed in main(), so usage and error text match), and
+    _fallback_module says so: a warning, or a failure under STRICT_ENV=1.
     """
 
     if binary.is_file():
@@ -128,7 +128,7 @@ def command_for(binary: Path) -> tuple[list[str], dict[str, str]]:
         raise AssertionError(
             MISSING_BINARY.format(name=binary.name, bin_dir=BIN_DIR, source=source)
         )
-    module = ADAPTER_SOURCES[binary.name][1]
+    module = _fallback_module(binary.name, source)
     launcher = f"import sys; from {module} import main; sys.exit(main())"
     inherited = os.environ.get("PYTHONPATH")
     pythonpath = str(source) + (os.pathsep + inherited if inherited else "")
@@ -138,8 +138,8 @@ def command_for(binary: Path) -> tuple[list[str], dict[str, str]]:
 def require_binaries(*names: str) -> None:
     """Fail loudly, never skip, when a binary the suite measures is absent.
 
-    An adapter counts as present when its console script is installed or its
-    source tree is in this checkout (see ADAPTER_SOURCES).
+    An adapter counts as present when its console script is installed or (not
+    under STRICT_ENV=1) its source tree is in this checkout (ADAPTER_SOURCES).
     """
 
     for name in names:
@@ -150,10 +150,10 @@ def require_binaries(*names: str) -> None:
 # filesystem capabilities
 # ---------------------------------------------------------------------------
 
-#: Set to 1 to turn every capability skip of this suite into a failure, for a
-#: run that must measure every scenario (for example the local acceptance run
-#: on a case-insensitive macOS volume).  Read in the pytest process only; the
-#: subprocess environment drops MEMFW_* names and never needs it.
+#: Set to 1 for a run that must measure every scenario as installed (for example
+#: the local acceptance run on a case-insensitive macOS volume): every capability
+#: skip becomes a failure, and so does an adapter console script that is missing
+#: (no source fallback).  Read in this process only; the CLIs never need it.
 STRICT_ENV = "MEMFW_DELETE_CASCADE_STRICT"
 
 
@@ -1121,3 +1121,48 @@ def related_vector_rowids(db: Path) -> set[int]:
     finally:
         connection.close()
     return {int(row[0]) for row in rows}
+
+
+# ---------------------------------------------------------------------------
+# binaries: the adapter source fallback is never silent (0.8.2 release audit r3
+# m-2).  Kept at the end of the module so that the line numbers pinned in
+# tests/docs_leak_allowlist.json for this file do not move.
+# ---------------------------------------------------------------------------
+
+
+class AdapterSourceFallbackWarning(UserWarning):
+    """An adapter CLI ran from its source tree instead of its console script."""
+
+
+#: Raised under STRICT_ENV=1 when an adapter console script is not installed.
+MISSING_CONSOLE_SCRIPT = (
+    "{strict}=1 要求适配器入口脚本已安装：{bin_dir} 里没有 {name}。"
+    "严格模式不走源码回退（{source}）；装上这个适配器包，或不设 {strict} 改走源码回退。"
+)
+
+#: Warned (when STRICT_ENV is not 1) for every adapter launch from source.
+SOURCE_FALLBACK = (
+    "{name} 走源码回退：{bin_dir} 里没有这个入口脚本，改用 {python} -c 运行 {module} 的 main()"
+    "（{source} 排在 PYTHONPATH 最前），这次测的不是安装好的入口脚本；设 {strict}=1 时这里会失败。"
+)
+
+
+def _fallback_module(name: str, source: Path) -> str:
+    """The module whose main() stands in for a missing adapter console script.
+
+    Under STRICT_ENV=1 the fallback is refused: an AssertionError names the
+    missing console script and the directory searched.  Otherwise every
+    fallback launch raises an AdapterSourceFallbackWarning naming the adapter,
+    the directory searched and the source directory used; pytest lists it in
+    its warnings summary, and a capture script run by hand prints it on stderr.
+    """
+
+    import warnings
+
+    module = ADAPTER_SOURCES[name][1]
+    fields = {"name": name, "bin_dir": BIN_DIR, "source": source, "strict": STRICT_ENV}
+    if strict_mode():
+        raise AssertionError(MISSING_CONSOLE_SCRIPT.format(**fields))
+    message = SOURCE_FALLBACK.format(python=_interpreter(), module=module, **fields)
+    warnings.warn(message, AdapterSourceFallbackWarning, stacklevel=2)
+    return module
