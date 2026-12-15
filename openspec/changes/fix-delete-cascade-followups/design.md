@@ -61,6 +61,7 @@ Without this change: (a) deleted memory IDs, tenants, and privacy levels linger 
   2. Skips any directory (and its subtree) whose `os.scandir` listing directly contains an entry named `ledger.jsonl` regardless of entry type (regular file, symlink, broken symlink, directory, etc.), without ever opening or `stat`-ing `ledger.jsonl`.
   - Unlistable non-`_trash` directories (e.g. `_candidates/ocr/` mode `0000`) fail `entries()`, failing the `candidates` step in `cascade_delete` and reporting `unreadable >= 1` in `forget residue`, because whether `ledger.jsonl` is inside cannot be determined.
   - `residue._strict_candidates` calls `cascade.candidate_files`, so both delete and residue share the exact same rule.
+  - **Repair round 1 (2026-12-15, 0.8.3-a audit I-1; planner ruling)**: the scan root `<vault>/_candidates/` itself never takes part in rules 1–2; they apply only to directories below it, at any depth. Before this, a `ledger.jsonl` directly in the root skipped the whole candidate tree, so a delete left memfw's own pending candidates unmarked and `forget residue` reported `clean: true` where v0.8.2 reported the pending candidates. `walk_files` no longer passes its base to `skip_dir`; `candidate_files` is its only caller that passes one.
 - **Alternatives rejected**:
   - Skipping only `_trash`: still marks live OCR `note.md` and fails on `candidate.json`.
   - Only marking candidates with frontmatter `status`: breaks G3 coverage of non-OCR Markdown candidates lacking `status`.
@@ -94,6 +95,7 @@ Without this change: (a) deleted memory IDs, tenants, and privacy levels linger 
 - **Rebuild vs delete race window**: `edges.rebuild` holds the vault lock only during `read_vault` and replaces the projection file after releasing the lock. A concurrent `delete` between read and replace can leave deleted edges in the projection; `forget residue` detects this and advises `memfw graph rebuild`.
 - **Pre-existing v0.8.2 marks**: OCR candidates or notes already marked `target-deleted` under v0.8.2 are not cleaned up automatically.
 - **Directory convention dependency**: Skipping relies on `_trash` directory name and `ledger.jsonl` entry presence; future adapters under `_candidates/` using other layouts must either include `ledger.jsonl` or stage outside the vault.
+- **OCR root set to `<vault>/_candidates` itself** (a layout the OCR adapter README already advises against): the root is always scanned (repair round 1), so OCR candidates written directly into it are marked `target-deleted` exactly as in v0.8.2, and an approval can carry that mark into the note. Put the OCR `candidates_dir` outside the vault, or in a subdirectory of `_candidates/` (which keeps its `ledger.jsonl` and is skipped).
 
 ## 8. D0 Ruling & Deviations (偏离节)
 
