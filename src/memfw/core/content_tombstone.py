@@ -35,6 +35,8 @@ SIDECAR_DIR = ".memfw"
 SIDECAR_NAME = "content-tombstones.jsonl"
 _MAX_LINES = 400
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+#: Opening a FIFO for reading waits for a writer; this flag makes it return at once.
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
 _HEX_HASH = re.compile(r"^[0-9a-f]{64}$")
 
@@ -141,7 +143,7 @@ def ensure_sidecar_append_safe(root: Path) -> None:
         if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
             raise TombstoneUnreadable()
         try:
-            file_fd = os.open(SIDECAR_NAME, os.O_RDONLY | _NOFOLLOW, dir_fd=dir_fd)
+            file_fd = os.open(SIDECAR_NAME, os.O_RDONLY | _NONBLOCK | _NOFOLLOW, dir_fd=dir_fd)
         except FileNotFoundError:
             return
         info = os.fstat(file_fd)
@@ -190,12 +192,26 @@ def append_sidecar(root: Path, digest: str, memory_id: str, event_id: str) -> No
         os.close(fd)
 
 
+def _read_sidecar_text(path: Path) -> str:
+    """The sidecar's text. Only a regular file is read (a symlink is followed).
+
+    Opened non-blocking and checked with ``fstat`` first, so a FIFO (or a
+    device, or a directory) in its place is unreadable instead of a hang.
+    """
+
+    with os.fdopen(os.open(path, os.O_RDONLY | _NONBLOCK), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise TombstoneUnreadable()
+        raw = stream.read()
+    return raw.decode("utf-8")
+
+
 def _hashes_from_sidecar(root: Path) -> set[str]:
     path = sidecar_path(root)
     if not path.exists():
         return set()
     try:
-        text = path.read_text(encoding="utf-8")
+        text = _read_sidecar_text(path)
     except (OSError, UnicodeError) as exc:
         raise TombstoneUnreadable() from exc
     found: set[str] = set()
