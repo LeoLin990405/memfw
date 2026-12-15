@@ -1452,11 +1452,29 @@ def _residue(app: Any, runner: Any, memory_id: str, vault: Path, *extra: str) ->
     return result
 
 
-def test_forget_residue_reports_the_documented_exit_codes(tmp_path) -> None:
+def test_forget_residue_reports_the_documented_exit_codes(tmp_path, monkeypatch) -> None:
     """docs/v1-integration.md :513-527: 0 clean, 1 residue, 2 usage error, 3 live.
 
     Measured on ``main@2eae7a8a``.
+
+    HOME is isolated (0.8.3-a card ``agy-g3f``, question QT1): residue of an
+    absent id also scans the other vault keys under ``~/.local/share/memfw``
+    (``edges`` since ``fix-delete-cascade-followups``), so files an earlier
+    run left in the process HOME used to turn "clean" into residue for this
+    in-process call.  Measured: those stores follow ``$HOME``, not
+    ``XDG_*``; the XDG directories are pinned under the same HOME anyway.
     """
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for name, sub in (
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_CACHE_HOME", ".cache"),
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_STATE_HOME", ".local/state"),
+    ):
+        monkeypatch.setenv(name, str(home / sub))
+    monkeypatch.delenv("MEMFW_CACHE_DIR", raising=False)
     app, runner = _app_and_runner()
     vault = _synthetic_vault(tmp_path)
 
@@ -1493,7 +1511,7 @@ def test_forget_residue_reports_the_documented_exit_codes(tmp_path) -> None:
     assert residue.exit_code == 1
 
 
-def test_forget_residue_covers_the_new_projections(tmp_path) -> None:
+def test_forget_residue_covers_the_new_projections(tmp_path, monkeypatch) -> None:
     """The residue check now covers the catalogue, bm25s and the candidates.
 
     This test used to be the current-state tripwire
@@ -1537,7 +1555,23 @@ def test_forget_residue_covers_the_new_projections(tmp_path) -> None:
     related, catalog and bm25s); with no path argument and no other vault key
     the only origin it could truthfully carry is ``default``, so an ``origin``
     is allowed to be absent or ``default`` and nothing else.
+
+    HOME is isolated (question QT1): with no other vault key in it, the
+    ``edges`` check is the single placeholder no matter what an earlier run
+    left in the process HOME.  Measured: the per-user stores follow
+    ``$HOME``, not ``XDG_*``; the XDG directories are pinned under it anyway.
     """
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for name, sub in (
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_CACHE_HOME", ".cache"),
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_STATE_HOME", ".local/state"),
+    ):
+        monkeypatch.setenv(name, str(home / sub))
+    monkeypatch.delenv("MEMFW_CACHE_DIR", raising=False)
     app, runner = _app_and_runner()
     vault = _synthetic_vault(tmp_path)
 
