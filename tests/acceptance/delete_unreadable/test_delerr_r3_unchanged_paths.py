@@ -19,6 +19,7 @@ from delerr_support import (
     assert_deleted,
     assert_matches_golden,
     assert_no_leak,
+    assert_vault_unreadable,
     precondition_content_unreadable,
     prepare_keep_0000,
     require_non_root,
@@ -79,13 +80,12 @@ def test_s12_unreadable_file_and_nonexistent_id(
     Requirement: 成功路径与其他失败路径与 v0.8.2 一致
     Scenario: 读不到的文件与不存在的 id 同时出现
 
-    The spec allows either the S11 output or the one vault_unreadable line
-    (exit 2), and never a traceback.  Which one is left to the developer's
-    design notes, which this black-box suite does not read; the test accepts
-    exactly those two shapes.  One pytest run sees one interpreter, so "both
-    interpreters agree" is not provable here: two green runs could have taken
-    different branches.  The branch taken is recorded as the junit suite property
-    ``s12_branch`` (run with --junitxml and compare the two files; README.md).
+    r2 (planner ruling 2026-12-15 on QUESTION [1], audit M-1): the only
+    accepted outcome is the requirement-1 shape -- stdout empty, stderr exactly
+    ``error: vault_unreadable``, exit 2, no traceback or path, vault and derived
+    stores unchanged, no ``.pending.json``.  The S11 "not found" output is no
+    longer accepted.  Which shape the run produced is still recorded as the
+    junit suite property ``s12_branch`` (a record only; it does not decide).
     """
 
     require_non_root()
@@ -110,13 +110,4 @@ def test_s12_unreadable_file_and_nonexistent_id(
     )
     branch = "nonexistent" if as_nonexistent else "vault_unreadable" if as_unreadable else "other"
     record_testsuite_property("s12_branch", branch)
-    assert_no_leak(run, world, names=(KEEP_ID,))
-    assert as_nonexistent or as_unreadable, (
-        "输出既不是「不存在的 id」金样，也不是一行 error: vault_unreadable（退出码 2）\n"
-        + run.describe()
-    )
-    assert not world.pending_file().exists(), "失败后留下了 .pending.json"
-    after = world.snapshot()
-    diff = snapshot_diff(before["vault"], after["vault"])
-    diff += snapshot_diff(before["home"], after["home"])
-    assert not diff, "失败的删除改动了 vault / 派生库：\n" + "\n".join(diff)
+    assert_vault_unreadable(run, world, before, names=(KEEP_ID,))

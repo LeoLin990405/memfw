@@ -53,7 +53,7 @@
 
 共 13 条测试。
 
-失败关闭形态（S1、S2、S9）逐条断言：stdout 为空；stderr 恰为 `error: vault_unreadable\n`；退出码 2；
+失败关闭形态（S1、S2、S9、S12）逐条断言：stdout 为空；stderr 恰为 `error: vault_unreadable\n`；退出码 2；
 输出不含 `Traceback`、不含 `/` 开头的路径、不含本测试自建的 vault / 沙箱 / HOME / TMPDIR / 仓库 /
 venv 的真实绝对路径（先去掉换行与制表框字符再做子串检查，防止被折行的路径漏检）、不含读不到的条目名；
 不留 `.pending.json`；`m-del` 仍在；vault 与 HOME 快照前后相同。
@@ -67,9 +67,13 @@ MEMFW_VENV=<py3.14 venv> tests/acceptance/run_at_ref.sh delete_unreadable <ref> 
 MEMFW_VENV=<py3.11 venv> tests/acceptance/run_at_ref.sh delete_unreadable <ref> -p no:xdist -rfE
 ```
 
-规格要求「两版 Python 结果相同」：同一套测试在两个解释器上各跑一次，期望值相同。S12 允许两种
-输出之一，一次运行只能看到一个解释器，所以它把走到的分支记成 junit 测试套件属性 `s12_branch`；加
-`--junitxml=<file>` 跑两次，比较两个文件里的 `s12_branch` 即可确认两版一致。
+规格要求「两版 Python 结果相同」：同一套测试在两个解释器上各跑一次，期望值相同，每条场景只有
+唯一的期望结果，所以两版都绿即两版一致。
+
+S12（r2 修订）：规格原文允许「不存在的 id」输出或一行 `error: vault_unreadable` 二选一；规划方
+2026-12-15 裁定（T 的 QUESTION [1]，审计 M-1）定为唯一结果 `error: vault_unreadable`、退出码 2，
+本套件按此断言，与 S1 同一组失败关闭断言，不再接受「不存在的 id」输出。实际输出的形态仍记成 junit
+测试套件属性 `s12_branch`（`nonexistent` / `vault_unreadable` / `other`），只作记录，不参与判定。
 
 ## 预期结果
 
@@ -96,4 +100,5 @@ MEMFW_BIN=<venv>/bin/memfw <venv>/bin/python <suite dir>/delerr_capture.py <新�
 - 只在 macOS/APFS 上实测过；Linux 上 chmod 语义相同，但没有跑过。
 - 套件只覆盖 `delete`（规格范围）；其他写命令、只读 vault 上的 `graph rebuild` 与 corroboration
   重建遇到读不到的条目时的输出不在本套件断言范围内。
-- `delete --dry-run` 遇到读不到的条目时的行为规格没有写，本套件不断言。
+- `delete --dry-run` 遇到读不到的条目：规划方 2026-12-15 裁定（T 的 QUESTION [2]）不在本 change
+  范围、行为不变，本套件不断言。
