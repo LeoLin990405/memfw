@@ -156,6 +156,11 @@ def test_related_refuses_other_tenant_source_and_neighbours(tmp_path: Path, monk
     repository.add("Mine", "alpha fact", memory_id="mine", tenant="tenant-a")
     repository.add("Peer", "alpha peer", memory_id="peer", tenant="tenant-a")
     repository.add("Other", "beta fact", memory_id="other", tenant="tenant-b")
+    # This white-box case patches RelatedIndex.related, which only the
+    # switch-off path calls; privacy.related_from_vault (default on) reads the
+    # derived store another way, covered by the real-index cases below.
+    with (root / "vault.yaml").open("a", encoding="utf-8") as handle:
+        handle.write("privacy:\n  related_from_vault: false\n")
     seen: dict[str, Any] = {}
 
     def fake_related(

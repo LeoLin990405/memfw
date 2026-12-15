@@ -356,14 +356,18 @@ def test_default_accept_output_has_no_zero_flip_trace() -> None:
 
 # sha256 of json.dumps(accept(...), sort_keys=True) on _five_wins_one_loss(),
 # computed with the baseline eval/tool/tuning.py of 3c168d4 (before zero_flip).
+# The recommendation fingerprint covers memfw_version, which was 0.8.1 then, so
+# the test pins it: the golden compares tuning.py, not the installed version.
 _BASELINE_ACCEPT_SHA256 = "0417de60f309de08522565fa063ef72dad92a9d328f5a4931c4544a19211d899"
+_BASELINE_MEMFW_VERSION = "0.8.1"
 
 
-def test_default_accept_matches_baseline_bytes() -> None:
+def test_default_accept_matches_baseline_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Scenario: 不选 zero_flip 时输出不变 (golden from the baseline module)."""
 
     import hashlib
 
+    monkeypatch.setattr(_tuning(), "_memfw_version", lambda: _BASELINE_MEMFW_VERSION)
     rec, held, backend, _loser = _five_wins_one_loss()
     plain = _tuning().accept(held, backend, rec, split="held-out")
     text = json.dumps(plain, sort_keys=True)

@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from memfw.core.repository import Repository
+from memfw.storage.transactions import VaultUnreadableError
 
 
 def _vault(tmp_path: Path) -> Repository:
@@ -56,8 +57,11 @@ def test_a_non_tmp_file_that_vanishes_mid_walk_still_raises(
         return real(self)
 
     monkeypatch.setattr(Path, "read_bytes", vanish)
-    with pytest.raises(FileNotFoundError):
+    # Only *.tmp may vanish quietly. Anything else still raises, now as the
+    # path-free VaultUnreadableError (an OSError) from fix-delete-apply-unreadable-traceback.
+    with pytest.raises(VaultUnreadableError) as raised:
         repository._tree_fingerprint()
+    assert raised.value.filename is None
 
 
 def test_fingerprint_survives_a_concurrent_tmp_creator_and_deleter(tmp_path: Path) -> None:
