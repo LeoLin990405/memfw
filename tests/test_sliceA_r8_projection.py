@@ -177,6 +177,49 @@ def test_r8_nr7_1_qmd0_skip_unknown_meta_public_and_lp_kept(
         assert tokens[f"public-{mk}"] in text, f"public-{mk} was over-withheld"
     assert tokens["public-unk"] not in text
 
+    # The original N-r7-1 trigger (audit #3 I-1): the lifecycle source mirrors a
+    # malformed frontmatter value (what a generated memory-meta-index holds). A
+    # malformed value *is* local-private, so under '--skip-privacy unknown' it
+    # is written exactly like the explicit local-private control row.
+    mirrored: dict[str, Any] = {"lp": "local-private"}
+    mirrored.update({mk: value for mk, (value, _) in _NR7_1_MALFORMED.items()})
+    m_vault, m_meta, m_tokens = _setup_meta_vault(
+        tmp_path / "mirrors", fm_privacies=("local-private",), meta_entries=mirrored
+    )
+    for mk, (_, literal) in _NR7_1_MALFORMED.items():
+        _rewrite_frontmatter_privacy(m_vault, f"synth/local-private-{mk}.md", literal)
+    m_res = projection.export_projection(
+        m_vault,
+        tmp_path / "mirrors" / "out",
+        lifecycle_source=m_meta,
+        policy=projection.ProjectionPolicy(skip_privacy=("unknown",)),
+        now=NOW,
+    )
+    m_text = _exported_text(m_res)
+    assert m_tokens["local-private-lp"] in m_text, "precondition: explicit lp must be written"
+    over_withheld = [mk for mk in _NR7_1_MALFORMED if m_tokens[f"local-private-{mk}"] not in m_text]
+    assert not over_withheld, f"meta mirroring malformed frontmatter over-withheld: {over_withheld}"
+
+
+#: N-r7-1 malformed privacy shapes: (meta value, the same value as a YAML literal).
+_NR7_1_MALFORMED: dict[str, tuple[Any, str]] = {
+    "blank": ("   ", "'   '"),
+    "num": (7, "7"),
+    "list": (["public"], "[public]"),
+    "bool": (True, "true"),
+    "map": ({"level": "public"}, "{level: public}"),
+}
+
+
+def _rewrite_frontmatter_privacy(vault: Path, rel: str, literal: str) -> None:
+    """Replace the ``privacy:`` frontmatter line of the memory tagged ``fleet_path:<rel>``."""
+
+    path = vault / "memories" / f"{projection.stable_id(rel)}.md"
+    text = path.read_text(encoding="utf-8")
+    old = "\nprivacy: local-private\n"
+    assert text.count(old) == 1, f"fixture: no single privacy line in {path.name}"
+    path.write_text(text.replace(old, f"\nprivacy: {literal}\n"), encoding="utf-8")
+
 
 def test_r8_m13_meta_empty_fail_closed_and_absent_null_not_tightened(
     tmp_path: Path,
