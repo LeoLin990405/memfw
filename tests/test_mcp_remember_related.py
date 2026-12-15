@@ -158,7 +158,8 @@ def test_related_refuses_other_tenant_source_and_neighbours(tmp_path: Path, monk
     repository.add("Other", "beta fact", memory_id="other", tenant="tenant-b")
     # This white-box case patches RelatedIndex.related, which only the
     # switch-off path calls; privacy.related_from_vault (default on) reads the
-    # derived store another way, covered by the real-index cases below.
+    # derived store another way. Tenant isolation on that path is covered by
+    # tests/test_memory_related_clearance.py and the G6 related_clearance suite.
     with (root / "vault.yaml").open("a", encoding="utf-8") as handle:
         handle.write("privacy:\n  related_from_vault: false\n")
     seen: dict[str, Any] = {}

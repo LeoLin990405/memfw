@@ -730,6 +730,20 @@
       "reason": "Negative leak assertion list checking spec-trace output excludes macOS temp prefixes"
     },
     {
+      "path": "tests/acceptance/unify-sqlite-snapshot/README.md",
+      "line": 61,
+      "rule": "home_path",
+      "sha256_prefix": "b61276de9441",
+      "reason": "Acceptance README lists the absolute-path markers its golden self-check rejects; not a real path"
+    },
+    {
+      "path": "tests/acceptance/unify-sqlite-snapshot/sqlitesnap_support.py",
+      "line": 1491,
+      "rule": "home_path",
+      "sha256_prefix": "ab82c50af321",
+      "reason": "Golden self-check marker tuple that rejects absolute paths in recorded goldens; not a real path"
+    },
+    {
       "path": "tests/acceptance/write_gate_070/test_write_gate_gaps_mx15.py",
       "line": 645,
       "rule": "secret_sk",
