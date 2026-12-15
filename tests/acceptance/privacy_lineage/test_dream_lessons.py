@@ -328,9 +328,7 @@ def _without_query_echo(payload: Any) -> Any:
     trimmed = {key: value for key, value in payload.items() if key != "query"}
     search = trimmed.get("search")
     if isinstance(search, dict) and "query" in search:
-        trimmed["search"] = {
-            key: value for key, value in search.items() if key != "query"
-        }
+        trimmed["search"] = {key: value for key, value in search.items() if key != "query"}
     return trimmed
 
 
@@ -344,9 +342,7 @@ def _search(vault: Path, query: str, *, remote: bool) -> tuple[list[str], str]:
         f"stdout:\n{proc.stdout[-2000:]}\nstderr:\n{proc.stderr[-2000:]}"
     )
     payload = pl_support.cli_json(proc)
-    text = json.dumps(
-        _without_query_echo(payload), ensure_ascii=False, sort_keys=True, default=str
-    )
+    text = json.dumps(_without_query_echo(payload), ensure_ascii=False, sort_keys=True, default=str)
     return pl_support.result_ids(payload), text
 
 
@@ -373,8 +369,7 @@ def _assert_lesson_marker_is_withheld_remotely(vault: Path, run: dict[str, Any])
     )
     remote_ids, remote_text = _search(vault, marker, remote=True)
     assert not (PRIVATE_EVENT_IDS & set(remote_ids)), (
-        "the source events are retrievable under a remote clearance\n"
-        f"ids: {remote_ids}"
+        f"the source events are retrievable under a remote clearance\nids: {remote_ids}"
     )
     assert marker not in remote_text, (
         f"the lesson's marker {marker!r} is retrievable under a remote "
@@ -549,8 +544,7 @@ def test_dream_lesson_from_sources_without_privacy_is_local_private(
         f"stdout:\n{default_proc.stdout[-1500:]}\nstderr:\n{default_proc.stderr[-1500:]}"
     )
     assert (
-        json.loads(default_proc.stdout).get("legacy_privacy_default")
-        == EXPECTED_LOCAL_PRIVATE
+        json.loads(default_proc.stdout).get("legacy_privacy_default") == EXPECTED_LOCAL_PRIVATE
     ), (
         "the fixture vault does not use the default privacy default\n"
         f"stdout:\n{default_proc.stdout[-1500:]}"

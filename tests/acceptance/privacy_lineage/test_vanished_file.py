@@ -277,13 +277,11 @@ def _assert_not_leaked(
         f"{_diagnostics(payload, label)}"
     )
     assert not found, (
-        f"{label}: the vanished row leaked {sorted(found)}\n"
-        f"{_diagnostics(payload, label)}"
+        f"{label}: the vanished row leaked {sorted(found)}\n{_diagnostics(payload, label)}"
     )
     snippets = [snippet for snippet in _snippets(payload) if vanished_marker in snippet]
     assert not snippets, (
-        f"{label}: the vanished row leaked a snippet: {snippets}\n"
-        f"{_diagnostics(payload, label)}"
+        f"{label}: the vanished row leaked a snippet: {snippets}\n{_diagnostics(payload, label)}"
     )
 
 
@@ -360,7 +358,7 @@ def _level_width(value: Any) -> int:
     label = value.strip().lower()
     for prefix in LEVEL_PREFIXES:
         if label.startswith(prefix):
-            label = label[len(prefix):].strip()
+            label = label[len(prefix) :].strip()
             break
     return LEVEL_WIDTH.get(label, -1)
 
@@ -530,9 +528,7 @@ def test_vanished_local_private_fleet_memory_search_fts(vanished_vault: Path) ->
             vanished_id=PRIVATE_ID,
             label="Fleet memory_search mode=fts (local-private row)",
         )
-        control = session.call_json(
-            "memory_search", {"query": CONTROL_MARKER, "mode": "fts"}
-        )
+        control = session.call_json("memory_search", {"query": CONTROL_MARKER, "mode": "fts"})
         _assert_control_visible(control, label="Fleet memory_search mode=fts control")
 
 
@@ -544,9 +540,7 @@ def test_vanished_local_private_fleet_memory_search_two_stage(vanished_vault: Pa
     entry point: mode=two_stage must drop the vanished hit as well.
     """
     with ps.mcp_session(vanished_vault, fleet=True) as session:
-        payload = session.call_json(
-            "memory_search", {"query": PRIVATE_MARKER, "mode": "two_stage"}
-        )
+        payload = session.call_json("memory_search", {"query": PRIVATE_MARKER, "mode": "two_stage"})
         _assert_not_leaked(
             payload,
             vanished_id=PRIVATE_ID,
@@ -559,9 +553,7 @@ def test_vanished_local_private_fleet_memory_search_two_stage(vanished_vault: Pa
             vanished_id=PRIVATE_ID,
             label="Fleet memory_search mode=two_stage (local-private row)",
         )
-        control = session.call_json(
-            "memory_search", {"query": CONTROL_MARKER, "mode": "two_stage"}
-        )
+        control = session.call_json("memory_search", {"query": CONTROL_MARKER, "mode": "two_stage"})
         _assert_control_visible(control, label="Fleet memory_search mode=two_stage control")
 
 
@@ -613,9 +605,7 @@ def test_vanished_public_row_fleet_memory_search_fts(vanished_vault: Path) -> No
             recovered_level="public",
             label="Fleet memory_search mode=fts (explicit public row)",
         )
-        control = session.call_json(
-            "memory_search", {"query": CONTROL_MARKER, "mode": "fts"}
-        )
+        control = session.call_json("memory_search", {"query": CONTROL_MARKER, "mode": "fts"})
         _assert_control_visible(control, label="Fleet memory_search mode=fts control")
 
 
@@ -629,9 +619,7 @@ def test_vanished_public_row_fleet_memory_search_two_stage(vanished_vault: Path)
     但其标签 SHALL NOT 宽于恢复出的级别」。
     """
     with ps.mcp_session(vanished_vault, fleet=True) as session:
-        payload = session.call_json(
-            "memory_search", {"query": PUBLIC_MARKER, "mode": "two_stage"}
-        )
+        payload = session.call_json("memory_search", {"query": PUBLIC_MARKER, "mode": "two_stage"})
         _assert_vanished_hit_dropped_or_released(
             payload,
             vanished_id=PUBLIC_ID,
@@ -640,9 +628,7 @@ def test_vanished_public_row_fleet_memory_search_two_stage(vanished_vault: Path)
             recovered_level="public",
             label="Fleet memory_search mode=two_stage (explicit public row)",
         )
-        control = session.call_json(
-            "memory_search", {"query": CONTROL_MARKER, "mode": "two_stage"}
-        )
+        control = session.call_json("memory_search", {"query": CONTROL_MARKER, "mode": "two_stage"})
         _assert_control_visible(control, label="Fleet memory_search mode=two_stage control")
 
 
@@ -731,15 +717,11 @@ def test_vanished_public_row_keeps_surviving_public_row_visible(vanished_vault: 
         for label, payload in (
             (
                 "Fleet memory_search mode=fts (control row)",
-                session.call_json(
-                    "memory_search", {"query": CONTROL_MARKER, "mode": "fts"}
-                ),
+                session.call_json("memory_search", {"query": CONTROL_MARKER, "mode": "fts"}),
             ),
             (
                 "Fleet memory_search mode=two_stage (control row)",
-                session.call_json(
-                    "memory_search", {"query": CONTROL_MARKER, "mode": "two_stage"}
-                ),
+                session.call_json("memory_search", {"query": CONTROL_MARKER, "mode": "two_stage"}),
             ),
             (
                 "Fleet memory_explore (control row)",

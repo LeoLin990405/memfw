@@ -183,9 +183,7 @@ _DREAM_ID_HASH = re.compile(r"-[0-9a-f]{8,}$")
 #: Wall-clock values a candidate file carries; they differ between two runs of
 #: the baseline itself, so they are replaced before a byte comparison (the key
 #: set is compared separately, so a ref cannot drop the keys unnoticed).
-_TIMESTAMP = re.compile(
-    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}:\d{2}|Z)"
-)
+_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}:\d{2}|Z)")
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 #: Candidate file names carry a compact wall-clock stamp (``20261205T225430Z``).
 _COMPACT_TIMESTAMP = re.compile(r"\d{8}T\d{6}Z")
@@ -239,7 +237,7 @@ def _root_variants(root_text: str) -> tuple[str, ...]:
     """Both macOS spellings of one temporary path (``/var/...``, ``/private/var/...``)."""
     variants = {root_text}
     if root_text.startswith("/private/"):
-        variants.add(root_text[len("/private"):])
+        variants.add(root_text[len("/private") :])
     elif root_text.startswith("/var/"):
         variants.add("/private" + root_text)
     return tuple(sorted(variants, key=len, reverse=True))
@@ -610,9 +608,7 @@ def run_dream_scenario(root: Path) -> dict[str, Any]:
         ),
         encoding="utf-8",
     )
-    experience = S.run_cli(
-        "experience", "draft", "--from", draft_input, "--root", vault, "--apply"
-    )
+    experience = S.run_cli("experience", "draft", "--from", draft_input, "--root", vault, "--apply")
     experience_keys: list[str] = []
     experience_has_privacy = False
     experience_text = ""
@@ -1013,9 +1009,7 @@ def run_skill_scenario(root: Path) -> dict[str, Any]:
     )
     index = S.run_cli("history", "index", "-r", vault)
     write_switches(vault, off=True)
-    skills = S.run_cli(
-        "dream", "skills", "-r", vault, "--now", SKILL_NOW, "--min-sessions", "3"
-    )
+    skills = S.run_cli("dream", "skills", "-r", vault, "--now", SKILL_NOW, "--min-sessions", "3")
     skills_root = vault / "_candidates" / "skills"
     drafts = sorted(skills_root.glob("*/SKILL.md")) if skills_root.exists() else []
     keys: list[str] = []
@@ -1059,9 +1053,7 @@ def _build_i3_vault(root: Path, *, legacy_public: bool) -> Path:
     for mid, raw_line in I3_RAW_ROWS.items():
         _write_raw_privacy_row(vault, mid, raw_line)
     for mid, level in I3_CONTROL_ROWS.items():
-        S.write_memory(
-            vault, mid, f"{I3_TOKEN}-{mid}\n", privacy=level, title=f"pl-i3-title-{mid}"
-        )
+        S.write_memory(vault, mid, f"{I3_TOKEN}-{mid}\n", privacy=level, title=f"pl-i3-title-{mid}")
     if legacy_public:
         S.cli_ok("privacy", "legacy-default", "public", "--root", vault)
     write_switches(vault, off=True)
@@ -1108,8 +1100,7 @@ def run_i3_scenario(root: Path) -> dict[str, str]:
                 "memory_search", {"query": I3_TOKEN, "limit": 50, "mode": "two_stage"}
             )
             gets = {
-                mid: _mcp_result_text(session.call("memory_get", {"memory_id": mid}))
-                for mid in ids
+                mid: _mcp_result_text(session.call("memory_get", {"memory_id": mid})) for mid in ids
             }
         out[f"{prefix}_native_memory_get"] = json.dumps(gets, sort_keys=True, ensure_ascii=False)
     return out
@@ -1164,23 +1155,43 @@ def run_candidate_scenario(root: Path) -> dict[str, str]:
     write_switches(vault, off=True)
     v = str(vault)
     S.cli_ok(
-        "add", "--id", "rb-cand-dead", "--title", CAND_DEAD_TITLE,
-        "--body", f"{CAND_TOKEN} body of the suggested memory that is deleted",
-        "-r", v, "--apply",
+        "add",
+        "--id",
+        "rb-cand-dead",
+        "--title",
+        CAND_DEAD_TITLE,
+        "--body",
+        f"{CAND_TOKEN} body of the suggested memory that is deleted",
+        "-r",
+        v,
+        "--apply",
     )
     S.cli_ok(
-        "add", "--id", "rb-cand-live", "--title", CAND_LIVE_TITLE,
-        "--body", f"{CAND_TOKEN} body of the suggested memory that stays",
-        "-r", v, "--apply",
+        "add",
+        "--id",
+        "rb-cand-live",
+        "--title",
+        CAND_LIVE_TITLE,
+        "--body",
+        f"{CAND_TOKEN} body of the suggested memory that stays",
+        "-r",
+        v,
+        "--apply",
     )
     suggestions = [("rb-cand-dead", CAND_DEAD_TITLE), ("rb-cand-live", CAND_LIVE_TITLE)]
     ok = stage_remember_candidate(
-        vault, "ok", f"{CAND_TOKEN} an unrelated note about kites", related=[],
+        vault,
+        "ok",
+        f"{CAND_TOKEN} an unrelated note about kites",
+        related=[],
         suggestions=suggestions,
     )
     rel = stage_remember_candidate(
-        vault, "rel", f"{CAND_TOKEN} an unrelated note about tides",
-        related=["00000000-0000-0000-0000-00000000dead"], suggestions=suggestions,
+        vault,
+        "rel",
+        f"{CAND_TOKEN} an unrelated note about tides",
+        related=["00000000-0000-0000-0000-00000000dead"],
+        suggestions=suggestions,
     )
     S.cli_ok("delete", "rb-cand-dead", "-r", v, "--apply")
     out: dict[str, str] = {}
@@ -1240,8 +1251,8 @@ def first_diff(got: str, want: str, window: int = 120) -> str:
     lo = max(0, index - window)
     return (
         f"len got={len(got)} want={len(want)}; first diff at {index}\n"
-        f"  got : {got[lo:index + window]!r}\n"
-        f"  want: {want[lo:index + window]!r}"
+        f"  got : {got[lo : index + window]!r}\n"
+        f"  want: {want[lo : index + window]!r}"
     )
 
 

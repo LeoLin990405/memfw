@@ -117,9 +117,7 @@ MISSING_ENTRY_IDS = (
 
 PRIVACY_FIELD_MALFORMED_IDS = tuple(f"fld-privacy-{s}" for s in MALFORMED_SHAPES)
 SENSITIVITY_FIELD_MALFORMED_IDS = tuple(f"fld-sensitivity-{s}" for s in MALFORMED_SHAPES)
-PRIVACY_CLASS_FIELD_MALFORMED_IDS = tuple(
-    f"fld-privacy-class-{s}" for s in MALFORMED_SHAPES
-)
+PRIVACY_CLASS_FIELD_MALFORMED_IDS = tuple(f"fld-privacy-class-{s}" for s in MALFORMED_SHAPES)
 
 #: The YAML-null rows, one per field name.  They are judged by the vault
 #: default, not by the malformed rule, but the spec scenario "异常隐私值同样
@@ -537,9 +535,7 @@ def local_native_session(vault: Path) -> Iterator[pl.McpSession]:
 
 
 @pytest.fixture(scope="session")
-def local_clearance_probes(
-    vault: Path, local_native_session: pl.McpSession
-) -> dict[str, Probe]:
+def local_clearance_probes(vault: Path, local_native_session: pl.McpSession) -> dict[str, Probe]:
     """The marker query under the local full-visibility clearance.
 
     The scenario names `memfw search` and the native MCP `memory_search`, so

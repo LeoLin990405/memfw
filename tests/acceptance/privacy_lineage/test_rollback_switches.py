@@ -117,9 +117,7 @@ def _words(text: str) -> set[str]:
     difference.
     """
     return {
-        word
-        for word in text.split()
-        if "…" not in word and any(char.isalnum() for char in word)
+        word for word in text.split() if "…" not in word and any(char.isalnum() for char in word)
     }
 
 
@@ -323,8 +321,7 @@ def test_rollback_marked_candidate_is_applied(
     )
     assert got["marked_apply_rc"] == 0, "a marked candidate was refused with the switch off"
     assert got["marked_apply_status"] == want["marked_apply_status"], (
-        f"apply status {got['marked_apply_status']!r} != baseline "
-        f"{want['marked_apply_status']!r}"
+        f"apply status {got['marked_apply_status']!r} != baseline {want['marked_apply_status']!r}"
     )
     assert got["marked_search_hits"] >= 1, (
         "the applied candidate's content is not searchable with the switch off"
@@ -385,8 +382,7 @@ def test_rollback_derived_artifacts_carry_no_privacy_keys(
         f"the lesson candidate gained a privacy key: {got['lesson_new_memory_keys']}"
     )
     assert not got["lesson_frontmatter_has_privacy"], (
-        f"the lesson candidate frontmatter gained a privacy key: "
-        f"{got['lesson_frontmatter_keys']}"
+        f"the lesson candidate frontmatter gained a privacy key: {got['lesson_frontmatter_keys']}"
     )
     assert not got["experience_frontmatter_has_privacy"], (
         f"the experience candidate gained a privacy key: {got['experience_frontmatter_keys']}"
@@ -421,9 +417,7 @@ def test_rollback_derived_artifacts_carry_no_privacy_keys(
         f"baseline {want_pack['top_level_keys']}"
     )
     assert not pack["has_privacy"], "the handoff pack gained a privacy key with the switch off"
-    assert not pack["has_memories"], (
-        "the handoff pack gained a memories key with the switch off"
-    )
+    assert not pack["has_memories"], "the handoff pack gained a memories key with the switch off"
     assert pack["stdout"] == want_pack["stdout"], (
         "the handoff pack text differs from the baseline\n"
         + F.first_diff(pack["stdout"], want_pack["stdout"])
@@ -617,9 +611,7 @@ def test_rollback_null_privacy_spellings_read_as_on_the_baseline(
 
 
 @pytest.mark.parametrize("clr", ["lp", "full"])
-def test_rollback_full_clearance_reads_its_own_null_rows(
-    current: dict[str, Any], clr: str
-) -> None:
+def test_rollback_full_clearance_reads_its_own_null_rows(current: dict[str, Any], clr: str) -> None:
     """Requirement: 开关关闭时 null 隐私值按基线处理（I3）
 
     Scenario: 完整 clearance 能读到自己的 null 条目

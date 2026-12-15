@@ -74,7 +74,9 @@ FULLWIDTH_ABC12 = chr(0xFF21) + chr(0xFF22) + chr(0xFF23) + chr(0xFF11) + chr(0x
 TARGET_BODY = (
     "synthetic tombstone probe body line one"
     + NL
-    + "marker " + TARGET_MARKER + " embedded in the body ABC12"
+    + "marker "
+    + TARGET_MARKER
+    + " embedded in the body ABC12"
     + NL
     + "synthetic tombstone probe body line three"
 )
@@ -90,7 +92,9 @@ NORMALIZED_VARIANTS: dict[str, str] = {
     "case-different": (
         "SYNTHETIC TOMBSTONE PROBE BODY LINE ONE"
         + NL
-        + "marker " + TARGET_MARKER + " embedded in the body ABC12"
+        + "marker "
+        + TARGET_MARKER
+        + " embedded in the body ABC12"
         + NL
         + "SYNTHETIC TOMBSTONE PROBE BODY LINE THREE"
     ),
@@ -131,12 +135,29 @@ def _new_vault(tmp_path: Path, name: str, *, hard_forget: bool = False) -> Path:
 def _add(vault: Path, mid: str, title: str, body: str) -> None:
     """'memfw add --apply' one public synthetic memory."""
     proc = pl_support.run_cli(
-        "add", "--title", title, "--body", body, "-r", vault,
-        "--id", mid, "--apply", "--privacy", "public",
+        "add",
+        "--title",
+        title,
+        "--body",
+        body,
+        "-r",
+        vault,
+        "--id",
+        mid,
+        "--apply",
+        "--privacy",
+        "public",
     )
     assert proc.returncode == 0, (
-        f"setup: memfw add {mid} exited {proc.returncode}" + NL
-        + "stdout:" + NL + proc.stdout + NL + "stderr:" + NL + proc.stderr
+        f"setup: memfw add {mid} exited {proc.returncode}"
+        + NL
+        + "stdout:"
+        + NL
+        + proc.stdout
+        + NL
+        + "stderr:"
+        + NL
+        + proc.stderr
     )
 
 
@@ -144,20 +165,43 @@ def _delete(vault: Path, mid: str) -> None:
     """'memfw delete <id> --apply'."""
     proc = pl_support.run_cli("delete", mid, "-r", vault, "--apply")
     assert proc.returncode == 0, (
-        f"setup: memfw delete {mid} exited {proc.returncode}" + NL
-        + "stdout:" + NL + proc.stdout + NL + "stderr:" + NL + proc.stderr
+        f"setup: memfw delete {mid} exited {proc.returncode}"
+        + NL
+        + "stdout:"
+        + NL
+        + proc.stdout
+        + NL
+        + "stderr:"
+        + NL
+        + proc.stderr
     )
 
 
 def _forget_hard(vault: Path, mid: str) -> None:
     """'memfw forget run --action hard --apply' on the FIFO policy."""
     proc = pl_support.run_cli(
-        "forget", "run", "--policy", "fifo", "--action", "hard",
-        "--scope", "all", "-r", vault, "--apply",
+        "forget",
+        "run",
+        "--policy",
+        "fifo",
+        "--action",
+        "hard",
+        "--scope",
+        "all",
+        "-r",
+        vault,
+        "--apply",
     )
     assert proc.returncode == 0, (
-        f"setup: memfw forget run exited {proc.returncode}" + NL
-        + "stdout:" + NL + proc.stdout + NL + "stderr:" + NL + proc.stderr
+        f"setup: memfw forget run exited {proc.returncode}"
+        + NL
+        + "stdout:"
+        + NL
+        + proc.stdout
+        + NL
+        + "stderr:"
+        + NL
+        + proc.stderr
     )
     payload = pl_support.cli_json(proc)
     applied = payload.get("applied_ids") or []
@@ -173,9 +217,9 @@ def _delete_event(vault: Path, mid: str) -> dict:
     """The DELETE event of the event log that belongs to 'mid'."""
     events = pl_support.read_events(vault)
     matches = [
-        event for event in events
-        if str(event.get("kind", "")).lower() == "delete"
-        and event.get("memory_id") == mid
+        event
+        for event in events
+        if str(event.get("kind", "")).lower() == "delete" and event.get("memory_id") == mid
     ]
     assert matches, (
         f"setup: the event log holds no DELETE event for {mid}; "
@@ -191,8 +235,7 @@ def _assert_content_hash(event: dict, body: str) -> None:
         "the DELETE event carries no 'details' mapping: " + repr(event)[:600]
     )
     assert "content_hash" in details, (
-        "the DELETE event carries no 'details.content_hash' key; details="
-        + repr(details)[:600]
+        "the DELETE event carries no 'details.content_hash' key; details=" + repr(details)[:600]
     )
     value = details["content_hash"]
     assert isinstance(value, str) and HEX64.match(value), (
@@ -201,7 +244,9 @@ def _assert_content_hash(event: dict, body: str) -> None:
     expected = pl_support.content_hash(body)
     assert value == expected, (
         "'details.content_hash' is not the hash of the normalised body: "
-        + repr(value) + " != " + repr(expected)
+        + repr(value)
+        + " != "
+        + repr(expected)
     )
 
 
@@ -209,20 +254,23 @@ def _cli_ids(vault: Path, query: str) -> list[str]:
     """Ids the public CLI read path returns for 'query'."""
     proc = pl_support.run_cli("search", query, "-r", vault, "-n", "50", "--json")
     assert proc.returncode == 0, (
-        f"memfw search {query!r} exited {proc.returncode}" + NL
-        + "stdout:" + NL + proc.stdout + NL + "stderr:" + NL + proc.stderr
+        f"memfw search {query!r} exited {proc.returncode}"
+        + NL
+        + "stdout:"
+        + NL
+        + proc.stdout
+        + NL
+        + "stderr:"
+        + NL
+        + proc.stderr
     )
     return pl_support.result_ids(pl_support.cli_json(proc))
 
 
 def _mcp_ids(vault: Path, query: str) -> list[str]:
     """Ids the native stdio MCP read path returns for 'query'."""
-    with pl_support.mcp_session(
-        vault, clearance=pl_support.REMOTE_CLEARANCE
-    ) as session:
-        payload = session.call_json(
-            "memory_search", {"query": query, "limit": 50, "mode": "fts"}
-        )
+    with pl_support.mcp_session(vault, clearance=pl_support.REMOTE_CLEARANCE) as session:
+        payload = session.call_json("memory_search", {"query": query, "limit": 50, "mode": "fts"})
     return pl_support.result_ids(payload)
 
 
@@ -231,9 +279,7 @@ def _memfw_dir_files(vault: Path) -> list[str]:
     root = Path(vault) / ".memfw"
     if not root.exists():
         return []
-    return sorted(
-        str(path.relative_to(vault)) for path in root.rglob("*") if path.is_file()
-    )
+    return sorted(str(path.relative_to(vault)) for path in root.rglob("*") if path.is_file())
 
 
 def _assert_body_absent(vault: Path, marker: str, context: str) -> None:
@@ -252,12 +298,11 @@ def _assert_body_absent(vault: Path, marker: str, context: str) -> None:
         f"{context}: the deleted body marker {marker!r} appears in the event log"
     )
     leaking = [
-        name for name in _memfw_dir_files(vault)
+        name
+        for name in _memfw_dir_files(vault)
         if marker_bytes in (Path(vault) / name).read_bytes()
     ]
-    assert not leaking, (
-        f"{context}: the deleted body marker {marker!r} is stored in {leaking}"
-    )
+    assert not leaking, f"{context}: the deleted body marker {marker!r} is stored in {leaking}"
     memories = Path(vault) / "memories"
     leaking_memories = [
         str(path.relative_to(vault))
@@ -265,8 +310,7 @@ def _assert_body_absent(vault: Path, marker: str, context: str) -> None:
         if path.is_file() and marker_bytes in path.read_bytes()
     ]
     assert not leaking_memories, (
-        f"{context}: the deleted body marker {marker!r} is stored in "
-        f"{leaking_memories}"
+        f"{context}: the deleted body marker {marker!r} is stored in {leaking_memories}"
     )
 
 
@@ -275,10 +319,7 @@ def _evidence(vault: Path, extra: str = "") -> str:
     events = pl_support.read_events(vault)
     kinds = [event.get("kind") for event in events]
     files = sorted(pl_support.vault_snapshot(vault))
-    return (
-        f"{extra} | event_kinds={kinds} | event_count={len(events)} | "
-        f"vault_files={files}"
-    )
+    return f"{extra} | event_kinds={kinds} | event_count={len(events)} | vault_files={files}"
 
 
 def _outcome(proc) -> str:
@@ -319,8 +360,7 @@ def test_tombstone_excludes_body(tmp_path: Path) -> None:
     _delete(vault, TARGET_ID)
 
     assert not body_file.exists(), (
-        f"setup: {body_file} still exists after the deletion "
-        f"({_evidence(vault)})"
+        f"setup: {body_file} still exists after the deletion ({_evidence(vault)})"
     )
 
     # The positive observation point (ruling glm-13): the DELETE event of
@@ -358,8 +398,7 @@ def test_forget_hard_delete_records_tombstone(tmp_path: Path) -> None:
     _forget_hard(vault, TARGET_ID)
 
     assert not body_file.exists(), (
-        f"setup: {body_file} still exists after the hard forget "
-        f"({_evidence(vault)})"
+        f"setup: {body_file} still exists after the hard forget ({_evidence(vault)})"
     )
 
     event = _delete_event(vault, TARGET_ID)
@@ -368,8 +407,18 @@ def test_forget_hard_delete_records_tombstone(tmp_path: Path) -> None:
     _assert_body_absent(vault, TARGET_MARKER, "after the hard forget")
 
     proc = pl_support.run_cli(
-        "add", "--title", TARGET_TITLE, "--body", TARGET_BODY, "-r", vault,
-        "--id", "zztombstone-forget-readd", "--apply", "--privacy", "public",
+        "add",
+        "--title",
+        TARGET_TITLE,
+        "--body",
+        TARGET_BODY,
+        "-r",
+        vault,
+        "--id",
+        "zztombstone-forget-readd",
+        "--apply",
+        "--privacy",
+        "public",
     )
     pl_support.assert_tombstoned_rejection(proc, marker=TARGET_MARKER, body=TARGET_BODY)
 
@@ -396,8 +445,7 @@ def test_readd_same_content_rejected(tmp_path: Path) -> None:
     cli_ids = _cli_ids(vault, TARGET_MARKER)
     mcp_ids = _mcp_ids(vault, TARGET_MARKER)
     assert TARGET_ID in cli_ids, (
-        f"setup: the CLI read path cannot see {TARGET_ID} before the "
-        f"deletion (cli_ids={cli_ids})"
+        f"setup: the CLI read path cannot see {TARGET_ID} before the deletion (cli_ids={cli_ids})"
     )
     assert TARGET_ID in mcp_ids, (
         f"setup: the native MCP read path cannot see {TARGET_ID} before the "
@@ -409,17 +457,25 @@ def test_readd_same_content_rejected(tmp_path: Path) -> None:
     cli_ids = _cli_ids(vault, TARGET_MARKER)
     mcp_ids = _mcp_ids(vault, TARGET_MARKER)
     assert TARGET_ID not in cli_ids, (
-        f"after the deletion the CLI read path still returns {cli_ids} "
-        f"({_evidence(vault)})"
+        f"after the deletion the CLI read path still returns {cli_ids} ({_evidence(vault)})"
     )
     assert TARGET_ID not in mcp_ids, (
-        f"after the deletion the native MCP read path still returns {mcp_ids} "
-        f"({_evidence(vault)})"
+        f"after the deletion the native MCP read path still returns {mcp_ids} ({_evidence(vault)})"
     )
 
     proc = pl_support.run_cli(
-        "add", "--title", TARGET_TITLE, "--body", TARGET_BODY, "-r", vault,
-        "--id", "zztombstone-readd-same", "--apply", "--privacy", "public",
+        "add",
+        "--title",
+        TARGET_TITLE,
+        "--body",
+        TARGET_BODY,
+        "-r",
+        vault,
+        "--id",
+        "zztombstone-readd-same",
+        "--apply",
+        "--privacy",
+        "public",
     )
     pl_support.assert_tombstoned_rejection(proc, marker=TARGET_MARKER, body=TARGET_BODY)
 
@@ -455,8 +511,7 @@ def test_readd_normalized_same_content_rejected(tmp_path: Path) -> None:
     cli_ids = _cli_ids(vault, TARGET_MARKER)
     mcp_ids = _mcp_ids(vault, TARGET_MARKER)
     assert TARGET_ID in cli_ids, (
-        f"setup: the CLI read path cannot see {TARGET_ID} before the "
-        f"deletion (cli_ids={cli_ids})"
+        f"setup: the CLI read path cannot see {TARGET_ID} before the deletion (cli_ids={cli_ids})"
     )
     assert TARGET_ID in mcp_ids, (
         f"setup: the native MCP read path cannot see {TARGET_ID} before the "
@@ -477,8 +532,18 @@ def test_readd_normalized_same_content_rejected(tmp_path: Path) -> None:
     accepted: list[tuple[str, object]] = []
     for name, body in NORMALIZED_VARIANTS.items():
         proc = pl_support.run_cli(
-            "add", "--title", TARGET_TITLE, "--body", body, "-r", vault,
-            "--id", f"zztombstone-readd-{name}", "--apply", "--privacy", "public",
+            "add",
+            "--title",
+            TARGET_TITLE,
+            "--body",
+            body,
+            "-r",
+            vault,
+            "--id",
+            f"zztombstone-readd-{name}",
+            "--apply",
+            "--privacy",
+            "public",
         )
         if proc.returncode == 0:
             accepted.append((name, proc))
@@ -521,16 +586,25 @@ def test_readd_same_body_other_title_rejected(tmp_path: Path) -> None:
 
     cli_ids = _cli_ids(vault, TARGET_MARKER)
     assert TARGET_ID in cli_ids, (
-        f"setup: the CLI read path cannot see {TARGET_ID} before the "
-        f"deletion (cli_ids={cli_ids})"
+        f"setup: the CLI read path cannot see {TARGET_ID} before the deletion (cli_ids={cli_ids})"
     )
 
     _delete(vault, TARGET_ID)
 
     other_title = TARGET_TITLE + " (second title)"
     proc = pl_support.run_cli(
-        "add", "--title", other_title, "--body", TARGET_BODY, "-r", vault,
-        "--id", "zztombstone-readd-other-title", "--apply", "--privacy", "public",
+        "add",
+        "--title",
+        other_title,
+        "--body",
+        TARGET_BODY,
+        "-r",
+        vault,
+        "--id",
+        "zztombstone-readd-other-title",
+        "--apply",
+        "--privacy",
+        "public",
     )
     pl_support.assert_tombstoned_rejection(proc, marker=TARGET_MARKER, body=TARGET_BODY)
 
@@ -556,21 +630,27 @@ def test_readd_cjk_internal_whitespace_variant_rejected(tmp_path: Path) -> None:
     _add(vault, CJK_TARGET_ID, CJK_TARGET_TITLE, CJK_TARGET_BODY)
     _delete(vault, CJK_TARGET_ID)
 
-    assert pl_support.content_hash(CJK_VARIANT_BODY) == pl_support.content_hash(
-        CJK_TARGET_BODY
-    ), (
+    assert pl_support.content_hash(CJK_VARIANT_BODY) == pl_support.content_hash(CJK_TARGET_BODY), (
         "setup: the CJK variant does not normalise onto the deleted body ("
         f"{pl_support.content_hash(CJK_VARIANT_BODY)} != "
         f"{pl_support.content_hash(CJK_TARGET_BODY)})"
     )
 
     proc = pl_support.run_cli(
-        "add", "--title", CJK_TARGET_TITLE, "--body", CJK_VARIANT_BODY, "-r", vault,
-        "--id", "zztombcjk-readd", "--apply", "--privacy", "public",
+        "add",
+        "--title",
+        CJK_TARGET_TITLE,
+        "--body",
+        CJK_VARIANT_BODY,
+        "-r",
+        vault,
+        "--id",
+        "zztombcjk-readd",
+        "--apply",
+        "--privacy",
+        "public",
     )
-    pl_support.assert_tombstoned_rejection(
-        proc, marker=CJK_TARGET_MARKER, body=CJK_VARIANT_BODY
-    )
+    pl_support.assert_tombstoned_rejection(proc, marker=CJK_TARGET_MARKER, body=CJK_VARIANT_BODY)
 
     cli_ids = _cli_ids(vault, CJK_TARGET_MARKER)
     assert not cli_ids, (
@@ -598,12 +678,21 @@ def test_readd_same_title_other_body_allowed(tmp_path: Path) -> None:
 
     other_body = f"synthetic unrelated body with marker {OTHER_MARKER} inside"
     proc = pl_support.run_cli(
-        "add", "--title", TARGET_TITLE, "--body", other_body, "-r", vault,
-        "--id", "zztombstone-same-title", "--apply", "--privacy", "public",
+        "add",
+        "--title",
+        TARGET_TITLE,
+        "--body",
+        other_body,
+        "-r",
+        vault,
+        "--id",
+        "zztombstone-same-title",
+        "--apply",
+        "--privacy",
+        "public",
     )
     assert proc.returncode == 0, (
-        f"a different body under the same title was rejected: {_outcome(proc)} "
-        f"({_evidence(vault)})"
+        f"a different body under the same title was rejected: {_outcome(proc)} ({_evidence(vault)})"
     )
 
     cli_ids = _cli_ids(vault, OTHER_MARKER)
@@ -637,12 +726,21 @@ def test_readd_different_content_allowed(tmp_path: Path) -> None:
 
     other_body = f"synthetic unrelated body with marker {OTHER_MARKER} inside"
     proc = pl_support.run_cli(
-        "add", "--title", TARGET_TITLE + " (unrelated title)", "--body", other_body,
-        "-r", vault, "--id", "zztombstone-other", "--apply", "--privacy", "public",
+        "add",
+        "--title",
+        TARGET_TITLE + " (unrelated title)",
+        "--body",
+        other_body,
+        "-r",
+        vault,
+        "--id",
+        "zztombstone-other",
+        "--apply",
+        "--privacy",
+        "public",
     )
     assert proc.returncode == 0, (
-        f"a different body was rejected: {_outcome(proc)} "
-        f"({_evidence(vault)})"
+        f"a different body was rejected: {_outcome(proc)} ({_evidence(vault)})"
     )
 
     cli_ids = _cli_ids(vault, OTHER_MARKER)

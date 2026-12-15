@@ -182,9 +182,7 @@ def _run_audit(vault: Path) -> tuple[subprocess.CompletedProcess[str], list[str]
         used = attempts[index]
         index += 1
     if proc.returncode != 0 and _looks_like_usage_error(proc):
-        proc = pl_support.run_cli(
-            "privacy", "audit", "--json", env={"MEMFW_ROOT": str(vault)}
-        )
+        proc = pl_support.run_cli("privacy", "audit", "--json", env={"MEMFW_ROOT": str(vault)})
         used = ["privacy", "audit", "--json", "(MEMFW_ROOT)"]
     return proc, used
 
@@ -239,9 +237,7 @@ def _assert_pinned_shape(payload: Any, expected: int, evidence: str) -> None:
         assert isinstance(value, int) and not isinstance(value, bool), (
             f"counter {key!r} is not an integer: {value!r}\n{evidence}"
         )
-        assert value == expected, (
-            f"counter {key!r} is {value}, expected {expected}\n{evidence}"
-        )
+        assert value == expected, f"counter {key!r} is {value}, expected {expected}\n{evidence}"
 
 
 # ---------------------------------------------------------------------------
@@ -280,8 +276,8 @@ def test_privacy_audit_output_contains_no_entry_content(tmp_path):
     blob = proc.stdout + "\n" + proc.stderr
     for kind, needles in sorted(forbidden.items()):
         for needle in needles:
-            assert needle not in blob, (
-                f"the audit output leaks a {kind}: {needle!r}\n" + _evidence(argv, proc)
+            assert needle not in blob, f"the audit output leaks a {kind}: {needle!r}\n" + _evidence(
+                argv, proc
             )
 
 
@@ -355,8 +351,8 @@ def test_privacy_audit_counts_malformed_values_with_and_without_the_switch(tmp_p
 
     _switch_off(vault)
     off_proc, off_argv = _run_audit(vault)
-    assert off_proc.returncode == 0, (
-        "privacy audit must succeed with the switch off\n" + _evidence(off_argv, off_proc)
+    assert off_proc.returncode == 0, "privacy audit must succeed with the switch off\n" + _evidence(
+        off_argv, off_proc
     )
     off_payload = _strict_json(off_proc, off_argv)
     _assert_pinned_shape(

@@ -77,7 +77,9 @@ TOMBSTONE_MARKER = "zztombcandmark4e91"
 TARGET_BODY = (
     "synthetic tombstone candidate probe"
     + NL
-    + "marker " + TOMBSTONE_MARKER + " embedded in the body"
+    + "marker "
+    + TOMBSTONE_MARKER
+    + " embedded in the body"
 )
 
 TARGET_ID = "zztombcand-target"
@@ -131,12 +133,29 @@ def _new_vault(tmp_path: Path, name: str = "vault") -> Path:
 def _add(vault: Path, mid: str, title: str, body: str) -> None:
     """'memfw add --apply' one public synthetic memory."""
     proc = pl_support.run_cli(
-        "add", "--title", title, "--body", body, "-r", vault,
-        "--id", mid, "--apply", "--privacy", "public",
+        "add",
+        "--title",
+        title,
+        "--body",
+        body,
+        "-r",
+        vault,
+        "--id",
+        mid,
+        "--apply",
+        "--privacy",
+        "public",
     )
     assert proc.returncode == 0, (
-        f"setup: memfw add {mid} exited {proc.returncode}" + NL
-        + "stdout:" + NL + proc.stdout + NL + "stderr:" + NL + proc.stderr
+        f"setup: memfw add {mid} exited {proc.returncode}"
+        + NL
+        + "stdout:"
+        + NL
+        + proc.stdout
+        + NL
+        + "stderr:"
+        + NL
+        + proc.stderr
     )
 
 
@@ -149,8 +168,15 @@ def _delete(vault: Path, mid: str) -> None:
     """'memfw delete <id> --apply' (this is what tombstones the content)."""
     proc = pl_support.run_cli("delete", mid, "-r", vault, "--apply")
     assert proc.returncode == 0, (
-        f"setup: memfw delete {mid} exited {proc.returncode}" + NL
-        + "stdout:" + NL + proc.stdout + NL + "stderr:" + NL + proc.stderr
+        f"setup: memfw delete {mid} exited {proc.returncode}"
+        + NL
+        + "stdout:"
+        + NL
+        + proc.stdout
+        + NL
+        + "stderr:"
+        + NL
+        + proc.stderr
     )
 
 
@@ -170,12 +196,12 @@ def _remember(vault: Path, title: str, *, fleet: bool = False) -> tuple[Path, di
         "memory_remember did not return a JSON object: " + repr(result)[:500]
     )
     staged = result.get("staged_candidate")
-    assert staged, (
-        "memory_remember did not report a staged candidate: " + repr(result)[:800]
-    )
+    assert staged, "memory_remember did not report a staged candidate: " + repr(result)[:800]
     path = vault / str(staged)
     assert path.exists(), (
-        "memory_remember reported " + str(staged) + " but the file does not exist;"
+        "memory_remember reported "
+        + str(staged)
+        + " but the file does not exist;"
         + " candidates on disk: "
         + repr([str(p) for p in pl_support.candidate_files(vault)])
     )
@@ -191,13 +217,9 @@ def _inject_tombstone_flag(path: Path) -> None:
     the same).
     """
     text = path.read_text(encoding="utf-8")
-    assert text.startswith("---" + NL), (
-        "candidate " + str(path) + " has no frontmatter block"
-    )
+    assert text.startswith("---" + NL), "candidate " + str(path) + " has no frontmatter block"
     end = text.index(NL + "---" + NL, 3)
-    path.write_text(
-        text[:end] + NL + "tombstoned: true" + text[end:], encoding="utf-8"
-    )
+    path.write_text(text[:end] + NL + "tombstoned: true" + text[end:], encoding="utf-8")
 
 
 def _flagged_candidate(vault: Path, title: str) -> Path:
@@ -225,8 +247,18 @@ def _search(vault: Path, token: str) -> tuple[list[str], dict]:
     """Ids and payload the public CLI read path returns for 'token'."""
     proc = pl_support.run_cli("search", token, "-r", vault, "-n", "50", "--json")
     assert proc.returncode == 0, (
-        "memfw search " + repr(token) + " exited " + str(proc.returncode) + NL
-        + "stdout:" + NL + proc.stdout + NL + "stderr:" + NL + proc.stderr
+        "memfw search "
+        + repr(token)
+        + " exited "
+        + str(proc.returncode)
+        + NL
+        + "stdout:"
+        + NL
+        + proc.stdout
+        + NL
+        + "stderr:"
+        + NL
+        + proc.stderr
     )
     payload = pl_support.cli_json(proc)
     return pl_support.result_ids(payload), payload
@@ -252,8 +284,11 @@ def _assert_not_in_vault(vault: Path, marker: str, context: str) -> None:
     pl_support.rebuild_index(vault)
     leaked = _retrievable(vault, marker)
     assert not leaked, (
-        context + ": the content is still an official memory; ids="
-        + repr(leaked) + "; search payload=" + repr(_search(vault, marker)[1])[:1200]
+        context
+        + ": the content is still an official memory; ids="
+        + repr(leaked)
+        + "; search payload="
+        + repr(_search(vault, marker)[1])[:1200]
     )
 
 
@@ -288,19 +323,19 @@ def _write_synthetic_session(home: Path, session_id: str, body: str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / (session_id + ".jsonl")
     lines = []
-    for index, (role, stamp_text) in enumerate(
-        (("user", first), ("assistant", second))
-    ):
-        lines.append(json.dumps(
-            {
-                "sessionId": session_id,
-                "uuid": "u" + str(index + 1),
-                "parentUuid": None if index == 0 else "u1",
-                "timestamp": stamp_text,
-                "message": {"role": role, "content": [{"type": "text", "text": body}]},
-            },
-            ensure_ascii=False,
-        ))
+    for index, (role, stamp_text) in enumerate((("user", first), ("assistant", second))):
+        lines.append(
+            json.dumps(
+                {
+                    "sessionId": session_id,
+                    "uuid": "u" + str(index + 1),
+                    "parentUuid": None if index == 0 else "u1",
+                    "timestamp": stamp_text,
+                    "message": {"role": role, "content": [{"type": "text", "text": body}]},
+                },
+                ensure_ascii=False,
+            )
+        )
     path.write_text(NL.join(lines) + NL, encoding="utf-8")
     os.utime(path, (stamp, stamp))
     return path
@@ -327,16 +362,31 @@ def _run_worker(vault: Path, home: Path, run_dir: Path) -> dict:
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     proc = pl_support.run_cli(
-        "conversations", "worker", "-r", vault,
-        "--backend", "pl_worker_backend:factory",
-        "--idle-minutes", "0",
-        "--store", run_dir / "conversations.sqlite",
-        "--state", run_dir / "conversations-work.sqlite",
+        "conversations",
+        "worker",
+        "-r",
+        vault,
+        "--backend",
+        "pl_worker_backend:factory",
+        "--idle-minutes",
+        "0",
+        "--store",
+        run_dir / "conversations.sqlite",
+        "--state",
+        run_dir / "conversations-work.sqlite",
         env=_worker_env(home),
     )
     assert proc.returncode == 0, (
-        "memfw conversations worker exited " + str(proc.returncode) + NL
-        + "stdout:" + NL + proc.stdout + NL + "stderr:" + NL + proc.stderr
+        "memfw conversations worker exited "
+        + str(proc.returncode)
+        + NL
+        + "stdout:"
+        + NL
+        + proc.stdout
+        + NL
+        + "stderr:"
+        + NL
+        + proc.stderr
     )
     payload = pl_support.cli_json(proc)
     assert isinstance(payload, dict), (
@@ -365,12 +415,18 @@ def _worker_evidence(vault: Path, report: dict) -> str:
     """Everything the worker reported, for the failure messages."""
     listed = pl_support.run_cli("candidates", "-r", vault)
     return (
-        "sessions_scanned=" + repr(report.get("sessions_scanned"))
-        + " candidates_staged=" + repr(report.get("candidates_staged"))
-        + " candidates_to_review=" + repr(report.get("candidates_to_review"))
-        + " jobs=" + repr(report.get("jobs"))
-        + " candidate_files=" + repr([str(p) for p in _worker_candidate_files(vault)])
-        + " memfw_candidates=" + listed.stdout.strip()[:600]
+        "sessions_scanned="
+        + repr(report.get("sessions_scanned"))
+        + " candidates_staged="
+        + repr(report.get("candidates_staged"))
+        + " candidates_to_review="
+        + repr(report.get("candidates_to_review"))
+        + " jobs="
+        + repr(report.get("jobs"))
+        + " candidate_files="
+        + repr([str(p) for p in _worker_candidate_files(vault)])
+        + " memfw_candidates="
+        + listed.stdout.strip()[:600]
     )
 
 
@@ -380,9 +436,7 @@ def _worker_evidence(vault: Path, report: dict) -> str:
 
 
 @pytest.mark.parametrize("fleet", [False, True], ids=["native", "fleet"])
-def test_memory_remember_stages_tombstoned_candidate(
-    fleet: bool, tmp_path: Path
-) -> None:
+def test_memory_remember_stages_tombstoned_candidate(fleet: bool, tmp_path: Path) -> None:
     """Requirement: 写入口拦截墓碑内容
     Scenario: memory_remember 生成带标记的候选
 
@@ -400,23 +454,31 @@ def test_memory_remember_stages_tombstoned_candidate(
 
     staged = pl_support.candidate_files(vault)
     assert staged, (
-        "no candidate was staged at all; memory_remember said " + repr(result)[:800]
-        + "; candidates on disk: " + repr([str(p) for p in staged])
+        "no candidate was staged at all; memory_remember said "
+        + repr(result)[:800]
+        + "; candidates on disk: "
+        + repr([str(p) for p in staged])
     )
     assert candidate in staged, (
-        "the staged candidate " + str(candidate) + " is not among the candidate"
-        + " files " + repr([str(p) for p in staged])
+        "the staged candidate "
+        + str(candidate)
+        + " is not among the candidate"
+        + " files "
+        + repr([str(p) for p in staged])
     )
 
     flagged, where = pl_support.read_tombstoned_flag(candidate)
     assert flagged, (
         "the candidate " + str(candidate) + " carries no real boolean "
-        "'tombstoned: true' (checked " + where + "); frontmatter="
+        "'tombstoned: true' (checked "
+        + where
+        + "); frontmatter="
         + repr(pl_support.parse_frontmatter(candidate))[:1200]
     )
 
     _assert_not_in_vault(
-        vault, TOMBSTONE_MARKER,
+        vault,
+        TOMBSTONE_MARKER,
         "the marked candidate of the " + label + " memory_remember",
     )
 
@@ -444,13 +506,20 @@ def test_okf_import_candidate_carries_tombstone(tmp_path: Path) -> None:
     bundle = tmp_path / "okf-bundle"
     export = pl_support.run_cli("okf", "export", bundle, "-r", vault, "--force")
     assert export.returncode == 0, (
-        "setup: memfw okf export exited " + str(export.returncode) + NL
-        + "stdout:" + NL + export.stdout + NL + "stderr:" + NL + export.stderr
+        "setup: memfw okf export exited "
+        + str(export.returncode)
+        + NL
+        + "stdout:"
+        + NL
+        + export.stdout
+        + NL
+        + "stderr:"
+        + NL
+        + export.stderr
     )
     concepts = sorted(path for path in bundle.rglob("*.md") if path.is_file())
-    assert concepts, (
-        "setup: the exported bundle holds no concept file; files="
-        + repr([str(p) for p in sorted(bundle.rglob('*'))])
+    assert concepts, "setup: the exported bundle holds no concept file; files=" + repr(
+        [str(p) for p in sorted(bundle.rglob("*"))]
     )
     concept_text = "".join(path.read_text(encoding="utf-8") for path in concepts)
     assert TARGET_BODY in concept_text, (
@@ -459,24 +528,28 @@ def test_okf_import_candidate_carries_tombstone(tmp_path: Path) -> None:
 
     _delete_target(vault)
 
-    imported = pl_support.run_cli(
-        "okf", "import", bundle, "-r", vault, "--apply", "--json"
-    )
+    imported = pl_support.run_cli("okf", "import", bundle, "-r", vault, "--apply", "--json")
     assert imported.returncode == 0, (
-        "memfw okf import exited " + str(imported.returncode) + NL
-        + "stdout:" + NL + imported.stdout + NL + "stderr:" + NL + imported.stderr
+        "memfw okf import exited "
+        + str(imported.returncode)
+        + NL
+        + "stdout:"
+        + NL
+        + imported.stdout
+        + NL
+        + "stderr:"
+        + NL
+        + imported.stderr
     )
     report = pl_support.cli_json(imported)
     items = report.get("items") or []
-    assert items, (
-        "memfw okf import staged no candidate; report="
-        + repr(report)[:1200]
-    )
+    assert items, "memfw okf import staged no candidate; report=" + repr(report)[:1200]
     staged = Path(str(items[0].get("candidate") or ""))
     if not staged.is_absolute():
         staged = vault / staged
     assert staged.is_file(), (
-        "memfw okf import reported the candidate " + str(staged)
+        "memfw okf import reported the candidate "
+        + str(staged)
         + " but the file does not exist; candidates on disk: "
         + repr([str(p) for p in pl_support.candidate_files(vault)])
     )
@@ -484,12 +557,16 @@ def test_okf_import_candidate_carries_tombstone(tmp_path: Path) -> None:
     flagged, where = pl_support.read_tombstoned_flag(staged)
     assert flagged, (
         "the okf import candidate " + str(staged) + " carries no real boolean "
-        "'tombstoned: true' (checked " + where + "); frontmatter="
+        "'tombstoned: true' (checked "
+        + where
+        + "); frontmatter="
         + repr(pl_support.parse_frontmatter(staged))[:1200]
     )
 
     _assert_not_in_vault(
-        vault, TOMBSTONE_MARKER, "the marked okf import candidate",
+        vault,
+        TOMBSTONE_MARKER,
+        "the marked okf import candidate",
     )
 
 
@@ -514,12 +591,12 @@ def test_candidate_apply_refuses_tombstoned_candidate(tmp_path: Path) -> None:
     candidate = _flagged_candidate(vault, "tombcand-refuse")
 
     proc = pl_support.run_cli("candidate-apply", candidate, "-r", vault, "--apply")
-    pl_support.assert_tombstoned_rejection(
-        proc, marker=TOMBSTONE_MARKER, body=TARGET_BODY
-    )
+    pl_support.assert_tombstoned_rejection(proc, marker=TOMBSTONE_MARKER, body=TARGET_BODY)
 
     _assert_not_in_vault(
-        vault, TOMBSTONE_MARKER, "the refused candidate",
+        vault,
+        TOMBSTONE_MARKER,
+        "the refused candidate",
     )
 
 
@@ -552,12 +629,12 @@ def test_candidate_created_before_delete_is_refused(tmp_path: Path) -> None:
     _delete_target(vault)
 
     proc = pl_support.run_cli("candidate-apply", candidate, "-r", vault, "--apply")
-    pl_support.assert_tombstoned_rejection(
-        proc, marker=TOMBSTONE_MARKER, body=TARGET_BODY
-    )
+    pl_support.assert_tombstoned_rejection(proc, marker=TOMBSTONE_MARKER, body=TARGET_BODY)
 
     _assert_not_in_vault(
-        vault, TOMBSTONE_MARKER, "the refused candidate staged before the deletion",
+        vault,
+        TOMBSTONE_MARKER,
+        "the refused candidate staged before the deletion",
     )
 
 
@@ -584,51 +661,80 @@ def test_candidate_apply_override_tombstone_stores_and_logs(tmp_path: Path) -> N
 
     help_proc = pl_support.run_cli("candidate-apply", "--help")
     assert help_proc.returncode == 0, (
-        "memfw candidate-apply --help exited " + str(help_proc.returncode) + NL
-        + "stdout:" + NL + help_proc.stdout + NL + "stderr:" + NL + help_proc.stderr
+        "memfw candidate-apply --help exited "
+        + str(help_proc.returncode)
+        + NL
+        + "stdout:"
+        + NL
+        + help_proc.stdout
+        + NL
+        + "stderr:"
+        + NL
+        + help_proc.stderr
     )
     options = " ".join(help_proc.stdout.split())
     assert OVERRIDE_FLAG in options, (
-        "the confirmation parameter " + OVERRIDE_FLAG + " is not offered by"
-        + " 'memfw candidate-apply --help'; options:" + NL + help_proc.stdout
+        "the confirmation parameter "
+        + OVERRIDE_FLAG
+        + " is not offered by"
+        + " 'memfw candidate-apply --help'; options:"
+        + NL
+        + help_proc.stdout
     )
 
     before = pl_support.read_events(vault)
-    proc = pl_support.run_cli(
-        "candidate-apply", candidate, "-r", vault, "--apply", OVERRIDE_FLAG
-    )
+    proc = pl_support.run_cli("candidate-apply", candidate, "-r", vault, "--apply", OVERRIDE_FLAG)
     assert proc.returncode == 0, (
-        "memfw candidate-apply " + OVERRIDE_FLAG + " exited "
-        + str(proc.returncode) + NL
-        + "stdout:" + NL + proc.stdout + NL + "stderr:" + NL + proc.stderr
+        "memfw candidate-apply "
+        + OVERRIDE_FLAG
+        + " exited "
+        + str(proc.returncode)
+        + NL
+        + "stdout:"
+        + NL
+        + proc.stdout
+        + NL
+        + "stderr:"
+        + NL
+        + proc.stderr
     )
 
     after = pl_support.read_events(vault)
-    new_events = after[len(before):]
+    new_events = after[len(before) :]
     kinds = [event.get("kind") for event in new_events]
     assert OVERRIDE_EVENT_KIND in kinds, (
-        "no '" + OVERRIDE_EVENT_KIND + "' event was written; new event kinds="
-        + repr(kinds) + "; new events=" + repr(new_events)[:1200]
+        "no '"
+        + OVERRIDE_EVENT_KIND
+        + "' event was written; new event kinds="
+        + repr(kinds)
+        + "; new events="
+        + repr(new_events)[:1200]
     )
-    event = next(
-        event for event in new_events if event.get("kind") == OVERRIDE_EVENT_KIND
-    )
+    event = next(event for event in new_events if event.get("kind") == OVERRIDE_EVENT_KIND)
     event_text = json.dumps(event, ensure_ascii=False)
 
     assert TOMBSTONE_MARKER not in event_text and TARGET_BODY not in event_text, (
-        "the '" + OVERRIDE_EVENT_KIND + "' event holds the body text;"
-        + " event=" + event_text[:1200]
+        "the '"
+        + OVERRIDE_EVENT_KIND
+        + "' event holds the body text;"
+        + " event="
+        + event_text[:1200]
     )
 
     details = event.get("details")
     assert isinstance(details, dict), (
-        "the '" + OVERRIDE_EVENT_KIND + "' event carries no 'details' mapping;"
-        + " event=" + event_text[:1200]
+        "the '"
+        + OVERRIDE_EVENT_KIND
+        + "' event carries no 'details' mapping;"
+        + " event="
+        + event_text[:1200]
     )
     assert set(details) == OVERRIDE_DETAIL_KEYS, (
         "the '" + OVERRIDE_EVENT_KIND + "' event's details carry exactly the "
-        "keys operation / memory_id / content_hash, got " + repr(sorted(details))
-        + "; event=" + event_text[:1200]
+        "keys operation / memory_id / content_hash, got "
+        + repr(sorted(details))
+        + "; event="
+        + event_text[:1200]
     )
     value = details["content_hash"]
     assert isinstance(value, str) and HEX64.match(value), (
@@ -637,7 +743,9 @@ def test_candidate_apply_override_tombstone_stores_and_logs(tmp_path: Path) -> N
     expected = pl_support.content_hash(TARGET_BODY)
     assert value == expected, (
         "'details.content_hash' is not the hash of the normalised body: "
-        + repr(value) + " != " + repr(expected)
+        + repr(value)
+        + " != "
+        + repr(expected)
     )
 
     pl_support.rebuild_index(vault)
@@ -668,8 +776,7 @@ def test_conversation_worker_stages_tombstoned_candidate(tmp_path: Path) -> None
     检索中不出现该内容
     """
     assert len(WORKER_BODY) <= 30, (
-        "setup: the worker scenario needs a body of at most 30 characters, got "
-        + repr(WORKER_BODY)
+        "setup: the worker scenario needs a body of at most 30 characters, got " + repr(WORKER_BODY)
     )
 
     vault = _new_vault(tmp_path)
@@ -690,19 +797,23 @@ def test_conversation_worker_stages_tombstoned_candidate(tmp_path: Path) -> None
     )
     assert claude.get("records_new", 0) >= 2, (
         "the worker ingested fewer than the two turns of the synthetic session;"
-        + " claude=" + repr(claude) + "; report=" + repr(report)[:2000]
+        + " claude="
+        + repr(claude)
+        + "; report="
+        + repr(report)[:2000]
     )
     assert jobs.get("memory_claims:done", 0) >= 1, (
-        "the worker did not run the memory_claims job; jobs=" + repr(jobs)
-        + "; report=" + repr(report)[:2000]
+        "the worker did not run the memory_claims job; jobs="
+        + repr(jobs)
+        + "; report="
+        + repr(report)[:2000]
     )
 
     files = _worker_candidate_files(vault)
-    assert files, (
-        "the worker staged no candidate file; " + _worker_evidence(vault, report)
-    )
+    assert files, "the worker staged no candidate file; " + _worker_evidence(vault, report)
     marked = [
-        path for path in files
+        path
+        for path in files
         if WORKER_MARKER in path.read_text(encoding="utf-8", errors="replace")
     ]
     assert marked, (
@@ -714,12 +825,13 @@ def test_conversation_worker_stages_tombstoned_candidate(tmp_path: Path) -> None
         flagged, where = pl_support.read_tombstoned_flag(path)
         assert flagged, (
             "the worker candidate " + str(path) + " carries no real boolean "
-            "'tombstoned: true' (checked " + where + "); "
-            + _worker_evidence(vault, report)
+            "'tombstoned: true' (checked " + where + "); " + _worker_evidence(vault, report)
         )
 
     _assert_not_in_vault(
-        vault, WORKER_MARKER, "the marked worker candidate",
+        vault,
+        WORKER_MARKER,
+        "the marked worker candidate",
     )
 
 
@@ -781,20 +893,22 @@ def test_worker_does_not_bypass_verify_first_for_tombstoned_content(
         "the worker scanned no session; report=" + repr(report)[:2000]
     )
     assert jobs.get("memory_claims:done", 0) >= 1, (
-        "the worker did not run the memory_claims job; jobs=" + repr(jobs)
-        + "; report=" + repr(report)[:2000]
+        "the worker did not run the memory_claims job; jobs="
+        + repr(jobs)
+        + "; report="
+        + repr(report)[:2000]
     )
 
     staged = [
-        path for path, text in _candidate_texts(vault)
-        if LONG_BODY in text or LONG_MARKER in text
+        path for path, text in _candidate_texts(vault) if LONG_BODY in text or LONG_MARKER in text
     ]
     assert not staged, (
         "the worker staged the tombstoned body instead of refusing it: "
         + repr([str(p) for p in staged])
         + "; dream candidates="
         + repr([str(p) for p in _worker_candidate_files(vault)])
-        + "; " + _worker_evidence(vault, report)
+        + "; "
+        + _worker_evidence(vault, report)
     )
 
     _assert_not_in_vault(vault, LONG_MARKER, "the tombstoned long body")
@@ -805,10 +919,7 @@ def test_worker_does_not_bypass_verify_first_for_tombstoned_content(
     _write_synthetic_session(control_home, "pl-tomb-control", CONTROL_BODY)
     control_report = _run_worker(vault, control_home, tmp_path / "run-control")
 
-    staged_control = [
-        path for path, text in _candidate_texts(vault)
-        if CONTROL_MARKER in text
-    ]
+    staged_control = [path for path, text in _candidate_texts(vault) if CONTROL_MARKER in text]
     assert staged_control, (
         "前置条件不成立（正对照）: the worker staged no candidate carrying the"
         " control sentence, so 'no candidate holds the tombstoned body' proves"
@@ -837,8 +948,7 @@ def test_worker_local_backend_positive_control(tmp_path: Path) -> None:
     xfail mark.
     """
     assert len(WORKER_BODY) <= 30, (
-        "setup: the worker scenario needs a body of at most 30 characters, got "
-        + repr(WORKER_BODY)
+        "setup: the worker scenario needs a body of at most 30 characters, got " + repr(WORKER_BODY)
     )
 
     vault = _new_vault(tmp_path)
@@ -851,7 +961,8 @@ def test_worker_local_backend_positive_control(tmp_path: Path) -> None:
 
     files = _worker_candidate_files(vault)
     marked = [
-        path for path in files
+        path
+        for path in files
         if WORKER_MARKER in path.read_text(encoding="utf-8", errors="replace")
     ]
     assert marked, (

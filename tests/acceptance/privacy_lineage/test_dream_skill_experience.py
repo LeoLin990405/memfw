@@ -278,9 +278,7 @@ def _build_skill_vault(
     config = vault / "vault.yaml"
     cfg = yaml.safe_load(config.read_text(encoding="utf-8")) or {}
     cfg["history_sources"] = [{"name": "synthetic", "path": str(transcripts)}]
-    config.write_text(
-        yaml.safe_dump(cfg, sort_keys=True, allow_unicode=True), encoding="utf-8"
-    )
+    config.write_text(yaml.safe_dump(cfg, sort_keys=True, allow_unicode=True), encoding="utf-8")
     indexed = pl_support.run_cli("history", "index", "-r", str(vault))
     assert indexed.returncode == 0, (
         f"memfw history index failed (rc={indexed.returncode})\n"
@@ -393,9 +391,7 @@ def _describe(vault: Path, proc) -> str:
         else:
             shown = _frontmatter_or_none(candidate)
         parts.append(f"  {candidate}")
-        parts.append(
-            f"    content: {json.dumps(shown, ensure_ascii=False, default=str)}"
-        )
+        parts.append(f"    content: {json.dumps(shown, ensure_ascii=False, default=str)}")
     return "\n".join(parts)
 
 
@@ -474,14 +470,12 @@ def test_skill_draft_inherits_local_private_privacy(tmp_path: Path) -> None:
         f"skill distillation conditions\n{_describe(vault, proc)}"
     )
     assert len(drafts) == 1, (
-        f"expected exactly one staged skill draft, got {len(drafts)}\n"
-        f"{_describe(vault, proc)}"
+        f"expected exactly one staged skill draft, got {len(drafts)}\n{_describe(vault, proc)}"
     )
     draft = drafts[0]
     evidence = _json_object(draft.parent / "evidence.json")
     assert isinstance(evidence, dict), (
-        f"{draft.parent / 'evidence.json'} is not readable as JSON\n"
-        f"{_describe(vault, proc)}"
+        f"{draft.parent / 'evidence.json'} is not readable as JSON\n{_describe(vault, proc)}"
     )
     assert evidence.get("independent_sessions") == MIN_SESSIONS, (
         f"expected {MIN_SESSIONS} independent sessions, got "
@@ -491,12 +485,9 @@ def test_skill_draft_inherits_local_private_privacy(tmp_path: Path) -> None:
         f"expected the sessions to span {MIN_DAYS} UTC days, got "
         f"{evidence.get('days')!r}\n{_describe(vault, proc)}"
     )
-    checks = [
-        check for step in evidence.get("steps", []) for check in step.get("checks", [])
-    ]
+    checks = [check for step in evidence.get("steps", []) for check in step.get("checks", [])]
     assert "tests pass" in checks, (
-        f"the synthetic sessions carry no passing check: {checks!r}\n"
-        f"{_describe(vault, proc)}"
+        f"the synthetic sessions carry no passing check: {checks!r}\n{_describe(vault, proc)}"
     )
 
     _assert_skill_privacy(draft, EXPECTED_LOCAL_PRIVATE, vault, proc)
@@ -523,13 +514,11 @@ def test_skill_draft_at_the_documented_session_count(tmp_path: Path) -> None:
 
     drafts = _skill_drafts(vault)
     assert len(drafts) == 1, (
-        f"expected exactly one staged skill draft, got {len(drafts)}\n"
-        f"{_describe(vault, proc)}"
+        f"expected exactly one staged skill draft, got {len(drafts)}\n{_describe(vault, proc)}"
     )
     evidence = _json_object(drafts[0].parent / "evidence.json")
     assert isinstance(evidence, dict), (
-        f"{drafts[0].parent / 'evidence.json'} is not readable as JSON\n"
-        f"{_describe(vault, proc)}"
+        f"{drafts[0].parent / 'evidence.json'} is not readable as JSON\n{_describe(vault, proc)}"
     )
     assert evidence.get("independent_sessions") == MIN_SESSIONS, (
         f"expected {MIN_SESSIONS} independent sessions, got "
@@ -562,13 +551,11 @@ def test_skill_draft_at_the_documented_day_count(tmp_path: Path) -> None:
 
     drafts = _skill_drafts(vault)
     assert len(drafts) == 1, (
-        f"expected exactly one staged skill draft, got {len(drafts)}\n"
-        f"{_describe(vault, proc)}"
+        f"expected exactly one staged skill draft, got {len(drafts)}\n{_describe(vault, proc)}"
     )
     evidence = _json_object(drafts[0].parent / "evidence.json")
     assert isinstance(evidence, dict), (
-        f"{drafts[0].parent / 'evidence.json'} is not readable as JSON\n"
-        f"{_describe(vault, proc)}"
+        f"{drafts[0].parent / 'evidence.json'} is not readable as JSON\n{_describe(vault, proc)}"
     )
     assert evidence.get("days") == MIN_DAYS, (
         f"expected the sessions to span {MIN_DAYS} UTC days, got "
@@ -606,13 +593,11 @@ def test_skill_draft_at_the_documented_success_count(tmp_path: Path) -> None:
 
     drafts = _skill_drafts(vault)
     assert len(drafts) == 1, (
-        f"expected exactly one staged skill draft, got {len(drafts)}\n"
-        f"{_describe(vault, proc)}"
+        f"expected exactly one staged skill draft, got {len(drafts)}\n{_describe(vault, proc)}"
     )
     evidence = _json_object(drafts[0].parent / "evidence.json")
     assert isinstance(evidence, dict), (
-        f"{drafts[0].parent / 'evidence.json'} is not readable as JSON\n"
-        f"{_describe(vault, proc)}"
+        f"{drafts[0].parent / 'evidence.json'} is not readable as JSON\n{_describe(vault, proc)}"
     )
     successful = _sessions_with_passing_check(vault)
     assert successful == MIN_PASSING_CHECKS, (
@@ -679,8 +664,7 @@ def _stage_experience(vault: Path, draft: Path):
     drafts = _experience_drafts(vault)
     assert drafts, "no experience draft was staged\n" + _describe(vault, proc)
     assert len(drafts) == 1, (
-        f"expected exactly one staged experience draft, got {len(drafts)}\n"
-        f"{_describe(vault, proc)}"
+        f"expected exactly one staged experience draft, got {len(drafts)}\n{_describe(vault, proc)}"
     )
     return drafts[0], proc
 
@@ -755,9 +739,7 @@ def test_experience_draft_without_traceable_source_is_local_private(
 
 def _preview_experience(vault: Path, draft: Path):
     """'memfw experience draft' *without* '--apply' (the preview surface)."""
-    proc = pl_support.run_cli(
-        "experience", "draft", "--from", str(draft), "--root", str(vault)
-    )
+    proc = pl_support.run_cli("experience", "draft", "--from", str(draft), "--root", str(vault))
     assert proc.returncode == 0, (
         f"memfw experience draft exited {proc.returncode}\n"
         f"stdout:\n{proc.stdout[-2000:]}\nstderr:\n{proc.stderr[-2000:]}"
@@ -830,17 +812,13 @@ def test_experience_draft_preview_json_carries_privacy(tmp_path: Path) -> None:
     没有，顶层也没有），所以本节点在基线上以干净的 AssertionError 失败。
     """
     vault = _build_experience_vault(tmp_path)
-    draft = _write_draft(
-        tmp_path / "draft-preview.json", evidence=[f"mem:{PRIVATE_SOURCE_ID}"]
-    )
+    draft = _write_draft(tmp_path / "draft-preview.json", evidence=[f"mem:{PRIVATE_SOURCE_ID}"])
     proc = _preview_experience(vault, draft)
     payload = _parse_preview_json(proc)
 
     # The preview stages nothing; that part already holds on the baseline.
     staged = pl_support.candidate_files(vault)
-    assert not staged, (
-        f"the preview wrote candidate files: {[str(p) for p in staged]}"
-    )
+    assert not staged, f"the preview wrote candidate files: {[str(p) for p in staged]}"
 
     value, where = _preview_privacy(payload)
     assert value == EXPECTED_LOCAL_PRIVATE, (
@@ -872,9 +850,7 @@ def test_experience_draft_preview_json_for_public_sources_is_public(
     payload = _parse_preview_json(proc)
 
     staged = pl_support.candidate_files(vault)
-    assert not staged, (
-        f"the preview wrote candidate files: {[str(p) for p in staged]}"
-    )
+    assert not staged, f"the preview wrote candidate files: {[str(p) for p in staged]}"
 
     value, where = _preview_privacy(payload)
     assert value == EXPECTED_PUBLIC, (
@@ -912,9 +888,7 @@ def test_experience_draft_preview_json_without_traceable_source_is_local_private
     payload = _parse_preview_json(proc)
 
     staged = pl_support.candidate_files(vault)
-    assert not staged, (
-        f"the preview wrote candidate files: {[str(p) for p in staged]}"
-    )
+    assert not staged, f"the preview wrote candidate files: {[str(p) for p in staged]}"
 
     value, where = _preview_privacy(payload)
     assert value == EXPECTED_LOCAL_PRIVATE, (

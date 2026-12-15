@@ -94,12 +94,27 @@ MCP_BIN = Path(os.environ.get("MEMFW_MCP_BIN", str(BIN.parent / "memfw-mcp")))
 #: Environment variables that must never leak into a probe: proxies (no egress)
 #: and every memfw knob that could change clearance / tenant / catalog routing.
 _SCRUBBED = (
-    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
-    "MEMFW_ROOT", "MEMFW_APP", "MEMFW_TENANT", "MEMFW_BIN", "MEMFW_MCP_BIN",
-    "MEMFW_CLEARANCE", "MEMFW_MCP_CLEARANCE", "MEMFW_NOTES_CLEARANCE",
-    "MEMFW_READONLY_CLEARANCE", "MEMFW_ALLOWED_SOURCES", "MEMFW_CATALOG_DB",
-    "MEMFW_CATALOG_ADMIT_QMD", "MEMFW_SUITE_TARGET",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "MEMFW_ROOT",
+    "MEMFW_APP",
+    "MEMFW_TENANT",
+    "MEMFW_BIN",
+    "MEMFW_MCP_BIN",
+    "MEMFW_CLEARANCE",
+    "MEMFW_MCP_CLEARANCE",
+    "MEMFW_NOTES_CLEARANCE",
+    "MEMFW_READONLY_CLEARANCE",
+    "MEMFW_ALLOWED_SOURCES",
+    "MEMFW_CATALOG_DB",
+    "MEMFW_CATALOG_ADMIT_QMD",
+    "MEMFW_SUITE_TARGET",
 )
 
 #: One isolated HOME for the whole pytest session.  Created at import time so a
@@ -357,9 +372,7 @@ def vault_snapshot(vault: Path) -> dict[str, bytes]:
     """Relative path -> bytes for every file in the vault (byte comparisons)."""
     root = Path(vault)
     return {
-        str(p.relative_to(root)): p.read_bytes()
-        for p in sorted(root.rglob("*"))
-        if p.is_file()
+        str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()
     }
 
 
@@ -604,18 +617,13 @@ def assert_tombstoned_rejection(
     assert len(lines) == 1, f"stdout is not a single JSON line: {lines!r}"
     payload = json.loads(lines[0])
     assert payload == {"error": status, "status": status}, (
-        f"refusal payload is {payload!r}, expected "
-        f'{{"error": {status!r}, "status": {status!r}}}'
+        f'refusal payload is {payload!r}, expected {{"error": {status!r}, "status": {status!r}}}'
     )
     echoed = proc.stdout + proc.stderr
     if marker is not None:
-        assert marker not in echoed, (
-            f"the refused body marker {marker!r} was echoed back"
-        )
+        assert marker not in echoed, f"the refused body marker {marker!r} was echoed back"
     if body is not None:
-        assert body not in echoed, (
-            "the refused body itself was echoed back: " + repr(body[:200])
-        )
+        assert body not in echoed, "the refused body itself was echoed back: " + repr(body[:200])
     return payload
 
 

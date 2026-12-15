@@ -291,12 +291,10 @@ def _assert_entry_withheld(text: str, mid: str, what: str) -> None:
     the reply.
     """
     assert body_marker(mid) not in text, (
-        f"{what} returned the body of a withheld memory (id={mid}); "
-        f"response: {text[:800]!r}"
+        f"{what} returned the body of a withheld memory (id={mid}); response: {text[:800]!r}"
     )
     assert title_of(mid) not in text, (
-        f"{what} returned the title of a withheld memory (id={mid}); "
-        f"response: {text[:800]!r}"
+        f"{what} returned the title of a withheld memory (id={mid}); response: {text[:800]!r}"
     )
 
 
@@ -400,8 +398,7 @@ def test_catalog_build_output_carries_no_body(
     for group, group_ids in (("missing/null", ABSENT_IDS), ("malformed", MALFORMED_IDS)):
         for mid in group_ids:
             assert body_marker(mid) not in blob, (
-                f"the catalogue must not carry the body of a {group} privacy "
-                f"value ({mid})"
+                f"the catalogue must not carry the body of a {group} privacy value ({mid})"
             )
             assert body_marker(mid) not in proc.stdout + proc.stderr, (
                 f"memfw catalog build must not print the body of a {group} "
@@ -546,9 +543,7 @@ def test_projection_export_manifest_classifies_missing_and_malformed_privacy(
     )
     payload = _cli_json(proc, "memfw projection export")
     manifest_path = Path(payload["manifest_path"])
-    assert manifest_path.is_file(), (
-        f"memfw projection export wrote no manifest: {payload}"
-    )
+    assert manifest_path.is_file(), f"memfw projection export wrote no manifest: {payload}"
     manifest_text = manifest_path.read_text(encoding="utf-8")
     manifest = json.loads(manifest_text)
     documents = manifest.get("documents") or []
@@ -556,12 +551,9 @@ def test_projection_export_manifest_classifies_missing_and_malformed_privacy(
         f"the projection manifest has no documents, so every assertion below "
         f"would be vacuous; manifest keys: {sorted(manifest)}"
     )
-    classes = {
-        doc.get("id"): (doc.get("meta") or {}).get("privacy_class") for doc in documents
-    }
+    classes = {doc.get("id"): (doc.get("meta") or {}).get("privacy_class") for doc in documents}
     assert PUBLIC_ID in classes, (
-        f"control: the explicit public memory is not in the projection manifest; "
-        f"classes: {classes}"
+        f"control: the explicit public memory is not in the projection manifest; classes: {classes}"
     )
     assert classes[PUBLIC_ID] in ("none", "public"), (
         f"control: the explicit public memory must be classified as the public "
@@ -667,9 +659,7 @@ def _assert_context_pack_withholds(vp: SimpleNamespace, *, fleet: bool, label: s
     surface as a failure, not as a pass.
     """
     with P.mcp_session(vp.vault, fleet=fleet, clearance=P.REMOTE_CLEARANCE) as session:
-        response = session.call(
-            "memory_context", {"v": 2, "slots": ["core"], "limit_tokens": 4000}
-        )
+        response = session.call("memory_context", {"v": 2, "slots": ["core"], "limit_tokens": 4000})
     assert "error" not in response, (
         f"{label} answered a JSON-RPC error instead of a context pack: {response['error']}"
     )
@@ -963,8 +953,7 @@ def test_notes_serve_clearance_excludes_note_without_privacy(
     try:
         session.initialize()
         assert "notes_search" in session.tool_names(), (
-            f"notes_search is not offered by 'memfw notes serve'; tools: "
-            f"{session.tool_names()}"
+            f"notes_search is not offered by 'memfw notes serve'; tools: {session.tool_names()}"
         )
         response = session.call("notes_search", {"query": "plnotesmarker"})
         text = _mcp_text(response)

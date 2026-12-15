@@ -184,8 +184,7 @@ class VaultProbe:
                 f"withheld={entry.withheld()} detail={entry.detail[:400]}"
             )
         lines.append(
-            f"local (no clearance env) ids={self.local_ids} "
-            f"detail={self.local_detail[:200]}"
+            f"local (no clearance env) ids={self.local_ids} detail={self.local_detail[:200]}"
         )
         for name, artefact in self.exports.items():
             lines.append(
@@ -401,9 +400,7 @@ def vault_probe(tmp_path_factory: pytest.TempPathFactory) -> VaultProbe:
 
     pl.write_memory(vault, PUBLIC_ID, f"{MARKER} {PUBLIC_ID} body\n", privacy="public")
     pl.write_memory(vault, SHARED_ID, f"{MARKER} {SHARED_ID} body\n", privacy="shared")
-    pl.write_memory(
-        vault, PRIVATE_ID, f"{MARKER} {PRIVATE_ID} body\n", privacy="local-private"
-    )
+    pl.write_memory(vault, PRIVATE_ID, f"{MARKER} {PRIVATE_ID} body\n", privacy="local-private")
 
     pl.rebuild_index(vault)
 
@@ -547,13 +544,10 @@ def test_all_read_entry_points_agree_on_the_returned_id_set(
         for name in ENTRY_POINTS
         if probe.entries.get(name) is not None and probe.entries[name].ok
     }
-    assert len(sets) == len(ENTRY_POINTS), (
-        f"not every entry point answered\n{probe.summary()}"
-    )
+    assert len(sets) == len(ENTRY_POINTS), f"not every entry point answered\n{probe.summary()}"
     distinct = {name: ids for name, ids in sets.items()}
     assert len(set(distinct.values())) == 1, (
-        "the read entry points do not agree on the returned id set: "
-        f"{distinct}\n{probe.summary()}"
+        f"the read entry points do not agree on the returned id set: {distinct}\n{probe.summary()}"
     )
 
 
@@ -631,9 +625,7 @@ def test_malformed_privacy_values_are_not_exported_under_a_public_default(
             f"control row, so the negative assertion below would be a false "
             f"pass\n{probe.summary()}"
         )
-        leaked = sorted(
-            mid for mid in MALFORMED_IDS.values() if f"{MARKER} {mid}" in artefact.text
-        )
+        leaked = sorted(mid for mid in MALFORMED_IDS.values() if f"{MARKER} {mid}" in artefact.text)
         assert not leaked, (
             f"{name} ({artefact.command}) exported the malformed-privacy rows "
             f"{leaked}; a malformed value is fixed to local-private\n"

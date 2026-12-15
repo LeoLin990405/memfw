@@ -160,8 +160,7 @@ def _short_rows(
             "message": {
                 "role": "user",
                 "content": (
-                    f"the public body was {PUBLIC_BODY} "
-                    f"and the short private body was {short_body}"
+                    f"the public body was {PUBLIC_BODY} and the short private body was {short_body}"
                 ),
             },
         },
@@ -207,8 +206,7 @@ def _write_transcript(root: Path) -> None:
             "message": {
                 "role": "user",
                 "content": (
-                    f"the public body was {PUBLIC_BODY} "
-                    f"and the private body was {PRIVATE_BODY}"
+                    f"the public body was {PUBLIC_BODY} and the private body was {PRIVATE_BODY}"
                 ),
             },
         },
@@ -234,12 +232,8 @@ def _write_transcript(root: Path) -> None:
             },
         },
     ]
-    short = _short_rows(
-        SHORT_SESSION, SHORT_ID, SHORT_BODY, uid_prefix="s", stamp="2026-01-03"
-    )
-    short2 = _short_rows(
-        SHORT2_SESSION, SHORT2_ID, SHORT2_BODY, uid_prefix="t", stamp="2026-01-04"
-    )
+    short = _short_rows(SHORT_SESSION, SHORT_ID, SHORT_BODY, uid_prefix="s", stamp="2026-01-03")
+    short2 = _short_rows(SHORT2_SESSION, SHORT2_ID, SHORT2_BODY, uid_prefix="t", stamp="2026-01-04")
     for session_id, rows in (
         (SESSION, referenced),
         (PLAIN_SESSION, plain),
@@ -247,9 +241,7 @@ def _write_transcript(root: Path) -> None:
         (SHORT2_SESSION, short2),
     ):
         path = target / f"{session_id}.jsonl"
-        path.write_text(
-            "\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8"
-        )
+        path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
 
 
 def _enable_sharing(vault: Path, store: Path) -> None:
@@ -267,12 +259,8 @@ def handoff_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]
     vault = S.init_vault(base / "vault")
     S.write_memory(vault, PUBLIC_ID, PUBLIC_BODY, privacy="public")
     S.write_memory(vault, PRIVATE_ID, PRIVATE_BODY, privacy="local-private")
-    S.write_memory(
-        vault, SHORT_ID, SHORT_BODY, privacy="local-private", title=SHORT_TITLE
-    )
-    S.write_memory(
-        vault, SHORT2_ID, SHORT2_BODY, privacy="local-private", title=SHORT2_TITLE
-    )
+    S.write_memory(vault, SHORT_ID, SHORT_BODY, privacy="local-private", title=SHORT_TITLE)
+    S.write_memory(vault, SHORT2_ID, SHORT2_BODY, privacy="local-private", title=SHORT2_TITLE)
     S.rebuild_index(vault)
     store = base / "store" / "conversations.sqlite"
     store.parent.mkdir(parents=True, exist_ok=True)
@@ -294,8 +282,7 @@ def handoff_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]
     )
     for session_id in (SHORT_SESSION, SHORT2_SESSION):
         assert session_id in listing.stdout, (
-            f"the short-body session {session_id} is not in the store: "
-            f"{listing.stdout[-800:]}"
+            f"the short-body session {session_id} is not in the store: {listing.stdout[-800:]}"
         )
     return {"vault": vault, "store": store, "root": root}
 
@@ -332,13 +319,9 @@ def _pack(
 def _memories(payload: Any) -> list[dict[str, Any]]:
     """The 'memories' list of a pack (an empty list when there is none)."""
     assert isinstance(payload, dict), f"the pack is not a JSON object: {payload!r}"
-    assert "memories" in payload, (
-        f"the pack has no top-level 'memories' key: {sorted(payload)}"
-    )
+    assert "memories" in payload, f"the pack has no top-level 'memories' key: {sorted(payload)}"
     entries = payload["memories"]
-    assert isinstance(entries, list), (
-        f"the pack's 'memories' is not a list: {entries!r}"
-    )
+    assert isinstance(entries, list), f"the pack's 'memories' is not a list: {entries!r}"
     for entry in entries:
         assert isinstance(entry, dict), f"a memory entry is not an object: {entry!r}"
     return entries
@@ -396,9 +379,7 @@ def test_handoff_pack_trims_entries_and_marks_privacy_for_remote_clearance(
     )
     entries = _memories(payload)
     ids = _ids(entries)
-    assert ids == [PUBLIC_ID], (
-        f"the pack must hold the public entry only, got {ids}\n{text[:1500]}"
-    )
+    assert ids == [PUBLIC_ID], f"the pack must hold the public entry only, got {ids}\n{text[:1500]}"
     assert ids == sorted(ids), f"the pack's memory entries are not sorted by id: {ids}"
 
     entry = entries[0]
@@ -408,12 +389,11 @@ def test_handoff_pack_trims_entries_and_marks_privacy_for_remote_clearance(
     )
     for key, value in entry.items():
         assert isinstance(value, str) and value, (
-            f"the memory entry's {key!r} is empty or not a string: {value!r}\n"
-            f"{text[:1500]}"
+            f"the memory entry's {key!r} is empty or not a string: {value!r}\n{text[:1500]}"
         )
     assert entry["id"] == PUBLIC_ID
     assert PUBLIC_MARK in entry["body"], (
-        "the public entry's body is not the memory body\n" f"{text[:1500]}"
+        f"the public entry's body is not the memory body\n{text[:1500]}"
     )
 
     assert payload["privacy"] == "public", (
@@ -425,16 +405,12 @@ def test_handoff_pack_trims_entries_and_marks_privacy_for_remote_clearance(
     # The withheld body must not appear anywhere in the pack, and the pack
     # must show that it was erased.
     assert PRIVATE_MARK not in text, (
-        "the local-private entry body leaked into a remote-clearance pack\n"
-        f"{text[:2000]}"
+        f"the local-private entry body leaked into a remote-clearance pack\n{text[:2000]}"
     )
     assert "[withheld]" in text, (
-        "the withheld body was not replaced by '[withheld]' anywhere in the "
-        f"pack\n{text[:2000]}"
+        f"the withheld body was not replaced by '[withheld]' anywhere in the pack\n{text[:2000]}"
     )
-    assert PUBLIC_MARK in text, (
-        "the public entry body is missing from the pack\n" f"{text[:2000]}"
-    )
+    assert PUBLIC_MARK in text, f"the public entry body is missing from the pack\n{text[:2000]}"
 
     # The erasure has to sit where the body was quoted -- inside the turn
     # text of 'system.recent_turns' -- and not merely somewhere else in the
@@ -442,12 +418,12 @@ def test_handoff_pack_trims_entries_and_marks_privacy_for_remote_clearance(
     # be in a turn text.
     turn_texts = _turn_texts(payload)
     assert all(PRIVATE_MARK not in turn for turn in turn_texts), (
-        "the private body is still quoted in 'system.recent_turns'\n"
-        f"turns: {turn_texts}"
+        f"the private body is still quoted in 'system.recent_turns'\nturns: {turn_texts}"
     )
     assert any("[withheld]" in turn for turn in turn_texts), (
         "the '[withheld]' marker is not at the position of the referenced body "
-        "inside 'system.recent_turns[*].text'\n" f"turns: {turn_texts}"
+        "inside 'system.recent_turns[*].text'\n"
+        f"turns: {turn_texts}"
     )
 
 
@@ -465,12 +441,10 @@ def test_handoff_pack_md_format_omits_private_body(
     rc, text, _payload = _pack(handoff_fixture, remote=True, fmt="md")
     assert rc == 0, f"handoff exited {rc}: {text[-1200:]}"
     assert PRIVATE_MARK not in text, (
-        "the local-private entry body leaked into a remote-clearance Markdown "
-        f"pack\n{text[:2000]}"
+        f"the local-private entry body leaked into a remote-clearance Markdown pack\n{text[:2000]}"
     )
     assert PUBLIC_MARK in text, (
-        "the public entry body is missing from the Markdown pack\n"
-        f"{text[:2000]}"
+        f"the public entry body is missing from the Markdown pack\n{text[:2000]}"
     )
 
 
@@ -485,9 +459,7 @@ def test_handoff_pack_without_memory_references_is_local_private(
     <vault> --format json --no-git'
     THEN 顶层 'privacy' 为 'local-private'，'memories' 为空列表
     """
-    rc, text, payload = _pack(
-        handoff_fixture, remote=True, fmt="json", session=PLAIN_SESSION
-    )
+    rc, text, payload = _pack(handoff_fixture, remote=True, fmt="json", session=PLAIN_SESSION)
     assert rc == 0, f"handoff exited {rc}: {text[-1200:]}"
     assert isinstance(payload, dict), f"pack is not a JSON object: {text[:800]}"
 
@@ -582,12 +554,8 @@ def test_handoff_pack_marks_local_private_when_a_withheld_body_is_too_short_to_e
     )
     entries = _memories(payload)
     ids = _ids(entries)
-    assert ids == [PUBLIC_ID], (
-        f"the pack must hold the public entry only, got {ids}\n{text[:1500]}"
-    )
-    assert PUBLIC_MARK in text, (
-        f"the public entry body is missing from the pack\n{text[:2000]}"
-    )
+    assert ids == [PUBLIC_ID], f"the pack must hold the public entry only, got {ids}\n{text[:1500]}"
+    assert PUBLIC_MARK in text, f"the public entry body is missing from the pack\n{text[:2000]}"
 
     if short_body in text:
         assert payload["privacy"] == "local-private", (
