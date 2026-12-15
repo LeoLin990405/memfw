@@ -186,11 +186,15 @@ details are under Fixed and Upgrade notes.
   candidate that already contains a deleted body are not covered. The
   strings `none` and `null` remain explicit public spellings. The read-only
   HTTP service is unchanged.
-- `memfw-catalog` from this tree adds a `tombstone_hashes` table to the
-  catalog that `MEMFW_CATALOG_DB` names, created only when a delete records a
-  hash there (a catalog that has not seen one keeps its schema-3 bytes).
-  Install the `memfw-catalog` wheel built from this tree together with memfw
-  0.8.3.
+- `memfw-catalog` 0.3.0 (from this tree) adds a `tombstone_hashes` table to
+  the catalog that `MEMFW_CATALOG_DB` names, created only when a delete
+  records a hash there (a catalog that has not seen one keeps its schema-3
+  bytes). If you set `MEMFW_CATALOG_DB`, install `memfw-catalog` 0.3.0
+  together with memfw 0.8.3: with `memfw-catalog` 0.2.0 and an existing
+  catalog file, every hard delete (`memfw delete --apply`, `memfw forget run
+  --action hard --apply`, an approved delete proposal) refuses with
+  `tombstone_unreadable` and writes nothing, while `write.tombstone_check` is
+  on.
 - Related neighbours: `privacy.related_from_vault: false` returns the judged
   path to the 0.8.2 reads (titles and paths from the projection, `ALTER
   TABLE` on a projection built before the `tenant`/`scope` columns, SQLite's
@@ -944,6 +948,12 @@ gone, and items whose status changed are rewritten; the others keep their
   `vault.yaml` check: it is the state of the home directory, not a value in
   the file, so it is not reported as the file's error. Remove the loop or
   set `attachments_blob_root`; later Pythons accept it.
+- Attachment search (`mcp: {attachments: true}`): a hit from an imported
+  proxy carries no machine-readable source-trust mark, so a caller cannot
+  tell from the hit alone that its text came from outside content. Treat
+  attachment text as untrusted input. Formal memory reads stay isolated from
+  proxy and original text. This is the one known gap left in the risk matrix
+  (G4); no release is set yet.
 
 ## [0.8.2] — 2026-12-11
 
