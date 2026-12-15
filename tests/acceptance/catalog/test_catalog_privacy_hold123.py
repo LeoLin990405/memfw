@@ -50,6 +50,29 @@ green, so they are hard assertions now (no ``xfail``).  The only remaining
 legacy CLI path is still expected to export every privacy class
 (admit-everywhere-v1 §1/§5).  Positive controls (zero-length privacy,
 empty/blank sensitivity) are hard assertions too.
+
+Slice A (``fix-privacy-fail-closed-and-lineage``, 2026-12-07 rewrite by the
+independent acceptance author, planner ruling I1): the change adds the vault
+switch ``privacy: {missing_default_unified: <bool>}`` (default on; only a real
+boolean ``false`` turns it off).  With the switch on, a zero-length privacy
+value is a malformed value and reads ``local-private`` at the in-scope export
+entries (``memfw okf export``, ``memfw project obsidian``, ``memfw projection
+export``).  Two states are kept apart:
+
+* switch off (``missing_default_unified: false``): the Group 2 CLI tests that
+  look at ``g2-empty`` keep their original criteria unchanged -- this is the
+  rollback contract (slice A spec: switch off == baseline).  Their vault sets
+  the switch to ``false`` and nothing else changed.
+* switch on (the default vault): ``test_g2_switch_on_*`` hold the slice A
+  criteria.  They fail on the baseline and were ``strict xfail``
+  (``raises=AssertionError``, reason prefix ``privacy-lineage:``) until
+  delivery.  r6 T6 (2026-12-07): all six XPASS(strict) on the development tip
+  cd1839e2, so slice A is delivered here and the marks are dropped (已交付，
+  去标) via ``SLICE_A_DELIVERED = True``; the criteria are unchanged and are
+  hard assertions now.  Setting it to ``False`` restores the strict xfail.
+
+The in-process Group 1 / Group 3 / Group 2b API tests do not read a vault
+switch (the catalog contract keeps its own vocabulary) and are unchanged.
 """
 
 from __future__ import annotations
@@ -441,13 +464,33 @@ def _json_line(proc: subprocess.CompletedProcess[str]) -> dict[str, Any]:
     raise AssertionError(f"stdout 里没有 JSON 行：\n{proc.stdout[-4000:]}")
 
 
-def _vault(tmp_path: Path) -> tuple[Path, Path]:
-    """Initialise a scratch vault with the group-2 documents and a meta index."""
+def _set_unified_switch_off(root: Path) -> None:
+    """Write ``privacy: {missing_default_unified: false}`` (a real boolean) to vault.yaml."""
+    path = root / "vault.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    assert isinstance(data, dict), f"vault.yaml 不是映射：{data!r}"
+    assert "privacy" not in data, f"init 已写 privacy 键，测试前提不成立：{data['privacy']!r}"
+    data["privacy"] = {"missing_default_unified": False}
+    path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    stored = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert stored["privacy"] == {"missing_default_unified": False}
+    assert stored["privacy"]["missing_default_unified"] is False
+
+
+def _vault(tmp_path: Path, *, switch_off: bool = False) -> tuple[Path, Path]:
+    """Initialise a scratch vault with the group-2 documents and a meta index.
+
+    ``switch_off=True`` writes the slice A rollback switch
+    ``privacy: {missing_default_unified: false}``; the default leaves the
+    vault.yaml written by ``memfw init`` untouched (switch on by default).
+    """
     home = tmp_path / "home"
     home.mkdir()
     _TMP_HOME[:] = [home]
     root = tmp_path / "vault"
     _run_cli("init", root)
+    if switch_off:
+        _set_unified_switch_off(root)
     (root / "memories").mkdir(parents=True, exist_ok=True)
     for mid, keys in G2_DOCS.items():
         (root / "memories" / f"{mid}.md").write_text(
@@ -560,8 +603,12 @@ def test_g2_offhost_export_never_writes_on_host_plaintext(
     ``sensitivity: local-private``.  In both ``MEMFW_CATALOG_ADMIT_QMD``
     modes, the off-host export tree must not contain those documents' body
     plaintext.
+
+    Run with the slice A switch off (rollback contract, criteria unchanged);
+    the switch-on counterpart is
+    ``test_g2_switch_on_offhost_export_withholds_empty_privacy``.
     """
-    root, meta = _vault(tmp_path)
+    root, meta = _vault(tmp_path, switch_off=True)
     _, out = _export(tmp_path, root, meta, mode, meta_mode=meta_mode)
     blob = _tree_blob(out)
     leaked = sorted(set(_exported_texts(out)) & set(G2_ON_HOST))
@@ -577,8 +624,12 @@ def test_g2_public_records_still_export(tmp_path: Path, mode: str, meta_mode: An
 
     Scenario: public, empty-privacy and empty/blank-sensitivity documents are
     exported in both QMD modes.
+
+    Run with the slice A switch off (rollback contract, criteria unchanged).
+    With the switch on, ``g2-empty`` is local-private and the QMD=1 export
+    must withhold it: ``test_g2_switch_on_offhost_export_withholds_empty_privacy``.
     """
-    root, meta = _vault(tmp_path)
+    root, meta = _vault(tmp_path, switch_off=True)
     _, out = _export(tmp_path, root, meta, mode, meta_mode=meta_mode)
     texts = _exported_texts(out)
     missing = sorted(set(G2_PUBLIC) - set(texts))
@@ -618,8 +669,12 @@ def test_g2_public_clearance_filter_drops_local_unknown_shared(
     Scenario: the public Obsidian board and OKF bundle use a ``{public}``
     clearance.  They keep the public controls and drop the shared,
     local-private and unknown documents.
+
+    Run with the slice A switch off (rollback contract, criteria unchanged).
+    The switch-on counterpart is
+    ``test_g2_switch_on_public_clearance_filter_drops_empty_privacy``.
     """
-    root, meta = _vault(tmp_path)
+    root, meta = _vault(tmp_path, switch_off=True)
     _write_meta(meta, root, mode=meta_mode)
     obsidian = tmp_path / f"obsidian-{mode}-{meta_mode if meta_mode is not ABSENT else 'absent'}"
     _run_cli("project", "obsidian", "-r", root, "--out", obsidian, "--clearance", "public")
@@ -634,6 +689,125 @@ def test_g2_public_clearance_filter_drops_local_unknown_shared(
         assert set(G2_PUBLIC) <= ids, f"{name} 漏掉公开文档：{sorted(set(G2_PUBLIC) - ids)}"
         leaked = sorted(ids & forbidden)
         assert not leaked, f"{name} 用 {{public}} 放行了非公开文档：{leaked}"
+
+
+# ---------------------------------------------------------------------------
+# Group 2c: slice A switch on (the default vault).  Spec
+# ``fix-privacy-fail-closed-and-lineage`` specs/privacy/spec.md: a zero-length
+# privacy value is malformed and reads ``local-private`` at every in-scope
+# export entry; ``public`` and empty/blank-``sensitivity`` controls stay.
+# ---------------------------------------------------------------------------
+
+#: With the switch on, ``g2-empty`` is local-private.
+G2_ON_EMPTY = "g2-empty"
+G2_PUBLIC_SWITCH_ON = tuple(mid for mid in G2_PUBLIC if mid != G2_ON_EMPTY)
+
+#: Slice A delivery switch for the acceptance suite (not a product switch).
+#: ``True`` since the r6 T6 acceptance of ``fix-privacy-fail-closed-and-lineage``
+#: (development tip cd1839e2): the switch-on nodes XPASS(strict) there, so the
+#: strict xfail is dropped and they are hard assertions.  ``False`` restores the
+#: pre-delivery strict xfail (e.g. to re-run against the baseline d38d2951).
+SLICE_A_DELIVERED = True
+
+SWITCH_ON_XFAIL = pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason=(
+        "privacy-lineage: with the default switch on, a zero-length privacy value "
+        "must read local-private at the export entries; the baseline exports it "
+        "as public"
+    ),
+)
+SWITCH_ON_MARKS = [] if SLICE_A_DELIVERED else [SWITCH_ON_XFAIL]
+
+
+def _apply(marks: list[Any]) -> Any:
+    """Decorate with every mark in ``marks`` (no-op for an empty list)."""
+
+    def deco(func: Any) -> Any:
+        for mark in marks:
+            func = mark(func)
+        return func
+
+    return deco
+
+
+@_apply(SWITCH_ON_MARKS)
+@pytest.mark.parametrize("meta_mode", META_MODES)
+@pytest.mark.parametrize("mode", MODES)
+def test_g2_switch_on_public_clearance_filter_drops_empty_privacy(
+    tmp_path: Path, mode: str, meta_mode: Any
+) -> None:
+    """Requirement: 缺失与畸形隐私值统一判定
+    Scenario: 导出入口对缺失与畸形值失败关闭
+
+    Switch-on counterpart of
+    ``test_g2_public_clearance_filter_drops_local_unknown_shared``: the same
+    vault without the switch key.  ``memfw project obsidian`` and ``memfw okf
+    export`` with ``--clearance public`` must drop ``g2-empty`` (zero-length
+    privacy == local-private) next to the shared, local-private and blank
+    documents, and must still keep ``g2-pub`` and the two empty/blank
+    ``sensitivity`` controls (privacy ``public``).
+    """
+    root, meta = _vault(tmp_path)
+    _write_meta(meta, root, mode=meta_mode)
+    suffix = meta_mode if meta_mode is not ABSENT else "absent"
+    obsidian = tmp_path / f"obsidian-on-{mode}-{suffix}"
+    qmd = {"MEMFW_CATALOG_ADMIT_QMD": mode}
+    _run_cli("project", "obsidian", "-r", root, "--out", obsidian, "--clearance", "public", env=qmd)
+    obsidian_ids = {path.stem for path in (obsidian / "memories").glob("*.md")}
+
+    okf = tmp_path / f"okf-on-{mode}-{suffix}"
+    _run_cli("okf", "export", okf, "-r", root, "--clearance", "public", env=qmd)
+    okf_ids = {path.stem for path in okf.glob("*.md") if path.stem not in {"index", "log"}}
+
+    forbidden = set(G2_ON_HOST) | set(G2_SHARED) | {G2_ON_EMPTY}
+    for name, ids, out in (("obsidian", obsidian_ids, obsidian), ("okf", okf_ids, okf)):
+        missing = sorted(set(G2_PUBLIC_SWITCH_ON) - ids)
+        assert not missing, f"{name} 漏掉公开文档（正对照）：{missing}"
+        leaked = sorted(ids & forbidden)
+        assert not leaked, f"{name} 用 {{public}} 放行了非公开文档：{leaked}"
+        assert f"{BODY}-{G2_ON_EMPTY}" not in _tree_blob(out), (
+            f"{name}：开关开时空串 privacy 的正文仍出现在导出产物里"
+        )
+
+
+@_apply(SWITCH_ON_MARKS)
+@pytest.mark.parametrize("meta_mode", META_MODES)
+def test_g2_switch_on_offhost_export_withholds_empty_privacy(
+    tmp_path: Path, meta_mode: Any
+) -> None:
+    """Requirement: 缺失与畸形隐私值统一判定
+    Scenario: 导出入口对缺失与畸形值失败关闭
+
+    Switch-on counterpart of ``test_g2_public_records_still_export[qmd-1-*]``
+    and ``test_g2_offhost_export_never_writes_on_host_plaintext[qmd-1-*]``.
+    With ``MEMFW_CATALOG_ADMIT_QMD=1`` the projection export already skips
+    ``local-private`` and ``unknown`` (admit-everywhere-v1 §5; ``g2-lp`` and
+    ``g2-ws`` are withheld on the baseline), so it is an off-host entry with a
+    remote-equivalent skip set.  The slice A rule ("one rule for every
+    in-scope entry") makes ``g2-empty`` local-private there, so its body must
+    not be written.  Controls: ``g2-pub`` and the two empty/blank
+    ``sensitivity`` documents are still exported with their body,
+    and the on-host documents stay out.  QMD=0 is not covered here: with no
+    skip set the legacy export writes every class (the existing
+    admit-everywhere-v1 strict xfail on ``EXPORT_MODES`` qmd-0).
+    """
+    root, meta = _vault(tmp_path)
+    _, out = _export(tmp_path, root, meta, "1", meta_mode=meta_mode)
+    texts = _exported_texts(out)
+    for mid in G2_PUBLIC_SWITCH_ON:
+        assert mid in texts, f"正对照 {mid} 没有导出（不得过度过滤）：{sorted(texts)}"
+        assert f"{BODY}-{mid}" in texts[mid], f"正对照 {mid} 的正文没有进入导出产物"
+    blob = _tree_blob(out)
+    for mid in G2_ON_HOST:
+        assert f"{BODY}-{mid}" not in blob, f"off-host 导出写出 {mid} 的正文明文"
+    assert G2_ON_EMPTY not in texts, (
+        f"开关开时空串 privacy 应按 local-private 跳过，却被导出：{sorted(texts)}"
+    )
+    assert f"{BODY}-{G2_ON_EMPTY}" not in blob, (
+        "开关开时空串 privacy 的正文仍出现在 off-host 导出树里"
+    )
 
 
 # ---------------------------------------------------------------------------

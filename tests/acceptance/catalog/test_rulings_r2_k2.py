@@ -60,6 +60,28 @@ Scope notes (dropped as not decidable from the contract, see the report):
   contract does not order the two, so the clearance that names
   ``local-private`` is not asserted for it (both stay refused otherwise).
 
+Slice A (``fix-privacy-fail-closed-and-lineage``, 2026-12-07 rewrite by the
+independent acceptance author, planner ruling I1):
+
+* the CLI layer (b) runs on two vaults.  ``cli_world`` sets the slice A
+  rollback switch ``privacy: {missing_default_unified: false}``; there the
+  original §4 oracle (``expected_classes``) is kept unchanged.
+  ``cli_world_switch_on`` leaves vault.yaml as ``memfw init``/``Repository.init``
+  wrote it (switch on by default, no ``legacy_privacy_default``); there a
+  missing privacy *field* reads ``local-private`` (slice A spec
+  specs/privacy/spec.md: key absent -> ``legacy_privacy_default``, unset ->
+  ``local-private``), and tags still only tighten
+  (``switch_on_classes``).  Nodes whose decided verdict differs from the
+  baseline oracle were ``strict xfail`` (``raises=AssertionError``, reason
+  prefix ``privacy-lineage:``) until delivery; the others are guards.
+  r6 T6 (2026-12-07): all 24 such nodes XPASS(strict) on the development tip
+  cd1839e2, so slice A is delivered here (已交付，去标): ``SLICE_A_DELIVERED =
+  True`` drops the marks, ``switch_on_changes`` still names the cells, and the
+  assertions are unchanged.
+* the API layer (a) is the catalog contract ``admit()`` with no vault: slice A
+  keeps the catalog vocabulary ("catalog 存的标签不改，由各出口重判"), so (a) is
+  unchanged.
+
 Synthetic data only; HOME/XDG_* of the child processes live under the test's
 tmp dir; every ``*_proxy`` variable is removed.  Product imports happen inside
 fixtures/tests, so a missing feature FAILS instead of erroring at collection.
@@ -152,6 +174,27 @@ def expected_admit(classes: frozenset[str], clearance: frozenset[str]) -> bool |
     return verdicts.pop() if len(verdicts) == 1 else None
 
 
+def switch_on_classes(privacy: str | None, tags: tuple[str, ...]) -> frozenset[str]:
+    """Slice A, switch on, vault without ``legacy_privacy_default``.
+
+    A missing privacy field reads ``local-private``; an explicit field keeps
+    the §4 class; tags join with the same strictest-wins rule (they only
+    tighten).  Planner ruling 2026-12-07 (rulings sliceA audit #1, addendum
+    "依据 Claude 验收改写 r2" item 2): a missing field next to an ``unknown``
+    tag fails closed -- the record is ``unknown`` and no clearance admits it.
+    For an explicit field, ``local-private`` vs ``unknown`` stays undecided,
+    exactly as in ``expected_classes``.
+    """
+    found = {LP if privacy is None else field_class(privacy)}
+    found |= {c for c in (tag_class(t) for t in tags) if c is not None}
+    if privacy is None and UNKNOWN in found:
+        return frozenset({UNKNOWN})
+    high = found & HIGH
+    if high:
+        return frozenset(high)
+    return frozenset({SHARED}) if SHARED in found else frozenset({PUBLIC})
+
+
 def skip_for(clearance: frozenset[str]) -> tuple[str, ...]:
     return tuple(c for c in ALL_CLASSES if c not in clearance)
 
@@ -204,6 +247,55 @@ def matrix(layer: str) -> list[Any]:
             reason = XFAIL.get((layer, sid, pid))
             if reason:
                 marks.append(pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason))
+            out.append(pytest.param(sid, pid, id=f"{sid}-{pid}", marks=marks))
+    return out
+
+
+def switch_on_changes(sid: str, pid: str) -> bool:
+    """True when slice A (switch on) flips a verdict the baseline oracle decides.
+
+    A cell the baseline oracle leaves undecided (``local-private`` next to
+    ``unknown``) and the switch-on oracle now decides is a guard, not an
+    xfail: measured 2026-12-07, the baseline 4e01876e already refuses the two
+    such cells (``s-empty-p-lp`` and ``s-PUBLIC-literal-p-lp`` with a missing
+    field, clearance ``{public, shared, local-private}``), so a strict xfail
+    there would XPASS on the baseline.
+    """
+    tags = tags_of(SENS_TAGS[sid], PRIV_TAGS[pid])
+    for privacy in FIELDS.values():
+        for clearance in CLI_CLEARANCES:
+            old = expected_admit(expected_classes(privacy, tags), clearance)
+            new = expected_admit(switch_on_classes(privacy, tags), clearance)
+            if old is not None and new is not None and new != old:
+                return True
+    return False
+
+
+SWITCH_ON_REASON = (
+    "privacy-lineage: with the default switch on and no legacy_privacy_default, "
+    "a memory without a privacy field must read local-private at projection "
+    "export and resolve; the baseline reads it as public"
+)
+
+
+#: Slice A delivery switch for the acceptance suite (not a product switch).
+#: ``True`` since the r6 T6 acceptance of ``fix-privacy-fail-closed-and-lineage``
+#: (development tip cd1839e2): every cell ``switch_on_changes`` flags XPASSed
+#: (strict) there, so the strict xfail is dropped (已交付，去标) and the cells are
+#: hard assertions.  The criterion ``switch_on_changes`` is kept; ``False``
+#: restores the pre-delivery strict xfail (e.g. against the baseline d38d2951).
+SLICE_A_DELIVERED = True
+
+
+def matrix_switch_on() -> list[Any]:
+    out = []
+    for sid in SENS_TAGS:
+        for pid in PRIV_TAGS:
+            marks = []
+            if not SLICE_A_DELIVERED and switch_on_changes(sid, pid):
+                marks.append(
+                    pytest.mark.xfail(strict=True, raises=AssertionError, reason=SWITCH_ON_REASON)
+                )
             out.append(pytest.param(sid, pid, id=f"{sid}-{pid}", marks=marks))
     return out
 
@@ -373,10 +465,51 @@ def cli_cases() -> Iterator[tuple[str, str, str, str | None, tuple[str, ...]]]:
                 yield sid, pid, fid, privacy, tags_of(sens, ptag)
 
 
+def set_unified_switch_off(root: Path) -> None:
+    """Write ``privacy: {missing_default_unified: false}`` (a real boolean) to vault.yaml."""
+    import yaml
+
+    path = root / "vault.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    assert isinstance(data, dict), f"vault.yaml 不是映射：{data!r}"
+    assert "privacy" not in data, f"init 已写 privacy 键，测试前提不成立：{data['privacy']!r}"
+    data["privacy"] = {"missing_default_unified": False}
+    path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    assert yaml.safe_load(path.read_text(encoding="utf-8"))["privacy"] == {
+        "missing_default_unified": False
+    }
+
+
+def _module_env_patch(request: pytest.FixtureRequest) -> pytest.MonkeyPatch:
+    # Function-scoped autouse `_no_proxy` cannot undo a module fixture. Restore
+    # when the module fixture ends so later modules still see the process
+    # environment (v0.8.1 e15b3bb: NO_PROXY used to leak out as removed).
+    patch = pytest.MonkeyPatch()
+    request.addfinalizer(patch.undo)
+    return patch
+
+
 @pytest.fixture(scope="module")
 def cli_world(
     tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
 ) -> dict[str, Any]:
+    """The whole matrix in one vault with the slice A switch off (rollback contract)."""
+    return build_cli_world(
+        tmp_path_factory.mktemp("k2cli"), _module_env_patch(request), switch_off=True
+    )
+
+
+@pytest.fixture(scope="module")
+def cli_world_switch_on(
+    tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
+) -> dict[str, Any]:
+    """The same matrix in a vault left as ``Repository.init`` wrote it (switch on)."""
+    return build_cli_world(
+        tmp_path_factory.mktemp("k2cli-on"), _module_env_patch(request), switch_off=False
+    )
+
+
+def build_cli_world(base: Path, patch: pytest.MonkeyPatch, *, switch_off: bool) -> dict[str, Any]:
     """One synthetic vault holding the whole matrix, exported and resolved once."""
     from datetime import datetime
 
@@ -387,11 +520,6 @@ def cli_world(
     except ModuleNotFoundError as exc:  # pragma: no cover
         pytest.fail(f"memfw 不可导入：{exc}")
 
-    base = tmp_path_factory.mktemp("k2cli")
-    # Function-scoped autouse `_no_proxy` cannot undo a module fixture. Restore
-    # when this fixture ends so later modules still see the process environment.
-    patch = pytest.MonkeyPatch()
-    request.addfinalizer(patch.undo)
     for name in list(os.environ):
         if name.lower().endswith("_proxy"):
             patch.delenv(name, raising=False)
@@ -403,6 +531,8 @@ def cli_world(
         id_factory=lambda: hashlib.sha256(f"k2:{next(counter)}".encode()).hexdigest()[:32],
     )
     repo.init()
+    if switch_off:
+        set_unified_switch_off(root)
     items: list[dict[str, Any]] = []
     ids: dict[tuple[str, str, str], dict[str, Any]] = {}
     for n, (sid, pid, fid, privacy, tags) in enumerate(cli_cases()):
@@ -519,8 +649,41 @@ def resolve_filter(monkeypatch: pytest.MonkeyPatch) -> Any:
 def test_cli_export_and_resolve_agree_with_the_contract(
     cli_world, resolve_filter, sid: str, pid: str
 ) -> None:
-    """§4 + §6.3/§6.4 end to end: exported at build <=> kept at resolve, reason filtered_privacy."""
-    proj = resolve_filter
+    """§4 + §6.3/§6.4 end to end: exported at build <=> kept at resolve, reason filtered_privacy.
+
+    Vault with the slice A switch off: the original oracle, unchanged.
+    """
+    check_cli_world(cli_world, resolve_filter, sid, pid, expected_classes)
+
+
+@pytest.mark.parametrize("sid,pid", matrix_switch_on())
+def test_cli_switch_on_missing_privacy_field_reads_local_private(
+    cli_world_switch_on, resolve_filter, sid: str, pid: str
+) -> None:
+    """Requirement: 缺失与畸形隐私值统一判定
+    Scenario: 导出入口对缺失与畸形值失败关闭
+
+    Same matrix and same end-to-end checks as
+    ``test_cli_export_and_resolve_agree_with_the_contract``, on a vault with
+    the switch on (default) and no ``legacy_privacy_default``.  A record
+    without a privacy field is ``local-private``: for the clearance
+    ``{public, shared}`` (``--skip-privacy local-private,unknown``) the
+    projection export must skip it and resolve must filter it with
+    ``filtered_privacy``; the clearance ``{public, shared, local-private}``
+    still admits it unless a tag tightens further.  Explicit ``public`` / ``shared`` fields are the
+    controls and keep the §4 verdicts.
+    """
+    check_cli_world(cli_world_switch_on, resolve_filter, sid, pid, switch_on_classes)
+
+
+def check_cli_world(
+    world: dict[str, Any],
+    proj: Any,
+    sid: str,
+    pid: str,
+    classes_of: Any,
+) -> None:
+    cli_world = world
     problems: list[str] = []
     for clearance in CLI_CLEARANCES:
         settings = proj.FilterSettings(clearance=frozenset(clearance), now=NOW)
@@ -530,7 +693,7 @@ def test_cli_export_and_resolve_agree_with_the_contract(
         for fid in FIELDS:
             case = cli_world["ids"][(sid, pid, fid)]
             mid, privacy, tags = case["id"], case["privacy"], case["tags"]
-            classes = expected_classes(privacy, tags)
+            classes = classes_of(privacy, tags)
             want = expected_admit(classes, clearance)
             if want is None:
                 continue
