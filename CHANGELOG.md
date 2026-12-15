@@ -15,72 +15,147 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
-## [0.8.3] — 2026-12-05
+## [0.8.3] — 未发布
 
-### Fixed
+Integration branch on top of `v0.8.2`. What this release adds is read-only or
+opt-in (`memfw privacy audit`, `memfw candidate-apply --override-tombstone`,
+`python -m eval.risk_matrix`, the `zero_flip` gate). The fixes listed under
+"On by default" take effect on upgrade, and each has a rollback setting in
+`vault.yaml`. With those fixes rolled back, the CLI and MCP answers stay
+byte-for-byte those of 0.8.2, except:
 
-- An absent privacy key or YAML null is read as the vault's legacy default
-  (`local-private` unless configured otherwise) on CLI search, CLI recall,
-  MCP search, and Fleet search, explore, and recall. An empty string, a
-  whitespace-only value, or a non-string (number, list, bool, mapping) is
-  `local-private` even when that default is `public`. A Fleet hit whose file
-  disappeared after indexing is withheld from a remote clearance when its
-  last history or index frontmatter is not admitted (missing copies count as
-  `local-private`). An admitted public or shared copy still returns, labeled
-  no wider than that level, including a transient `source_error`. Fleet
-  recall workers see the same switch as the request. Set
-  `privacy.missing_default_unified: false` to restore the previous reading.
-- Dream lessons, skill drafts, and experience drafts take the strictest privacy
-  of their sources. An applied experience candidate stores that value at the
-  frontmatter top level; the dry-run JSON keeps it on `document` beside
-  `title` and `tags`. Evidence tokens are `mem:<id>`. With no traceable source
-  they are `local-private`. `memfw
-  handoff --format json` reports that level and, under `MEMFW_MCP_CLEARANCE`,
-  omits memories the clearance cannot read, including a body `build_pack` has
-  already cut to the turn or goal limit. A withheld body shorter than eight
-  characters cannot be scrubbed, so the pack is `local-private`. The same
-  switch turns this off.
-- Deleting a memory records a normalized content hash. `memfw add --apply` and
-  `memfw candidate-apply --apply` refuse that text. Remember, dream, and OKF
-  import still stage a candidate, marked with a real boolean `tombstoned:
-  true` on the candidate file's frontmatter when the body matches.
-  The conversation worker marks only a claim that already passed verify-first,
-  and that mark is the same frontmatter boolean. A refusal is JSON
-  `{"error":"tombstoned","status":"tombstoned"}`; an unreadable tombstone
-  state uses `tombstone_unreadable` in those two fields and stores nothing.
-  `candidate-apply --override-tombstone` admits it and writes a
-  `tombstone_override` event. The hash survives log compaction. Set
-  `write.tombstone_check: false` to skip the check: a `tombstoned: true`
-  candidate is applied, and old sidecars are not read. `memfw okf export`,
-  `memfw project obsidian`, and `memfw projection export` (`--skip-privacy
-  local-private`, or an off-host export) treat an empty, whitespace-only, or
-  non-string privacy value as `local-private` under the privacy switch. A
-  missing key does the same unless the vault legacy default says otherwise.
-  The QMD=1 default projection export withholds an empty, whitespace,
-  missing, non-string, or unknown privacy body even when that legacy default
-  is public. QMD=0 with no `--skip-privacy` writes a malformed value the same
-  way as explicit `local-private`. A missing key follows the legacy default.
-  An unknown string such as `confidential` is still withheld. `--skip-privacy
-  local-private` also withholds that unknown string. `--skip-privacy unknown`
-  withholds only unknown strings. `memfw search` (FTS) under a full local
-  clearance returns a malformed privacy row, because that row is
-  `local-private`. Handoff resolves `mem:<id>` in every stored turn, not only
-  the last 600. A disappeared file whose newest history object is missing is
-  withheld instead of falling back to an older copy. A candidate-apply
-  refusal omits `suggestions[].title` when that memory is gone. In that
-  filtering mode, and for `--skip-privacy` or off-host,
-  `export-failures.jsonl` stores counts by reason and not per-item ids.
-  A resolve filter whose clearance names `public`, `shared`, or
-  `local-private` uses that missing-key level, so it does not keep a body
-  the export withheld. A clearance of only `none` stays on the catalogue
-  verdict. A clearance that also says `none` expands it to `public` and
-  `shared` before that check, so `{none, local-private}` keeps a missing
-  key whose legacy default is public or shared. Off-host still drops a
-  stamped `local-private`. The strings `none` and `null` stay catalogue
-  spellings of public.
-  `memfw privacy
-  audit` prints how many memories a remote clearance would lose under the new
-  reading. Malformed values are included in that count.
+- `memfw --version` and the MCP `initialize` `serverInfo.version` report
+  0.8.3;
+- `memfw privacy --help` lists the new `audit` command, `memfw privacy audit
+  --help` is new, and `memfw candidate-apply --help` lists
+  `--override-tombstone` (the rest of that option table realigns); every
+  other `--help` output, `memfw-mcp --help` included, is unchanged;
+- `fix-delete-apply-unreadable-traceback` (under Fixed), which has no switch.
+  In a vault with a regular file outside `concepts/` that cannot be read,
+  `memfw delete --apply` prints one stderr line, `error: vault_unreadable`,
+  with exit 2 (0.8.2 printed a Python traceback that named the file, exit 1),
+  and on a read-only vault `memfw graph rebuild` and `memfw corroboration
+  rebuild` print `error: vault_unreadable` instead of `error: [Errno 13]
+  Permission denied: '<path>'`. The traceback that `memfw add` and `memfw
+  update` still print there ends in `vault_unreadable` and no longer names
+  the file. On Python 3.11, an entry whose metadata cannot be read (a symlink
+  into a directory without permission, a file in a directory that can be
+  listed but not searched) is skipped as on Python 3.14, so those commands
+  no longer fail on it;
+- `unify-sqlite-snapshot` (under Fixed), which has no switch: with the
+  working graph enabled, its snapshot read stops at the caller's deadline
+  instead of running up to 5 seconds past it; graph health reads as before;
+- Fleet `memory_search` and `memory_explore` take a hit's title and summary
+  from the live memory file and keep a lexical hit only when the query
+  matches the live text (slice A I6, which has no switch; see Fixed);
+- native MCP `memory_related` answers `config_error` when `vault.yaml` cannot
+  be read or parsed (it reads its rollback switch from that file), as the
+  other memory tools and Fleet already did (`fix-related-projection-staleness`
+  exception E8);
+- a value of `privacy.missing_default_unified`, `write.tombstone_check` or
+  `privacy.related_from_vault` that is not a YAML boolean is `config_error`
+  where the switch is read (0.8.2 did not read these keys).
+
+### On by default
+
+Each fix below takes effect on upgrade; the rollback is in brackets, and the
+details are under Fixed and Upgrade notes.
+
+- `fix-privacy-fail-closed-and-lineage` (slice A): a missing, null or
+  malformed privacy value is read by one rule on the search, recall, Fleet,
+  export and handoff paths, and dream lessons, skill and experience drafts
+  and handoff packs take the strictest privacy of their sources
+  [`privacy.missing_default_unified: false`]. A deleted memory's text is
+  recorded as a content tombstone that `memfw add --apply` and `memfw
+  candidate-apply --apply` refuse [`write.tombstone_check: false`; a delete
+  made while it is off is never recorded]. For both switches a missing key,
+  or a `privacy` or `write` section that is not a mapping, leaves the switch
+  on; only a YAML boolean false (`false`, `no`, `off`) turns it off; any
+  other value is `config_error` at every CLI and MCP entry that reads it,
+  and nothing is written.
+- `fix-related-projection-staleness` (follow-up to gap G6): on the judged
+  path (native and Fleet MCP `memory_related`, and `memfw memory-related`
+  with `MEMFW_MCP_CLEARANCE` set), neighbour titles and paths come from the
+  vault, the related projection is opened read-only and never changed,
+  `evidence` has a fixed order, the CLI stops reading at `--limit`, and a
+  projection that cannot be read or holds a malformed row is
+  `related_unavailable` on all three entries [`privacy.related_from_vault:
+  false`; the same YAML boolean rule, and any other value is `config_error`
+  on the judged path]. Without a clearance, `memfw memory-related` is
+  unchanged.
+- `fix-delete-cascade-followups` (gap G3 follow-ups): a hard delete also
+  removes the memory's rows from the typed-edge projection, `memfw forget
+  residue` checks that projection, and the candidate scan skips `_trash`
+  directories and OCR ingest roots [no switch of its own: `delete:
+  {cascade_derived: false}` turns off the whole cascade, which then behaves
+  as 0.8.2 does with that switch off].
+- `fix-fleet-recall-labels-followups` (integration audit int082a M-9): the
+  Fleet `recall` worker that reads memory metadata stops at the request's
+  cutoff, and the request waits up to 0.1 s longer for it to free its slot
+  [`runtime.recall.memory_metadata_deadline: false` turns off both the
+  cutoff and the wait; only a YAML boolean false (also a bare `no` or `off`)
+  does, and any other value keeps it on without `config_error`]. The label
+  fixes take effect only with `mcp.fleet_recall_labels: true`, which is off
+  by default, and have no switch of their own.
+
+### Added
+
+- `memfw privacy audit`: read-only; prints how many memories a remote
+  clearance would lose under the unified privacy reading, malformed values
+  included, as counts only. Run it before upgrading (see Upgrade notes).
+- `memfw candidate-apply --override-tombstone` applies a candidate whose text
+  matches a deleted memory and records a `tombstone_override` event (the
+  override, not the body).
+- `python -m eval.risk_matrix` runs the risk matrix acceptance suite
+  (`tests/acceptance/risk_matrix/`, channels R1, R2, R3, R3b, R4) and prints a
+  per-channel JSON report: cases, passed, failed, known gaps (one
+  unconditional `xfail(strict=True, raises=GapAssertionError)` with a
+  `known gap G<n>` reason) and new failures. A strict XPASS, a known gap that
+  fails with anything but `GapAssertionError`, and a test whose channel or
+  xfail marker breaks the contract (including a known-gap xfail without
+  `raises=`, `xfail_missing_raises`, and a repeated `risk_channel` marker) go
+  into `new_failures`. Contract problems also go into `contract_errors`, which
+  alone carries channel-level problems such as an empty enabled channel.
+  Callers decide on `ok` or the exit code (1 when either array is non-empty).
+  Parametrized cases appear as `test[p<n>]`, never with their parameter text.
+  `--disable <channel> --reason <text>` switches one channel off and records
+  the reason. The child pytest gets 7200 seconds by default, for headroom on
+  a heavily loaded machine; `--timeout <seconds>` overrides it, and a run
+  that does not finish in time exits 3 with no report. No product code
+  changes.
+- `zero_flip` gate for the eval tool: every question the baseline got right
+  must stay right; flipped question ids are listed.
+  `python -m eval.tool.tuning zero-flip --baseline <run> --candidate <run>`
+  compares two `items.jsonl` files, and `accept(..., zero_flip=True)` adds it
+  to a held-out acceptance. A result directory with `manifest.json` and
+  `summary.json` must hold `summary.n` distinct questions for every arm, or
+  the command exits 2 (`items_incomplete`). `no_regression` and the default
+  `eval.tool.tune` output are unchanged.
+
+### Changed
+
+- Ruff: the blanket exemption for `tests/acceptance/**` in `pyproject.toml`
+  is narrowed to the four suites that need one (`add-native-hooks`,
+  `conv_truncation`, `delete_cascade`, `fix-cjk-short-term-scoring`), each
+  limited to the rules it actually breaks, so a new acceptance suite is
+  checked with the full rule set.
+- Tests: the 6 developer tests that need a case-insensitive file system (in
+  `tests/test_delete_cascade.py`, `tests/test_delete_cascade_r4.py` and
+  `tests/test_gemini7_working_graph_rev3_fixes.py`) name
+  `MEMFW_REQUIRE_CASE_INSENSITIVE_FS` in their skip reason, and setting it to
+  `1` turns those skips into failures. Older tests of the same kind still
+  skip without a switch (see Known issues).
+- Tests: the `delete_cascade` acceptance suite with
+  `MEMFW_DELETE_CASCADE_STRICT=1` now also requires the bm25s and tailnet
+  adapters' console scripts: a case that would run an adapter from its
+  source tree fails and names the missing script. Without the variable, that
+  source-tree fallback still runs and now emits a warning that names the
+  interpreter, the module and the source directory (release review r3 m-2).
+- Tests: developer tests that depended on the wall clock or on a hard-coded
+  `2030-01-01` use a pinned or relative clock, and the review-clock test also
+  checks a dry run inside and past the 30-day candidate expiry; checked with
+  the clock moved to dates from 2029-12-31 to 2045-06-01. Product code and
+  acceptance suites are unchanged (`fix-test-date-bombs`).
 
 ### Upgrade notes
 
@@ -88,7 +163,8 @@ projections out of the vault; see the 0.4.0
   only. Historically untagged memories disappear from remote views (CLI search,
   recall, MCP, and Fleet) because a missing privacy field is now
   `local-private`. Explicit `public` memories stay visible. The two switches
-  are independent. Only a real boolean `false` turns a switch off.
+  are independent. Only a YAML boolean `false` turns a switch off, a missing
+  key leaves it on, and any other value is `config_error`.
   - `privacy.missing_default_unified: false` restores the previous remote
     *read* behavior and nothing else. Leave `write.tombstone_check` on unless
     you mean to stop recording deletes.
@@ -107,41 +183,769 @@ projections out of the vault; see the 0.4.0
   not the body. A delete performed while `write.tombstone_check` is false is
   not recorded, and turning the switch back on does not block that text.
   `memfw update --body`, `memfw supersede`, restoring a file by hand, and a
-  candidate that already contains a deleted body are not covered. CLI `memfw
-  memory-related` still ignores clearance (known gap G6). If
-  `MEMFW_CATALOG_DB` points at a file that exists but is not a usable catalog
-  database, `memfw delete --apply` can record the DELETE and then leave a
-  pending transaction. That case is a separate change. The strings `none`
-  and `null` remain explicit public spellings. The read-only HTTP service is
-  unchanged.
+  candidate that already contains a deleted body are not covered. The
+  strings `none` and `null` remain explicit public spellings. The read-only
+  HTTP service is unchanged.
+- `memfw-catalog` from this tree adds a `tombstone_hashes` table to the
+  catalog that `MEMFW_CATALOG_DB` names, created only when a delete records a
+  hash there (a catalog that has not seen one keeps its schema-3 bytes).
+  Install the `memfw-catalog` wheel built from this tree together with memfw
+  0.8.3.
+- Related neighbours: `privacy.related_from_vault: false` returns the judged
+  path to the 0.8.2 reads (titles and paths from the projection, `ALTER
+  TABLE` on a projection built before the `tenant`/`scope` columns, SQLite's
+  row order). With the switch on, such an old projection is read as it is
+  and never changed; the path without a clearance still adds those columns
+  on read, as before.
+- Typed-edge projection: a hard delete leaves its `meta.version` as it was,
+  so `memfw graph health` reports the projection `stale` after a delete until
+  `memfw graph rebuild`. Keep the OCR ingest's `candidates_dir` outside the
+  vault, as its README says: an OCR root in a subdirectory of
+  `<vault>/_candidates/` is now skipped by the cascade, but
+  `<vault>/_candidates` itself is still scanned (see Known issues).
+- Fleet `recall`: `runtime.recall.memory_metadata_deadline` is read from
+  `vault.yaml` on every request, so a change needs no restart. Unlike the
+  privacy switches, a value that is not a YAML boolean keeps it on without
+  `config_error`, and `memory_status` does not report it.
+- `filelock` must be 4.3.0 or later (see Security). On macOS, filelock 4.5.3
+  briefly creates and removes a `.filelock-probe-<hex>` file in the vault
+  root when it first creates `.memfw.lock` (also from a read-only command
+  such as `memfw search` when the lock file is missing); nothing is left
+  behind.
 
-### Added
+### Fixed
 
-- `python -m eval.risk_matrix` runs the risk matrix acceptance suite
-  (`tests/acceptance/risk_matrix/`, channels R1, R2, R3, R3b, R4) and prints a
-  per-channel JSON report: cases, passed, failed, known gaps (one
-  unconditional `xfail(strict=True, raises=GapAssertionError)` with a
-  `known gap G<n>` reason) and new failures. A strict XPASS, a known gap that
-  fails with anything but `GapAssertionError`, and a test whose channel or
-  xfail marker breaks the contract (including a known-gap xfail without
-  `raises=`, `xfail_missing_raises`, and a repeated `risk_channel` marker) go
-  into `new_failures`. Contract problems also go into `contract_errors`, which
-  alone carries channel-level problems such as an empty enabled channel.
-  Callers decide on `ok` or the exit code (1 when either array is non-empty).
-  Parametrized cases appear as `test[p<n>]`, never with their parameter text.
-  `--disable <channel> --reason <text>` switches one channel off and records
-  the reason. The child pytest gets 3600 seconds by default (a loaded run
-  took over 1800); `--timeout <seconds>` overrides it, and a run that does not
-  finish in time exits 3 with no report. No product code changes.
-- `zero_flip` gate for the eval tool: every question the baseline got right
-  must stay right; flipped question ids are listed.
-  `python -m eval.tool.tuning zero-flip --baseline <run> --candidate <run>`
-  compares two `items.jsonl` files, and `accept(..., zero_flip=True)` adds it
-  to a held-out acceptance. A result directory with `manifest.json` and
-  `summary.json` must hold `summary.n` distinct questions for every arm, or
-  the command exits 2 (`items_incomplete`). `no_regression` and the default
-  `eval.tool.tune` output are unchanged.
-## [0.8.2] — 未发布
+- An absent privacy key or YAML null is read as the vault's legacy default
+  (`local-private` unless configured otherwise) on CLI search, CLI recall,
+  MCP search, and Fleet search, explore, and recall. An empty string, a
+  whitespace-only value, or a non-string (number, list, bool, mapping) is
+  `local-private` even when that default is `public`. A Fleet hit whose file
+  disappeared after indexing is withheld from a remote clearance when its
+  last history or index frontmatter is not admitted (missing copies count as
+  `local-private`). An admitted public or shared copy still returns, labeled
+  no wider than that level, including a transient `source_error`. Fleet
+  recall workers see the same switch as the request. A Fleet `recall` hit
+  whose file is still there but that Fleet's strict parse refuses (an
+  anchor, flow-map frontmatter, more than 200 frontmatter lines) is withheld
+  as before and is now counted under `privacy` instead of `other`; the rows
+  returned do not change. Set `privacy.missing_default_unified: false` to
+  restore the previous reading, including that `other` count.
+- Dream lessons, skill drafts, and experience drafts take the strictest privacy
+  of their sources. An applied experience candidate stores that value at the
+  frontmatter top level; the dry-run JSON keeps it on `document` beside
+  `title` and `tags`. Evidence tokens are `mem:<id>`. With no traceable source
+  they are `local-private`. `memfw
+  handoff --format json` reports that level and, under `MEMFW_MCP_CLEARANCE`,
+  omits memories the clearance cannot read, including a body `build_pack` has
+  already cut to the turn or goal limit. A withheld body shorter than eight
+  characters cannot be scrubbed, so the pack is `local-private`. The same
+  switch turns this off. `memfw handoff` reads the session once and builds
+  the pack from that read, so a turn appended while it runs cannot reach the
+  pack unchecked.
+- Deleting a memory records a normalized content hash. `memfw add --apply` and
+  `memfw candidate-apply --apply` refuse that text. Remember, dream, and OKF
+  import still stage a candidate, marked with a real boolean `tombstoned:
+  true` on the candidate file's frontmatter when the body matches.
+  The conversation worker marks only a claim that already passed verify-first,
+  and that mark is the same frontmatter boolean. A refusal is JSON
+  `{"error":"tombstoned","status":"tombstoned"}`; an unreadable tombstone
+  state uses `tombstone_unreadable` in those two fields and stores nothing.
+  `candidate-apply --override-tombstone` admits it and writes a
+  `tombstone_override` event. The hash survives log compaction. The
+  tombstone sidecar is read only when it is a regular file (a symlink to one
+  is followed); anything else, such as a FIFO, is `tombstone_unreadable`
+  instead of blocking the command. The append that records a delete also
+  refuses a sidecar that is a symlink or has more than one hard link, so
+  nothing is written outside the vault; `memfw delete --apply` then stops
+  before recording the DELETE, with a usage error naming
+  `tombstone_unreadable` (exit 2). Set
+  `write.tombstone_check: false` to skip the check: a `tombstoned: true`
+  candidate is applied, and old sidecars are not read. `memfw okf export`,
+  `memfw project obsidian`, and `memfw projection export` (`--skip-privacy
+  local-private`, or an off-host export) treat an empty, whitespace-only, or
+  non-string privacy value as `local-private` under the privacy switch. A
+  missing key does the same unless the vault legacy default says otherwise.
+  The QMD=1 default projection export withholds an empty, whitespace,
+  missing, non-string, or unknown privacy body even when that legacy default
+  is public. QMD=0 with no `--skip-privacy` writes a malformed value the same
+  way as explicit `local-private`. A missing key follows the legacy default.
+  An unknown string such as `confidential` is still withheld. `--skip-privacy
+  local-private` also withholds that unknown string. `--skip-privacy unknown`
+  withholds unknown strings and writes a malformed value like an explicit
+  `local-private`. `memfw projection export` reads the privacy in the
+  lifecycle metadata (`--lifecycle-source`) by the same rule (a malformed
+  value is `local-private`; an absent or null one does not tighten), and the
+  stricter of the two decides, with QMD on or off. `memfw search` (FTS)
+  under a full local clearance returns a malformed privacy row, because that
+  row is `local-private`. Handoff resolves `mem:<id>` in every stored turn,
+  not only the last 600. A disappeared file whose newest history object is
+  missing is withheld instead of falling back to an older copy. A
+  candidate-apply refusal, and a successful dry run, omit
+  `suggestions[].title` when that memory is gone (with
+  `write.tombstone_check: false` both keep it, as in 0.8.2). In that
+  filtering mode, and for `--skip-privacy` or off-host,
+  `export-failures.jsonl` stores counts by reason and not per-item ids (per
+  item again with `privacy.missing_default_unified: false`).
+  A resolve filter whose clearance names `public`, `shared`, or
+  `local-private` uses that missing-key level, so it does not keep a body
+  the export withheld. A clearance of only `none` stays on the catalogue
+  verdict. A clearance that also says `none` expands it to `public` and
+  `shared` before that check, so `{none, local-private}` keeps a missing
+  key whose legacy default is public or shared. Off-host still drops a
+  stamped `local-private`. The strings `none` and `null` stay catalogue
+  spellings of public.
+  `memfw privacy
+  audit` prints how many memories a remote clearance would lose under the new
+  reading. Malformed values are included in that count.
+- Fleet `memory_search` and `memory_explore` fill a hit's title and summary
+  from the live memory file only. In `fts` and `hybrid` mode, and whenever a
+  hit's index entry no longer matches its file, a lexical hit is kept only
+  when the query, or one of its terms, appears in the live title, summary,
+  tags, `about`, `applies_to` or body. So after `memfw update` (for example
+  to `public` with a new body) a stale index neither returns nor matches the
+  old body; a semantic hit whose content hash still matches the file is
+  kept.
+- Related neighbours on the judged path (`fix-related-projection-staleness`:
+  native and Fleet MCP `memory_related`, and `memfw memory-related` with
+  `MEMFW_MCP_CLEARANCE` set and `privacy.related_clearance` on). Differences
+  from 0.8.2, E1 to E8:
+  - E1: each neighbour's `title` and `path` (`memories/<id>.md`) come from
+    the vault memory that passed the visibility check, not from the derived
+    projection, so a projection not rebuilt after a title change, or
+    `--related-db` naming another vault's projection, no longer prints stale
+    or foreign titles. The `evidence` values still come from the projection
+    (see Known issues).
+  - E2: `evidence` and `methods` list outgoing before incoming entries, then
+    by method, where 0.8.2 followed SQLite's scan order.
+  - E3: MCP answers `related_unavailable` when the projection cannot be read,
+    is locked, lacks its table or holds a malformed row (0.8.2: `internal
+    error (details in server log)`); the CLI already said
+    `related_unavailable` (exit 2). With `MEMFW_CATALOG_EMBEDDER_RELATED=1`,
+    MCP still reports `embedder_mismatch`, now checked over every semantic
+    row.
+  - E4: the projection is opened read-only; one built before the
+    `tenant`/`scope` columns is read without adding them, so the file is
+    never changed and a read-only file works.
+  - E5: a NaN or ±Infinity `score` or `evidence` value is
+    `related_unavailable` instead of non-standard JSON, and so is `evidence`
+    nested deeply enough to overflow the JSON decoder (MCP answered with
+    Python's stack-overflow message, also in 0.8.2).
+  - E6: the CLI stops reading once `--limit` visible neighbours are found
+    instead of reading every neighbour first; MCP keeps its 50-row window.
+  - E7: only the rows actually read (in batches) are checked, so a malformed
+    row that a call never reaches no longer fails it; for example `--limit 0`
+    prints nothing where 0.8.2 answered `related_unavailable` for a
+    projection with a malformed row. Every row printed is checked in full.
+  - E8: native MCP `memory_related` answers `config_error` when `vault.yaml`
+    cannot be read or parsed, as the other tools do.
+
+  Without a clearance, `memfw memory-related` keeps its 0.8.2 output, which
+  is that of 0.8.1.
+- Delete cascade follow-ups (`fix-delete-cascade-followups`, gap G3; under
+  `delete.cascade_derived`):
+  - A hard delete (`memfw delete --apply`, `memfw forget run --action hard
+    --apply`, an approved delete proposal) and `memfw recover` also remove
+    from the typed-edge projection (`<cache root>/edges/<vault key>.sqlite3`)
+    every row with the deleted memory at either end (a `memory` source or
+    target). Rows whose target is a concept (such as `about: [<id>]`) and
+    unrelated rows stay, and `meta.version` is not rewritten, so `memfw graph
+    health` reports the projection `stale` until `memfw graph rebuild`. A
+    projection that cannot be read, is a symlink, is not SQLite, or has
+    another schema or vault identity is left unchanged, and the delete's
+    stderr line names `edges`; a projection under another vault key is never
+    changed and is reported like `usage`. No projection is created where
+    there is none.
+  - `memfw forget residue <id>` checks `edges`: rows in either direction
+    (`rows.outgoing`, `rows.incoming`) are residue for a deleted or absent
+    memory (remedy `memfw graph rebuild`) and `retained` for a closed one; a
+    missing projection is one entry with `present: false`, and one that
+    cannot be read or does not match is `error: "unverified"` with its
+    `reason`. With the switch off the check is left out.
+  - The candidate scan of the cascade and of `forget residue` skips `_trash`
+    directories at any depth (memfw's own `_candidates/_trash/` included) and
+    any directory below `_candidates/` whose listing directly holds an entry
+    named `ledger.jsonl` (an OCR ingest root; that entry is neither opened
+    nor stat-ed), so OCR candidates kept inside the vault are no longer
+    marked `target-deleted` (release audit M-9). The scan root `_candidates/`
+    itself never takes part in that rule. A subdirectory that cannot be
+    listed still fails closed.
+- `memfw delete --apply` with a regular file outside `concepts/` that cannot
+  be read (a memory, an attachment, a symlink to such a file) now fails
+  before the transaction starts, also when the id does not exist: one stderr
+  line `error: vault_unreadable`, exit 2, no `.pending.json`, and the vault
+  and derived stores unchanged (`fix-delete-apply-unreadable-traceback`).
+  0.8.2 printed a Python traceback that named the file. The error carries no
+  path. Entries whose metadata cannot be read stay out of the transaction
+  check, as directories without permission already were, now alike on
+  Python 3.11 and 3.14. `memfw graph rebuild` and `memfw corroboration
+  rebuild` on a read-only vault use the same check (see the exceptions at
+  the top of this section). `memfw delete --dry-run` is unchanged.
+- Fleet `recall` workers (`fix-fleet-recall-labels-followups`):
+  - The worker that reads memory metadata outside the label lookup now
+    checks the request's cutoff before each vault entry, and the request
+    waits up to 0.1 s more (never past the recall deadline plus 0.1 s) for
+    it to give back its slot before reporting
+    `source_timeout:memory_metadata`; a result that arrives in that grace is
+    dropped. An immediate retry under `max_inflight: 1` therefore no longer
+    gets `source_busy:memory` from the previous request's metadata worker
+    (integration audit int082a M-9). `runtime.recall.memory_metadata_deadline:
+    false` turns off both.
+  - Labels (`mcp.fleet_recall_labels: true`): the label worker gets the same
+    0.1 s grace; an open-question or row file that is not a regular file or
+    is larger than 2 MiB is skipped before it is read (native `memory_search
+    labels=true` is unchanged); the worker also checks the cutoff after each
+    full parse; a pending transaction is recognised from the failed read
+    itself, so a write that ends between the failed read and the check no
+    longer leaves labels silently missing (`source_error:memory_labels`; the
+    message is unchanged); and a question file that uses a YAML `%TAG`
+    directive reaches the full parse and labels as native does (G5 audit r2
+    M1, M2, M5). A single parse longer than the grace can still leave the
+    next request `source_busy:memory` (see Known issues).
+  - `docs/local-ops-config.md` and §4(9) of the Fleet compatibility contract
+    (`contracts/mcp-fleet-compat-v1.md`) describe these rules.
+- SQLite snapshots (`unify-sqlite-snapshot`, integration audit int082a M-8):
+  graph health and the working graph share one read-only snapshot
+  implementation. Its unanchored mode, which graph health uses, keeps graph
+  health's checks (an active writer is detected, a WAL's page size is checked
+  before it is applied, and committed WAL frames beside a database that is
+  not in WAL mode are refused), so the two defects listed for that mode in
+  0.8.2 are gone; graph health reads as before. The working graph's snapshot
+  subprocess gets the caller's remaining time (at most 5 seconds) instead of
+  a fixed 5 seconds, is not started when that time is already used up, and a
+  timeout ends as the working graph's own timeout error; it no longer
+  imports `typing`, which saves about 3 ms per snapshot. The usage
+  projection keeps its own, stricter reader (it refuses any side file and
+  never applies a WAL); that is a different kind of snapshot, not a second
+  copy.
+
+### Security
+
+- `filelock`: the dependency floor in `pyproject.toml` is raised from
+  `>=3.15` to `>=4.3.0`, and `uv.lock` pins 4.5.3 (was 4.2.1). This closes
+  GHSA-386w-3w6q-9c53 (a cross-user race in Unix `FileLock` in shared
+  directories) and the other open Dependabot alerts against `filelock`, 30
+  in all. memfw uses only `FileLock`; its behaviour there (reentrancy, thread
+  and process exclusion, timeouts, lock file permissions) is unchanged.
+  filelock 4.5.3 is MIT-licensed, requires Python 3.11 or later and has no
+  runtime dependencies.
+
+### Not included
+
+- `ci-install-agent-native-wheel` (CI installs the optional agent-native
+  adapter wheel so that about 50 hook tests run there) is a separate
+  CI-only change to `main` and is not part of the 0.8.3 tree; see Known
+  issues.
+- Planned for 0.8.3 but not merged; they move to a later release:
+  `fix-pageindex-read-path-chmod`, `fix-cjk-scoring-followups`,
+  `fix-cli-error-width-non-tty`, `wire-request-snapshot-new-paths`,
+  `add-conversation-search-index` rev8, `fix-related-semantic-rebuild`,
+  `fix-fleet-recall-concurrency` (D3/D4), `fix-recall-access-readonly`,
+  `add-conversation-sort-key-and-bigram-index`, `add-activity-feed` (phase A
+  r3), `add-risk-matrix-runtime-arm` and the optional
+  `wire-candidates-invocation-clock`.
+- `add-experience-store` r12 and the router and projection work that merges
+  onto it follow the release plan's schedule for the experience store (a
+  later 0.8.x or 0.9.0). `decouple-kb-from-core` P0 belongs to the 0.9.0
+  line.
+- `assess-ocr-backup-verification` was a read-only assessment and changes no
+  code in this release.
+- `fix-vault-config-type-errors` and the status-watch test clock fix shipped
+  in 0.8.2.
+
+### Known issues
+
+This is the full list for 0.8.3. Items from 0.8.2 that this release fixed are
+gone, and items whose status changed are rewritten; the others keep their
+0.8.2 wording. Where no release is named, no fix is scheduled yet.
+
+- Privacy and tombstones (`fix-privacy-fail-closed-and-lineage`):
+  - Handoff lineage recognises only the literal `mem:<id>` form. A reference
+    cut at a redaction boundary, wrapped as `_mem:<id>_`, or written another
+    way (`MEM:`, a full-width colon, URL-encoded, split across lines, inside a
+    tool call's input, in a turn suppressed for a secret, or in reflowed
+    text) is not traced: its privacy does not count toward the pack and its
+    text is not scrubbed. By spec only `mem:<id>` is parsed.
+  - `memfw handoff` scans every stored turn for `mem:<id>` with no cap and no
+    time budget, so a very long session makes it slow.
+  - `memfw project obsidian` reads a bare `privacy:` (YAML null) as `unknown`
+    and withholds it, where the other entries apply the legacy default
+    (stricter; nothing leaks).
+  - One memory file that cannot be read (`EACCES`) makes `memfw search` and
+    `memfw recall` fail as a whole (exit 2) with an error that names the
+    file's absolute path; `memfw privacy audit` skips such a file without
+    counting it.
+  - Some tombstone states are not reported: a `.memfw` that is a regular file
+    or a dangling symlink reads as "no sidecar" (the DELETE events still
+    block the text), and the catalog's tombstone table silently drops values
+    that are not 64 hex digits.
+  - A sidecar swapped for a FIFO between a delete's check and its append can
+    still block that delete. It takes write access to the vault's `.memfw/`
+    at that moment, and nothing leaks. Planned for 0.8.4.
+  - If `MEMFW_CATALOG_DB` points at a file that exists but is not a usable
+    catalog database, `memfw delete --apply` can record the DELETE and then
+    leave a pending transaction. That case is a separate change.
+  - Context built for the native hooks keeps the 0.8.2 privacy reading and
+    does not follow `privacy.missing_default_unified`. It is stricter there,
+    not looser: in the slice A audit's probes malformed values and missing
+    keys were withheld, and with a legacy default of `public` a hook
+    withholds `privacy: null` where the other entries return it.
+- Fleet `recall`, `memory_search` and `memory_explore` fail as a whole
+  (`isError` with a JSON serialisation message, no path) for any query that
+  hits a memory whose frontmatter `type`, `okf_type` or `trust` YAML loads as
+  something other than text, such as `trust: 2026-01-01` (a date) or a
+  `!!binary` value. Native MCP, Fleet `memory_get` and the CLI read that file
+  normally. memfw's own writers never produce such a file (it takes writing
+  `memories/` directly); fix the file to recover. Also in 0.8.2; planned for
+  0.8.4 (g5f audit F-1).
+- Unreadable files in the vault (`fix-delete-apply-unreadable-traceback`
+  covers `delete --apply` only):
+  - `memfw delete --dry-run` for a memory whose own file cannot be read still
+    prints a Python traceback that names the file, with exit 1, as in 0.8.2
+    (left out of that change by ruling).
+  - `memfw add` and `memfw update` with a regular file outside `concepts/`
+    that cannot be read still end with a Python traceback and exit 1; it now
+    ends in `vault_unreadable` and no longer names the vault file, but it
+    still shows source paths. `memfw forget run --action hard --apply` stops
+    earlier when a memory file cannot be read, while it lists the memories,
+    with a permission-error traceback that names the file (as in 0.8.2).
+  - If a file becomes unreadable while a delete is already under way (after
+    its first check), the CLI prints `error: vault_unreadable` in place of
+    the original failure and leaves `.pending.json`; run `memfw recover`.
+    Only such a race leads here, and no path is shown.
+- Context (`extend-memory-context`, off by default):
+  - closing can still name a memory deleted during generation as a bare id in
+    `text`/`hint`/extension fields when it is not in `cited_ids`;
+  - the authorization read reads a large frontmatter without an end marker to
+    the end of the file, and accepts a file ending the full parser rejects;
+  - with admission on, a symlinked catalog (or an active WAL or writer that the
+    strict read-only open refuses) leaves search answering while the summary
+    and closing fail closed (reported earlier as "all three agree"; that was
+    not so);
+  - closing reads every tombstone up to three times, with no deadline, so its
+    cost grows with the number of tombstones;
+  - one malformed tombstone row makes admission fail closed as a whole;
+  - closing may cite an expired memory seen in the session history, while the
+    summary and search do not count expired entries.
+- One `vault.yaml` read per request (0.8.1 fix A) covers memory search, Fleet
+  recall and `tools/list`, as the 0.8.1 upgrade notes say. The new 0.8.2 paths
+  (all off by default) still read `vault.yaml` more than once in one request:
+  `memory_context` with `runtime.context.extended` (`phase="closing"`, the
+  `task`, `recall` and `working` slots), the `working_update` /
+  `working_read` tools and a handoff with the working graph attached. When
+  `vault.yaml` is replaced or becomes unreadable in the middle of such a
+  request, it can fail with `config_error` or `unknown slot` instead of
+  finishing on the configuration it started with, and the `task` slot can use
+  the newer file while the rest of the request uses the older one. Failures
+  are fail-closed (nothing hidden is shown). Wiring these paths to the request
+  snapshot (`wire-request-snapshot-new-paths`) is not in 0.8.3 (integration
+  audit int082a I-2).
+- Working graph (`add-session-working-graph`, off by default): the snapshot
+  read path loads the whole store into memory (about four times its size);
+  the closing read budget is shared with the history stage.
+- SQLite snapshot readers: the working graph store reads with
+  `mode=ro&nolock=1`, so an outside `sqlite3` writer that bypasses the
+  directory lock can be seen mid-write. memfw's own writers hold the directory
+  lock; no other principal or session is involved (integration audit int082a
+  M-8 (b); (a) and (c) are fixed, see Fixed).
+- The `core` context slot (MCP `memory_context` and the hooks' session start)
+  does not apply catalog delete markers: an entry tombstoned in the catalog or
+  marked `deleted: true` can appear there while the `working` slot, closing and
+  search of the same answer exclude it. Present in 0.8.1; fixing it would
+  change the closed-state output (integration audit int082a M-7).
+- Fleet `recall`: an FTS index held by `BEGIN EXCLUSIVE` keeps the FTS worker
+  running after the caller has returned, so requests in that window can get
+  `source_busy:memory` and no memory rows. Present in 0.8.1; the
+  memory-metadata worker that did the same now stops at the request's cutoff
+  (see Fixed). See the `docs/local-ops-config.md` note on `max_inflight` and
+  workers that cannot be interrupted (integration audit int082a M-9).
+- Native hooks (`add-native-hooks`, off by default):
+  - the 0.3 s record budget includes the notice line and the stderr line; with
+    stdout blocked the net write time can be about 0.1 s;
+  - global options written before `hook` (`memfw --now … hook …`) start the
+    timer about 0.5 s late; `print-config` never writes that form;
+  - after `degraded.jsonl` grows past 1 MiB (only by outside appends or
+    damage) no further degradation is recorded;
+  - the gemini-cli declaration says `stdout_injects_context: true`, but its
+    SessionStart needs JSON output; the declaration is `verified: false`;
+  - CI does not install the optional `memfw-adapter-agent-native` wheel by
+    default, so about 50 hook tests that need its declarations are skipped
+    there; they run where the wheel is installed. A separate CI-only change
+    that installs the wheel is pending and is not part of the 0.8.3 tree.
+- `fix-cjk-short-term-scoring` acceptance suite
+  (`tests/acceptance/fix-cjk-short-term-scoring/`): its byte-identity goldens
+  are recorded per `sqlite<version>+py<major.minor>` environment, and only two
+  are recorded (`sqlite3.53.1+py3.11`, `sqlite3.54.1+py3.14`). In any other
+  environment, CI included, the 14 tests that compare against a golden are
+  skipped, with the missing environment key in the reason. Set
+  `MEMFW_CJK_GOLDEN_STRICT=1` to make them fail there instead (release audit
+  r2 I-5).
+- Tests on a CI-style install (Linux, `pip install -e '.[dev]'` without the
+  adapter packages, unpinned Typer 0.29 without Click, `GITHUB_ACTIONS=true`)
+  do not depend on the lock: help and error text is compared without ANSI
+  styles and without Typer's own option-row layout, the `delete_cascade` suite
+  runs the bm25s/tailnet adapters from their source trees when their console
+  scripts are not installed (with a warning since 0.8.3), and the status probe
+  test registers its source-tree adapters itself. Since 0.8.3,
+  `MEMFW_DELETE_CASCADE_STRICT=1` refuses that source-tree fallback (each case
+  that needs it fails and names the missing console script), so set it only
+  where the adapter packages are installed. Precondition skips remain on a
+  case-sensitive Linux host without `uv`:
+  - 7 `delete_cascade` scenarios need a case-insensitive volume
+    (`MEMFW_DELETE_CASCADE_STRICT=1` makes them fail);
+  - 6 developer tests in `tests/test_delete_cascade.py`,
+    `tests/test_delete_cascade_r4.py` and
+    `tests/test_gemini7_working_graph_rev3_fixes.py` need one too
+    (`MEMFW_REQUIRE_CASE_INSENSITIVE_FS=1` makes them fail);
+  - 8 older developer tests (0.8.1 and earlier) also need a case-insensitive
+    volume and skip with no switch; planned for 0.8.4;
+  - the standalone notebook-catalog wheel build needs `uv` on `PATH`
+    (`MEMFW_REQUIRE_UV=1` makes it fail) (release CI simulation C-2).
+- Running the developer tests with `MEMFW_CACHE_DIR` set fails 12 of them
+  (11 in `tests/test_gemini7_working_graph_rev3_fixes.py` and one in
+  `tests/test_m9_write_gate_wiring.py`): they isolate `HOME` but not that
+  variable. Also in 0.8.2; unset it when running the tests.
+- Graph health (`add-graph-health-report`): an empty main file with committed
+  WAL frames is reported unavailable (the r4 code applied the WAL).
+- Tier decay (`add-tiered-decay-policy`, off by default): `tiers plan --table`
+  pointing at a FIFO blocks; `tiers plan` reads the table and the budget limits
+  from two `vault.yaml` reads, so a replacement between them mixes two
+  generations in one preview.
+- Tier decay table (`tiers plan --table`): the table file is read under the
+  same alias and nesting caps as `vault.yaml` (alias expansion at most
+  1,000,000 extra nodes, unfolded scalars at most 8 MiB, nesting at most 64
+  when the file uses an alias). A table over a cap is refused with the generic
+  `config_error` and a Python traceback that names only source paths (not the
+  table path), where `vault.yaml` over the same cap reports
+  `bad_option: yaml_alias_expansion_limit`. Ordinary tables (hundreds of rows,
+  dozens of aliases, `<<` merges) are not affected (release audit M-7).
+- Context metering (opt-in) can drop a write (`context_metering_dropped`) on a
+  heavily loaded host (seen at load 100+); the 0.8.1 usage-path checks also run
+  inside the 50 ms metering budget. Answers are unchanged; only the metering
+  row is lost.
+- Fleet `recall` labels read a question's `about` and `conflicts` and its
+  privacy in two separate file reads. A question switched from private to
+  public in the moment between them can label with its previous relations; it
+  is public by the time of the reply, so no hidden question id is shown
+  (add-fleet-recall-labels audit M1).
+- Fleet `recall` labels (`mcp.fleet_recall_labels`, off by default):
+  - a single open-question file whose full parse takes longer than the 0.1 s
+    grace (a frontmatter of up to 2 MiB, which only a direct write to the
+    vault can produce, or heavy load) can still keep the label worker running
+    after the request returns, and an immediate retry under the default
+    `max_inflight: 1` then sees `source_busy:memory` with no memory rows; a
+    file over 2 MiB is skipped before it is read. Planned for 0.8.4: a
+    frontmatter line-count check before the parse, as Fleet row admission
+    already has (g5f audit M-1);
+  - Fleet is stricter than native for questions with anchors/aliases, over
+    2 MiB, or flow-map frontmatter (no Fleet label, native labels) (M7).
+- `memfw memory-related` and MCP `memory_related` (`fix-memory-related-clearance`,
+  gap G6; `fix-related-projection-staleness`):
+  - On the judged path (MCP; the CLI with a clearance) `title` and `path` now
+    come from the vault, but the `entity` and `tag` values in a row's
+    `evidence` still come from the derived related projection. After words or
+    tags are removed from memories without a `memfw memory-related-build`,
+    every entry (CLI, native MCP, Fleet) can still print the old words under a
+    remote clearance, including words removed for privacy; rebuild the
+    projection to drop them. Also in 0.8.2, where the titles leaked as well.
+    Planned for 0.8.4 (g6f audit I-1).
+  - `--related-db` pointing at another vault's derived projection: titles and
+    paths now come from this vault, but that projection's `evidence` `entity`
+    and `tag` values can print words from the other vault's memories, private
+    ones included; the projection is a file the caller names and can read.
+    Planned for 0.8.4 with the item above.
+  - Without a clearance (CLI only) the output stays that of 0.8.1 by ruling:
+    titles and paths from the projection (stale or foreign as above), `ALTER
+    TABLE` adding the `tenant`/`scope` columns to a projection built before
+    them (the vault Markdown is never written), `evidence` in SQLite's scan
+    order, a stored NaN or ±Infinity `score` printed as `NaN` / `Infinity`
+    (not standard JSON), and a damaged or locked projection ending with exit
+    1 and a Python traceback that names source paths. That traceback's
+    `cli.py` frame line numbers move with any change to `cli.py`, so a
+    byte-for-byte comparison of that output must normalise them (audit M-9).
+    `privacy.related_from_vault: false` returns the judged path to the 0.8.2
+    reads as well (titles, paths, `ALTER TABLE`, scan order, NaN).
+  - With a clearance, a withheld memory and an id that does not exist both
+    read as `Memory not found`, but in-process the first takes longer
+    (measured on 0.8.2: median about 4.3 ms against 1.3 ms); one CLI call's
+    start-up (about 3.4 s) hides the difference, and native MCP has the same
+    order (audit M-4n).
+  - When another process holds a lock on the related projection, the three
+    entries report the error only after SQLite's default lock wait (the CLI
+    takes about 8 to 9 s, start-up included).
+- Status overview (`add-status-overview`, `memfw status --full`, opt-in):
+  - `memfw status --full`: in a log compacted by 0.8.0 or earlier, archived
+    events lost their `lifecycle` detail. Retiring an already retired memory
+    again can then count one extra `memories.data.changed_7d.retired`. Archives
+    written by the current compactor are not affected.
+  - `memfw conversations worker` links a job to its run (`tried_run`) when the
+    run starts. If the worker crashes, that run keeps its start-time report,
+    which names only the backend, and `memfw status --full` groups the job's
+    failure under that backend. The effect is limited to such crashed runs.
+  - `memfw status --full --probe`: a bundled adapter that the probe holds back
+    (it could write) is not imported, so only its provider name is checked. A
+    missing or non-callable factory, options that only the adapter validates,
+    PageIndex without options, and QMD or Qdrant with an incomplete catalog
+    configuration read `source_degraded:<name>` where `memfw search --mode
+    two_stage` reports `config_error`; the overview's state and exit code are
+    those it gives when the probe itself meets `config_error` (exit 1), not
+    those of `two_stage` (exit 2). A configured BM25S keeps `--probe` from
+    `ok` only with `adapter_mode: on` and a `weight` above 0 (`off` or
+    `shadow`: the probe can be `ok`; `weight: 0.0`: `probe_failed`) (r6 audit
+    M-6).
+  - `memfw status --full`: the conversations segment reads the expected
+    backend's model name and prompt version from the configured spec's latest
+    worker run instead of building the backend. If the backend's configuration
+    or version changed after that run (a new model name, a new prompt version),
+    or no run of the spec exists yet, it can differ from `memfw conversations
+    status` until the next worker run. A run recorded with the backend refused
+    counts as that latest run, so a refused backend is reported as
+    `backend_not_in_use` by both commands once a worker run has recorded it.
+    Between worker runs the two can disagree in either direction: after a
+    lost key or an uninstalled backend adapter the overview still shows `ok`
+    (exit 0) while `conversations status` reports the code, and after the key
+    comes back the overview still shows `backend_not_in_use` while
+    `conversations status` is `ok`. The next worker run, at most one worker
+    interval later, settles both (r6 audit M-2).
+  - `memfw status --full --watch`: a SIGINT or SIGTERM that arrives during
+    interpreter start-up or CLI import, before the command has parsed its
+    arguments, still gets Python's default handling. The window grows with
+    machine load (several seconds under heavy load).
+  - `memfw status --full`: backend ids show single-label host names (`nas`,
+    `nas:22`) as written, because a general rule cannot tell them from model
+    names; a context-length tag such as `llama3:8192` reads as `<host>`.
+  - `memfw status --full --probe`: output a configured adapter itself writes to
+    stdout or stderr while it is built or queried is not captured and can mix
+    into the command's output.
+  - `memfw status --full --probe` with PageIndex in `mode: titles`: the
+    adapter tightens an existing `index_dir` that others can read to `0700`
+    when it opens it, as it does for `memfw search --mode two_stage`. Contents
+    are not changed; the directory is outside the vault.
+  - A configured backend spec longer than 200 characters, with `expect`
+    written as its first 200 characters, makes the two commands disagree for
+    good: `conversations status` names the truncated spec, the overview the
+    full one (M-3).
+  - `memfw --now <invalid> status --probe` (or another `--full`-only option
+    without `--full`) renders the `--now` error as Click's multi-line usage box
+    with exit 2, not a one-line fixed code, and does not report
+    `requires_full`. The path without `--full` must stay byte-for-byte the
+    v0.8.0 output, so it keeps Click's rendering (spec known limitation 11,
+    accepted by the planner).
+  - `--watch`: the probe guard recognises its own recall threads by name, so
+    another `memfw-recall-*` thread started in the same process while a probe
+    runs is counted as the probe still running, and later frames report
+    `deadline` until it ends. The CLI process has no other recall caller
+    (M-4).
+- Retrieval performance and CJK joint scoring (`improve-memory-retrieval-perf`,
+  `fix-cjk-short-term-scoring`):
+  - `cjk_short_scoring_failed` (the joint scoring failed in SQLite) is still
+    counted by `retrieval_health` as `source_error:unknown`: the
+    `qdrant-recall-v1` reason table is still fixed at 32 codes. It gets its
+    own name with the contract revision in `fix-cjk-scoring-followups`, which
+    is not in 0.8.3. The two skips,
+    `cjk_short_scoring_skipped:size` and `cjk_short_scoring_skipped:admission`,
+    are not counted as `source_error`.
+  - CJK joint scoring latency is gated at 4,000 sections. At 10,000 sections
+    (the default cap) it was measured only, at about +177 ms p95 on native MCP.
+  - With the setting `off` (or a query that does not take the joint path),
+    native MCP with a clearance still ranks long terms with FTS5 `bm25()` over
+    the whole index and reports `score` as the rank before the clearance
+    removes rows (unchanged from 0.8.1; Fleet compatibility does not have this
+    issue for CJK queries). See `docs/cjk-short-term-scoring.md`.
+  - `memfw index rebuild` recreates only the FTS5 index; it does not refresh
+    the notes index `.memory-hybrid.sqlite` that the joint scoring reads.
+  - In a process that only serves `memory_search`, the parse cache keeps its
+    default 4,096 entries. With more memories than that, the first query after
+    any memory change re-parses every memory for the joint admission (no cache
+    hits). Capacity has not been evaluated yet (planned with
+    `fix-cjk-scoring-followups`, which is not in 0.8.3).
+  - The memory parse cache has no byte limit; it holds about 9.5 times the
+    memories' size on disk per process (about 12.7 KB per memory).
+  - `_cached_cjk_live_metadata` (Fleet CJK path) is still its own
+    `lru_cache(4096)` and is swapped out as a whole above 4,096 memories.
+  - The `conversation_sessions` table is not tied to the `memfw_ts_key`
+    version. A change to `ts_key` must require `memfw conversations sessions
+    rebuild`.
+  - On file systems without a real ctime (FAT/exFAT, some SMB/NFS mounts), an
+    in-place rewrite of the same length that restores the mtime can be served
+    from the parse cache. Not measured.
+  - The parse-cache switch takes effect when `Runtime.search`/`recall` runs;
+    other entry points keep using an existing cache object until then (output
+    is unchanged).
+  - `MEMFW_CATALOG_DB` must name the catalog file by its absolute path (see
+    Fixed under 0.8.2). If a symlinked catalog is retargeted away and back while one CJK
+    admission is being computed, the admitted ids computed against the other
+    file can be cached under the first file's signature. After switching a
+    catalog symlink (blue-green), restart the serving processes.
+  - Read-only search and the CJK joint admission: with both
+    `MEMFW_CATALOG_ADMIT_HYBRID=1` and `MEMFW_CATALOG_DB` set, a direct Python
+    call `Runtime.search(read_only=True)` checks visibility in the joint
+    admission with the non-strict catalog read, and its cache key does not
+    include `read_only`. A catalog with an active WAL is then opened
+    read-only in a way that can touch its `-shm` file. No shipped read-only
+    entry point reaches this path, and no hidden entry is returned
+    (release audit M-8).
+  - `conversation_sessions`: the whole-table re-aggregation after a
+    hand-edited generation runs inside the writer's transaction; on a large
+    store it holds the store's writer lock for seconds (about as long as a
+    `rebuild`). Run `memfw conversations sessions rebuild` instead of waiting
+    for an ingest to do it.
+  - `conversation_sessions` still reads `ok` after two hand edits: a
+    generation moved by hand while a dirty session is pending (the sync then
+    re-aggregates only the dirty sessions), and a trigger whose body was
+    replaced under the same name (only trigger names and their table are
+    checked). Both need someone editing the store by hand; `rebuild` repairs
+    them.
+  - `memfw conversations sessions status` reports `"repair": "sync"` in two
+    states that only `rebuild` repairs: `conversation_sessions_dirty` dropped
+    by hand (every ingest then fails its sessions, as before 0.8.2), and a
+    generation moved by hand together with a `ts` that `memfw_ts_key` cannot
+    read; in the second, every ingest without a changed session retries the
+    whole-table re-aggregation and fails it, holding the writer lock for
+    seconds, until a session changes. Both need hand edits (review #5 M1,
+    M2).
+  - On Python 3.11, the QMD adapter resolves `MEMFW_CATALOG_DB` outside its
+    error handling, so a catalog symlink loop raises `RuntimeError` there
+    instead of its `cannot read catalog tombstones` error (memfw's own catalog
+    readers fail closed since 0.8.2). Planned with `fix-cjk-scoring-followups`,
+    which is not in 0.8.3 (review #5 nit).
+- Derived-store cascade on delete (`fix-delete-derived-cascade`, gap G3; `delete.cascade_derived`, on by default):
+  - Two vaults that record the same related file path share it: a delete in one vault also
+    removes the other vault's projection rows with the same memory id (derived, rebuildable).
+  - Marking a candidate can race with a writer that rewrites it at the same moment (the window
+    is narrowed by re-reading before the atomic replace, as `candidates-expire` does).
+  - A JSON record with a `status` is marked as a whole: a claims batch that cites the deleted
+    memory in one of its items is marked `target-deleted` entirely.
+  - A candidate file just under the 4 MiB scan limit can take tens of seconds to parse before it
+    is reported unreadable, and there is no limit on the number of such files.
+  - The bm25s adapter never reclaims a `.tmp-*` directory a killed build left, so `forget
+    residue` keeps reporting it (for this vault, and for every vault on the machine when it is
+    under another vault's key) until it is removed by hand: first make sure no bm25s build is
+    running, then delete it (an interrupted build is never read).
+  - With the switch on, a `.memfw-related.sqlite` or `catalog.sqlite3` in the vault that is a
+    symlink to an unrecorded store keeps the delete step failed and `forget residue` unverified
+    until the link is replaced by the file or the target is recorded by a build.
+  - `forget residue` with the switch on and a vault named in another letter case lists the
+    corroboration and usage checks twice (canonical key and the key of that spelling).
+  - Spec and implementation still differ on details the spec maintainer will settle: a
+    candidate counts as marked whenever `target_deleted` names the id, whatever the top-level
+    status; Markdown `applied: true` and expiry settle a candidate before its `status`; the
+    catalog is `VACUUM`-ed only when rows were removed; a concurrent rewrite of a candidate is
+    detected by comparing its bytes; the corroboration and usage checks of a projection whose
+    directory cannot be used are `unverified` without `origin`.
+  - Not covered by tests yet: the one stderr line of `forget run`, `approve-proposal`, `review`
+    and `curation review` (they share the CLI wrapper `delete` uses).
+  - The vector owner rows trust the related file: an owner row edited by hand to name another
+    memory (digest unchanged) makes a delete keep the original memory's vector. A closed
+    (superseded) memory's vector is not counted by `forget residue` after a lexical rebuild.
+  - Candidate scan scope: only lower-case `.md` and `.json` files are read; files whose name
+    starts with `.` are skipped while directories whose name starts with `.` are walked; other
+    extensions (`.MD`, `.yaml`, `.jsonl`) are not read. No memfw writer produces those.
+  - Vault key upgrade path (switch on): usage rows, bm25s builds and registered related/catalog
+    files that an earlier release wrote under the key of another spelling of this vault carry
+    no vault path, so a delete cannot prove they are this vault's: it leaves them unchanged and
+    fails the step, and `forget residue` reports each one that lists the memory (`other_key`)
+    until it is removed by hand (see "Cleaning up `other_key` stores by hand" under 0.8.2). An
+    unmounted volume holding a recorded store reads as "no file" (`ENOENT`), not `unverified`.
+  - `other_key` reports are broader than "this vault under another spelling": any other vault on
+    the machine whose corroboration, usage, bm25s or recorded stores list a memory with the same
+    id keeps this vault's `forget residue` not clean (a `cp -R` copy of the vault, or an
+    independent vault given the same `--id`), even a vault that never had the memory (state
+    `absent`). `detail` gives only the key hash, not which vault it is, and the remedy tells to
+    delete the memory "there" without a way to look it up; confirm which vault owns the key
+    first (see the cleanup steps under 0.8.2). Any store under another key that cannot be
+    read (another vault's file left without permission, say) keeps every deleted memory of
+    this vault `unverified` until it is readable again. Failing closed was chosen over
+    reporting clean.
+  - Removing a `.corrupt-*` registry backup stops the stores it listed from being checked: if one
+    of them still holds the memory, `forget residue` then reports clean. Check (or rebuild) the
+    stores the backup lists before removing it; the build's stderr line says so.
+  - A registry backup of another vault key that cannot be read (`<key>.json.corrupt-*`, set
+    aside by that vault's build) keeps every deletion in every other vault on the machine
+    `unverified` (`registry backup` in `detail`) until that vault checks the stores it lists
+    and removes it; this vault cannot tell what it lists (audit g3-r6 M-1).
+  - A registry that cannot be written (not unreadable: for example a file made immutable with
+    `chflags uchg`, or a directory that cannot be locked) makes `memory-related-build --related-db`
+    and `catalog build --db` skip recording the store silently (debug log only); later deletes do
+    not clean that store and `forget residue` does not check it unless named with an option.
+  - A `vault.yaml` that cannot be read or parsed turns the switch on (fail closed). For a vault
+    named in another letter case that then differs from 0.8.2 builds before this change: the
+    registry file name and the extra corroboration and usage checks follow the canonical key.
+    The delete itself stops on the configuration error and nothing is deleted.
+  - `forget residue` options that name a file or directory (`--related-db`, `--catalog-db`,
+    `--entities-db`, the manifests, `--worker-state`, `--handoff-dir`, `--okf-export`) are checked
+    by Click (`readable=True`) before the command runs: one that exists without read permission
+    exits 2 with Click's multi-line usage error, which echoes the path, and stdout is not JSON.
+    It fails closed (no clean report); unchanged since before this change.
+  - In tests, `tests/real_home_guard` refuses reads of the real home: a test that runs
+    `forget residue` for a forgotten memory without its own `HOME`, on a machine whose real
+    `~/.local/share/memfw` has projection, registry or bm25s directories, sees those as
+    `other_key` `unverified`. The repository's own tests of `forget residue` set their own
+    `HOME`, and since 0.8.3 so do the two `forget residue` cases of the catalog acceptance
+    suite; still run the acceptance suites with an isolated `HOME` (a fresh temporary
+    directory, as CI does).
+  - Only the CLI entry points print the stderr line; deletes through MCP, HTTP or budget
+    enforcement outside the CLI cascade the same way but report a failed step only in the
+    debug log (run `memfw forget residue <id>` to check).
+  - An OCR ingest whose `candidates_dir` is `<vault>/_candidates` itself (the OCR README's
+    counter-example) puts `ledger.jsonl` in the candidate scan root. The root is still
+    scanned, so OCR items there are marked `target-deleted` as in 0.8.2, along with memfw's
+    own candidates; only OCR roots below `<vault>/_candidates/` are skipped. Keep the OCR root
+    outside the vault.
+  - `memfw graph rebuild` holds the vault lock only while it reads the vault, and writes the
+    typed-edge projection after releasing it, so a delete that lands in between can be undone
+    by the rebuild; `memfw forget residue` then reports the restored rows (remedy
+    `memfw graph rebuild`).
+  - A vault whose event catalog has no `first_hash` in its first segment (schema 1, seen only
+    in test fixtures; every catalog memfw has written since 0.1.0 has it), or that has no
+    event catalog and a damaged first line in `events.jsonl`, cannot be identified by the
+    typed-edge step: every delete then fails that step (the stderr line names `edges`) and
+    leaves the rows. `forget residue` still reports them, and `memfw graph rebuild` removes
+    them.
+- Conversation summary limits and `vault.yaml` money keys (`fix-conv-summary-truncation`):
+  - A vault.yaml with no alias and several hundred nested collections can hit
+    `嵌套过深` sooner than v0.8.1 (about 320 levels, where v0.8.1 still read
+    about 490). The alias recorder adds a stack frame per level. Real
+    configuration is not that deep. Alias depth stays capped at 64.
+  - `budget configure --dry-run` refuses a configuration whose JSON output
+    would pass 8 MiB (`bad_option: yaml_alias_expansion_limit`), even when that
+    configuration itself loads and saves. Aliases are expanded in the JSON, so
+    a file that reuses large nodes can reach the cap without being over any
+    read limit.
+  - `budget configure --dry-run` reports a refusal in two ways. A `vault.yaml`
+    refused while it is read (alias caps, nesting, a file over 1 MiB) prints a
+    Python traceback on stderr with exit code 1, as v0.8.1 does for a
+    `vault.yaml` it cannot parse; the traceback carries no configuration
+    values. Output over the 8 MiB cap prints one `bad_option` line on stdout
+    with exit code 1.
+  - A write such as `privacy new-default` serializes shared YAML values in
+    full. When the written file would pass 1 MiB, the write is refused with
+    only `config_error` and `vault.yaml` is left unchanged; the message does
+    not say that the size after writing was the reason. The same happens in
+    v0.8.1.
+- Commands that do not catch a `vault.yaml` configuration error (release
+  audit V-2): `memfw fsck`, `consolidate`, `privacy legacy-default` and
+  `privacy new-default` (showing and setting), `log compact`, `budget show`,
+  `budget configure` (with and without `--level`), `tiers run`, `tiers
+  plan`, `attach reown` and `attach proxy budget`, 14 command forms in all,
+  print a Python traceback and exit 1 when `vault.yaml` holds a value that
+  validation refuses: an invalid value of a key (`budget_mode: nope`; 0.8.1
+  did the same in the commands it has, `tiers plan` being new), and also the
+  malformed types and attachment paths fixed in 0.8.2
+  (`fix-vault-config-type-errors`). The cause is right and does not depend
+  on the Python version: the last line is the key's error
+  (`IntegrityError: budget_mode must be body or total`). The traceback's
+  frames, source excerpt and line numbers follow the source code, so a
+  byte-for-byte comparison of that output must normalise them. Other
+  commands, MCP and the hooks report such a value without a traceback. Not
+  fixed in 0.8.3; no release is set yet.
+- On Python 3.11 and 3.12, when `attachments_roots` is set and
+  `attachments_blob_root` is not, a symlink loop at the default blob root
+  (`~/.local/share/memfw/blobs`) still raises `RuntimeError` out of the
+  `vault.yaml` check: it is the state of the home directory, not a value in
+  the file, so it is not reported as the file's error. Remove the loop or
+  set `attachments_blob_root`; later Pythons accept it.
+
+## [0.8.2] — 2026-12-11
 
 Integration branch `release/0.8.2-int` on top of `v0.8.1`. New features are
 off by default. The fixes listed under "On by default" below take effect on
@@ -1086,7 +1890,7 @@ On by default (fixes; rollback in brackets, details under Upgrade Notes):
     until the link is replaced by the file or the target is recorded by a build.
   - A delete with a file in the vault that cannot be read fails before the commit with a Python
     traceback that shows paths (seen on Python 3.11; `storage/transactions.py`, outside this
-    change; to be fixed in 0.8.3). Nothing is deleted.
+    change; fixed for `delete --apply` in 0.8.3, see the 0.8.3 known issues). Nothing is deleted.
   - `forget residue` with the switch on and a vault named in another letter case lists the
     corroboration and usage checks twice (canonical key and the key of that spelling).
   - Spec and implementation still differ on details the spec maintainer will settle: a
