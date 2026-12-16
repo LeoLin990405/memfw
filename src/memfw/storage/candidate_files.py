@@ -45,6 +45,11 @@ class Candidate:
     #: Privacy level to give the memory (MM0); ``None`` when the candidate sets
     #: none. An unrecognised value reads as ``local-private`` (fail closed).
     privacy: str | None = None
+    tombstoned: bool = False
+
+
+def _is_true(value: Any) -> bool:
+    return value is True
 
 
 def _field(frontmatter: dict[str, Any], metadata: dict[str, Any], key: str) -> Any:
@@ -158,6 +163,9 @@ def parse_candidate_bytes(path: Path | str, raw_bytes: bytes) -> Candidate:
         recorded_at=_optional_text(_field(frontmatter, metadata, "recorded_at")),
         expired=expired,
         privacy=_candidate_privacy(frontmatter, metadata),
+        tombstoned=(
+            _is_true(frontmatter.get("tombstoned")) or _is_true(metadata.get("tombstoned"))
+        ),
     )
 
 

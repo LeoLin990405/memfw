@@ -22,6 +22,18 @@ from ..core.vault_yaml import MAX_VAULT_YAML_BYTES, VaultYamlReadError, read_vau
 
 _LOG = logging.getLogger(__name__)
 
+
+class VaultUnreadableError(OSError):
+    """Raised when a vault file outside ``concepts/`` cannot be read.
+
+    ``message`` exists so pickle and copy (``type(e)(*e.args)``) can rebuild it;
+    callers raise it without arguments.
+    """
+
+    def __init__(self, message: str = "vault_unreadable") -> None:
+        super().__init__(message)
+
+
 P = ParamSpec("P")
 R = TypeVar("R")
 S = TypeVar("S", bound=RepositoryHost)
@@ -145,11 +157,18 @@ class TransactionMixin:
         if not self.root.exists():
             return digest.hexdigest()
         for path in sorted(self.root.rglob("*")):
-            if not path.is_file() or path.name in {".memfw.lock", ".pending.json"}:
+            try:
+                regular = path.is_file()
+            except OSError:
+                # Metadata unreadable (e.g. symlink into 0000 dir or entry in r-- dir):
+                # treat as non-file consistently across Python 3.11 and 3.14.
+                regular = False
+            if not regular or path.name in {".memfw.lock", ".pending.json"}:
                 continue
             relative = path.relative_to(self.root)
+            unreadable = False
             try:
-                body = (
+                body: bytes | None = (
                     read_vault_yaml_bytes(self.root)
                     if path == self.config_path
                     else path.read_bytes()
@@ -163,8 +182,10 @@ class TransactionMixin:
                 # A concept anchor that cannot be read must not take the vault
                 # down. Alias expansion reports that failure and keeps FTS.
                 if not relative.parts or relative.parts[0] != "concepts":
-                    raise
+                    unreadable = True
                 body = None
+            if unreadable:
+                raise VaultUnreadableError() from None
             digest.update(relative.as_posix().encode())
             digest.update(b"\0")
             if body is None:

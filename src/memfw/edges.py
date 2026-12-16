@@ -771,3 +771,96 @@ __all__ = [
     "rebuild",
     "vault_store",
 ]
+
+
+# --- delete cascade & residue helpers -----------------------------------------------
+
+_META_REQUIRED: Final = frozenset({"key", "value"})
+_EDGES_REQUIRED: Final = frozenset({"relation", "source", "target", "source_kind", "target_kind"})
+
+
+def verify_projection(
+    connection: sqlite3.Connection, *, identity: VaultIdentity | None = None
+) -> None:
+    """Verify schema, version and ``vault_identity`` on an open projection connection.
+
+    Raises ``ValueError`` (never ``EdgeError`` or ``sqlite3.OperationalError`` for
+    missing tables/columns) so ``derived_read.reason_for`` maps mismatches to
+    ``parse_error`` without modifying the file.
+    """
+
+    tables = {
+        str(row[0])
+        for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    if not {"meta", "edges"} <= tables:
+        raise ValueError("edge projection is missing required tables")
+    meta_cols = {str(row[1]) for row in connection.execute('PRAGMA table_info("meta")')}
+    edge_cols = {str(row[1]) for row in connection.execute('PRAGMA table_info("edges")')}
+    if not (_META_REQUIRED <= meta_cols and _EDGES_REQUIRED <= edge_cols):
+        raise ValueError("edge projection schema is invalid")
+    meta = {str(row[0]): str(row[1]) for row in connection.execute("SELECT key, value FROM meta")}
+    if meta.get("schema_version") != str(SCHEMA_VERSION):
+        raise ValueError("edge projection has another schema version: rebuild it")
+    reason = identity.mismatch(meta) if identity is not None else None
+    if reason is not None:
+        raise ValueError(f"edge {reason} it (`memfw graph rebuild`)")
+
+
+def count_memory_edges(
+    connection: sqlite3.Connection,
+    memory_id: str,
+    *,
+    identity: VaultIdentity | None = None,
+) -> tuple[int, int]:
+    """Count ``(outgoing, incoming)`` edges whose ``memory`` endpoint is ``memory_id``."""
+
+    verify_projection(connection, identity=identity)
+    outgoing = int(
+        connection.execute(
+            "SELECT COUNT(*) FROM edges WHERE source_kind = 'memory' AND source = ?",
+            (memory_id,),
+        ).fetchone()[0]
+    )
+    incoming = int(
+        connection.execute(
+            "SELECT COUNT(*) FROM edges WHERE target_kind = 'memory' AND target = ?",
+            (memory_id,),
+        ).fetchone()[0]
+    )
+    return outgoing, incoming
+
+
+def delete_memory_edges(
+    connection: sqlite3.Connection,
+    memory_id: str,
+    *,
+    identity: VaultIdentity | None = None,
+) -> int:
+    """Delete edges whose ``memory`` endpoint is ``memory_id``; return rows removed.
+
+    Leaves ``meta.version`` intact so ``graph_health`` keeps reporting ``stale``
+    until ``memfw graph rebuild`` runs, and avoids writing when zero rows match.
+    """
+
+    verify_projection(connection, identity=identity)
+    present = connection.execute(
+        "SELECT 1 FROM edges WHERE (source_kind = 'memory' AND source = ?) "
+        "OR (target_kind = 'memory' AND target = ?) LIMIT 1",
+        (memory_id, memory_id),
+    ).fetchone()
+    if present is None:
+        return 0
+    connection.execute("PRAGMA secure_delete=ON")
+    cursor = connection.execute(
+        "DELETE FROM edges WHERE (source_kind = 'memory' AND source = ?) "
+        "OR (target_kind = 'memory' AND target = ?)",
+        (memory_id, memory_id),
+    )
+    removed = int(cursor.rowcount)
+    if removed:
+        connection.commit()
+    return removed
+
+
+__all__.extend(["count_memory_edges", "delete_memory_edges", "verify_projection"])

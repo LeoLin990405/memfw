@@ -38,6 +38,7 @@ and with the reference reader.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from contextvars import ContextVar, Token
 from typing import Any, Final, Literal
 
 PrivacyLevel = Literal["public", "shared", "local-private", "unknown"]
@@ -306,6 +307,126 @@ def admits(clearance: frozenset[str] | None, level: str) -> bool:
     return level != "unknown" and level in clearance
 
 
+class ConfigFlagError(ValueError):
+    """A boolean switch in ``vault.yaml`` is present but is not a boolean."""
+
+    def __init__(self) -> None:
+        super().__init__("config_error")
+
+
+def config_flag(
+    config: Mapping[str, Any] | None,
+    section: str,
+    key: str,
+    *,
+    default: bool = True,
+) -> bool:
+    """A nested ``vault.yaml`` boolean. Absent or non-mapping section → ``default``.
+
+    Only a real Python ``bool`` (including YAML 1.1 ``yes``/``no``/``on``/``off``
+    loaded via ``yaml.safe_load``) is accepted. Any other present value raises
+    :class:`ConfigFlagError` (``"config_error"``).
+    """
+
+    if not isinstance(config, Mapping):
+        return default
+    block = config.get(section)
+    if not isinstance(block, Mapping) or key not in block:
+        return default
+    value = block[key]
+    if not isinstance(value, bool):
+        raise ConfigFlagError()
+    return value
+
+
+def missing_like(raw: Any, *, present: bool | None = None) -> bool:
+    """True for an absent, null, empty, whitespace-only, or non-string privacy."""
+
+    if present is False:
+        return True
+    if raw is None:
+        return True
+    if not isinstance(raw, str):
+        return True
+    return raw.strip() == ""
+
+
+def malformed_privacy(raw: Any, *, present: bool | None = None) -> bool:
+    """Empty, whitespace-only, or non-string. Absent keys and YAML null are not.
+
+    Those two still take ``legacy_privacy_default``. A malformed value does not.
+    """
+
+    if present is False or raw is None:
+        return False
+    if not isinstance(raw, str):
+        return True
+    return raw.strip() == ""
+
+
+def unified_read_level(
+    privacy: Any,
+    tags: Iterable[Any] = (),
+    *,
+    present: bool | None = None,
+    legacy: str = LEGACY_PRIVACY_FALLBACK,
+    sensitivity: Any = None,
+    unified: bool = False,
+) -> PrivacyLevel:
+    """``effective_level``, with the unified rule when ``unified`` is true.
+
+    ``unified=False`` is the baseline classifier, byte for byte. ``unified=True``
+    reads an absent key or YAML null as absent, so the base level is ``legacy``
+    (tags and sensitivity can only tighten). An empty string, whitespace-only
+    value, or non-string is ``local-private`` regardless of ``legacy``. A
+    present unrecognised string such as ``secret`` stays ``unknown``. The
+    strings ``none`` and ``null`` stay catalogue spellings.
+    """
+
+    if unified and malformed_privacy(privacy, present=present):
+        return effective_level(
+            "local-private",
+            tags,
+            present=True,
+            legacy=legacy,
+            sensitivity=sensitivity,
+        )
+    if unified and missing_like(privacy, present=present):
+        return effective_level(None, tags, present=False, legacy=legacy, sensitivity=sensitivity)
+    return effective_level(privacy, tags, present=present, legacy=legacy, sensitivity=sensitivity)
+
+
+def inherited_privacy(levels: Iterable[str]) -> str:
+    """Strictest storable level. No source, or ``unknown``, → ``local-private``."""
+
+    collected = list(levels)
+    if not collected:
+        return LEGACY_PRIVACY_FALLBACK
+    best = strictest(collected)
+    if best not in PRIVACY_LEVELS:
+        return LEGACY_PRIVACY_FALLBACK
+    return best
+
+
+# Unbound means baseline classification. A Fleet request binds the vault switch.
+_UNIFIED: ContextVar[bool | None] = ContextVar("memfw_privacy_unified", default=None)
+
+
+def current_unified() -> bool:
+    """Whether the active request applies ``unified_read_level``."""
+
+    value = _UNIFIED.get()
+    return bool(value)
+
+
+def bind_unified(enabled: bool) -> Token[bool | None]:
+    return _UNIFIED.set(enabled)
+
+
+def reset_unified(token: Token[bool | None]) -> None:
+    _UNIFIED.reset(token)
+
+
 __all__ = [
     "LEGACY_PRIVACY_FALLBACK",
     "LEGACY_PRIVACY_KEY",
@@ -314,19 +435,28 @@ __all__ = [
     "PRIVACY_LEVELS",
     "REMOTE_CLEARANCE",
     "SENSITIVITY_KEY",
+    "ConfigFlagError",
     "PrivacyLevel",
     "admits",
+    "bind_unified",
     "clearance_is_valid",
+    "config_flag",
+    "current_unified",
     "effective_level",
     "field_level",
     "imported_value",
+    "inherited_privacy",
     "is_looser",
     "legacy_default",
     "legacy_default_from_config",
+    "malformed_privacy",
     "metadata_level",
+    "missing_like",
     "parse_clearance",
     "privacy_value",
+    "reset_unified",
     "sensitivity_key_levels",
     "strictest",
     "tag_levels",
+    "unified_read_level",
 ]

@@ -86,8 +86,12 @@ def load_draft_input(path: Path | str) -> ExperienceDraftInput:
         raise IntegrityError(f"experience draft is invalid: {exc}") from exc
 
 
-def build_draft(draft: ExperienceDraftInput) -> DraftDocument:
-    """Turn a validated draft into the document payload for the write gate."""
+def build_draft(draft: ExperienceDraftInput, *, privacy: str | None = None) -> DraftDocument:
+    """Turn a validated draft into the document payload for the write gate.
+
+    ``privacy`` is omitted when ``None``. The caller resolves it from evidence
+    memories; this module does not open a vault.
+    """
 
     experience = ExperiencePoint(
         task=draft.task,
@@ -125,6 +129,9 @@ def build_draft(draft: ExperienceDraftInput) -> DraftDocument:
         "source": values["source"],
         "provenance": values["provenance"],
     }
+    if privacy is not None:
+        values["privacy"] = privacy
+        payload["privacy"] = privacy
     return DraftDocument(title=title, body=body, values=values, payload=payload)
 
 

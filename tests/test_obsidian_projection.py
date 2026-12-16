@@ -7,6 +7,7 @@ import json
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -65,8 +66,12 @@ def _raw(vault: Path, memory_id: str, front: str, body: str) -> None:
     (vault / "memories" / f"{memory_id}.md").write_text(text, encoding="utf-8")
 
 
-def _vault(tmp_path: Path, *, legacy: str | None = "shared") -> Repository:
-    repository = Repository(tmp_path / "vault")
+def _vault(tmp_path: Path, *, legacy: str | None = "shared", clock: Any = None) -> Repository:
+    repository = (
+        Repository(tmp_path / "vault")
+        if clock is None
+        else Repository(tmp_path / "vault", clock=clock)
+    )
     repository.init()
     if legacy is not None:
         # Memories without a privacy field follow legacy_privacy_default (MM0).
@@ -279,7 +284,7 @@ def test_tenants_never_mix(tmp_path: Path) -> None:
 
 
 def test_byte_identical_across_runs_and_clocks(tmp_path: Path) -> None:
-    repository = _vault(tmp_path)
+    repository = _vault(tmp_path, clock=lambda: T0)
     first = ObsidianProjector(clock=FixedClock(T0)).build(repository.root, tmp_path / "a")
     later = FixedClock(T0 + timedelta(days=400))
     second = ObsidianProjector(clock=later).build(repository.root, tmp_path / "b")

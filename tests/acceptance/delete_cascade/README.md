@@ -54,16 +54,16 @@ are not in its venv.  When an adapter console script is absent, the suite runs
 the same `main()` that script calls from `packages/adapters/<name>/src`, in the
 venv's python with that directory first on `PYTHONPATH` (the adapter then
 imports the memfw under test for its ports; bm25s, numpy, jieba and PyYAML
-come from memfw's dependencies and its `dev` extra).  An installed console
-script always wins.  Only when neither exists does the binary check fail.
+come from memfw's dependencies and its `dev` extra).  An installed console script
+always wins; a fallback launch is never silent (see "Adapter launch path" at the end).
 
 The only skips are the scenarios whose precondition is a case-insensitive
 volume (the vault-key case, the four other-key cases and the two closed-state
 key captures, which spell `MemVault` as `MEMVAULT`).  Each probes its own
 temporary directory and skips with the reason on a case-sensitive volume such
-as Linux CI.  `MEMFW_DELETE_CASCADE_STRICT=1` turns those skips into failures
-(use it for the local acceptance run on a case-insensitive APFS volume; the
-variable is read by pytest only and is not passed to the CLIs).
+as Linux CI.  `MEMFW_DELETE_CASCADE_STRICT=1` turns those skips into failures and
+refuses the source fallback (use it for the local acceptance run on a case-insensitive
+APFS volume with the adapters installed; pytest reads it, the CLIs never get it).
 
 ## Requirement -> scenario -> case
 
@@ -490,3 +490,32 @@ same three names byte for byte.
   on r5: `--related-db <that file>` never gets as far as an `origin: flag`
   item.  The planner recorded this as a known issue (r5 review M-4, present
   since r2); the suite does not pin it and the report raises it as a QUESTION.
+
+## Adapter launch path (0.8.3, release audit r3 m-2)
+
+Until 0.8.3 the source fallback described under "Running" was silent: a local
+venv that had lost an adapter console script still ran green, measuring the
+checkout's adapter source instead of the installed script, and nothing in the
+output said so.  `command_for` in `delete_cascade_support.py` now reports which
+path each adapter launch took:
+
+| adapter console script in the bin directory | `MEMFW_DELETE_CASCADE_STRICT` | what happens |
+|---|---|---|
+| present | any | the installed console script runs; nothing extra is reported |
+| absent, source tree in this checkout | not `1` | the source fallback runs and raises an `AdapterSourceFallbackWarning` that names the adapter, the bin directory searched, the interpreter and module used and the source directory put first on `PYTHONPATH`; pytest lists it under "warnings summary" (a capture script run by hand prints it on stderr) |
+| absent, source tree in this checkout | `1` | hard failure, an `AssertionError` naming the missing console script and the bin directory searched; the fallback is not used |
+| absent, no source tree | any | hard failure as before (`找不到 …`) |
+
+- The bin directory is the parent of `MEMFW_BIN` when it is set (the shared
+  runner sets `MEMFW_BIN=<venv>/bin/memfw`), otherwise the directory of the
+  interpreter running pytest.  `memfw` and `memfw-mcp` have no fallback and are
+  unaffected.
+- `memfw-adapter-bm25s` is checked once per session by the autouse
+  `cli_binaries` fixture, so under STRICT=1 its absence errors every case at
+  setup with the message above; `memfw-adapter-tailnet` is checked by the
+  cases that stage JSON candidates.
+- A run with no `AdapterSourceFallbackWarning` launched every adapter from its
+  installed console script; STRICT=1 guarantees it.  CI-style installs (no
+  adapter packages) keep passing without STRICT, with the warning in the summary.
+- The warning is a pytest warning, so the usual switches apply: `-W error`
+  would turn it into a failure, `-p no:warnings` sends it to the captured stderr.

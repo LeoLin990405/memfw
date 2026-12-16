@@ -36,7 +36,7 @@ def _write_vault(root: Path) -> tuple[Path, Path]:
         (memories / f"{memory_id}.md").write_text(
             f"---\nid: {memory_id}\ntitle: {memory_id}\n"
             "created_at: '2026-11-23T12:00:00Z'\nupdated_at: '2026-11-23T12:00:00Z'\n"
-            f"tags: ['fleet_path:{rel}']\n---\n\n{memory_id} body\n",
+            f"privacy: public\ntags: ['fleet_path:{rel}']\n---\n\n{memory_id} body\n",
             encoding="utf-8",
         )
         items.append({"path": rel, "lifecycle": "active", "privacy": "none"})

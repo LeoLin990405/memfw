@@ -40,6 +40,7 @@ import importlib.util
 import os
 import re
 import sqlite3
+import stat
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, nullcontext
@@ -53,7 +54,7 @@ if TYPE_CHECKING:
     from memfw.index.readonly import CjkShortAdmission
 
 from memfw.core.epistemic import OPEN_QUESTION_TYPE
-from memfw.core.errors import IntegrityError, MemfwError
+from memfw.core.errors import MemfwError, PendingTransactionError
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
 from memfw.core.status_sqlite import StatusDatabaseUnavailable, open_status_database
@@ -706,11 +707,16 @@ def _indexed_question_ids(
     return [str(row[0]) for row in rows]
 
 
-def _raise_if_pending(repository: Repository, enabled: bool) -> None:
-    """After a failed read: raise when ``enabled`` and a write transaction is pending."""
+def _within_file_budget(path: Path, max_bytes: int | None) -> bool:
+    """Return whether ``path`` may be read under an optional regular-file size cap."""
 
-    if enabled and repository.pending_path.exists():
-        raise IntegrityError("pending transaction")
+    if max_bytes is None:
+        return not path.is_symlink()
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size <= max_bytes
 
 
 def _check_deadline(deadline: float | None) -> None:
@@ -723,14 +729,19 @@ def _check_deadline(deadline: float | None) -> None:
 _OPEN_QUESTION_MARKER = OPEN_QUESTION_TYPE.encode("ascii")
 
 
-def _scanned_question_ids(repository: Repository, deadline: float | None = None) -> list[str]:
+def _scanned_question_ids(
+    repository: Repository,
+    deadline: float | None = None,
+    *,
+    max_bytes: int | None = None,
+) -> list[str]:
     memories = repository.root / "memories"
     if memories.is_symlink() or not memories.is_dir():
         return []
     found: list[str] = []
     for path in sorted(memories.glob("*.md")):
         _check_deadline(deadline)
-        if path.is_symlink():
+        if not _within_file_budget(path, max_bytes):
             continue
         try:
             if _OPEN_QUESTION_MARKER in path.read_bytes():
@@ -772,6 +783,7 @@ def open_questions(
     select: Callable[[MemoryDocument], bool] | None = None,
     prefilter: Callable[[bytes], bool] | None = None,
     raise_pending: bool = False,
+    max_bytes: int | None = None,
 ) -> list[MemoryDocument]:
     """The unresolved open questions ``policy`` lets this caller see, by id.
 
@@ -788,11 +800,13 @@ def open_questions(
     reads the vault alone.
 
     ``deadline`` (a ``time.monotonic()`` instant) raises ``TimeoutError``
-    before each file once passed, so a worker stops instead of finishing the
-    scan. ``select`` drops a parsed question before the policy runs.
-    ``prefilter`` sees the raw file bytes first and skips the parse when it
-    returns false; it must only reject files ``select`` would reject.
-    ``raise_pending`` raises ``IntegrityError`` when a read is refused
+    before each file and after each ``repository.get()`` once passed, so a
+    worker stops instead of finishing the scan. ``select`` drops a parsed
+    question before the policy runs. ``prefilter`` sees the raw file bytes
+    first and skips the parse when it returns false; it must only reject files
+    ``select`` would reject. ``max_bytes`` skips non-regular files and files
+    larger than ``max_bytes`` via ``os.lstat`` before reading.
+    ``raise_pending`` raises ``PendingTransactionError`` when a read is refused
     because the vault has a pending transaction (another process is writing),
     instead of skipping the file; any other unreadable file is still skipped.
     """
@@ -802,14 +816,14 @@ def open_questions(
         repository, policy.tenant, deadline, strict_readonly=strict_readonly,
     )
     if ids is None:
-        ids = _scanned_question_ids(repository, deadline)
+        ids = _scanned_question_ids(repository, deadline, max_bytes=max_bytes)
     found: list[MemoryDocument] = []
     for memory_id in ids:
         _check_deadline(deadline)
         if not _ID_RE.fullmatch(memory_id):
             continue
         path = repository.root / "memories" / f"{memory_id}.md"
-        if path.is_symlink():
+        if not _within_file_budget(path, max_bytes):
             continue
         if prefilter is not None:
             try:
@@ -819,9 +833,13 @@ def open_questions(
                 continue
         try:
             document = repository.get(memory_id)
-        except (MemfwError, OSError, UnicodeDecodeError, ValueError):
-            _raise_if_pending(repository, raise_pending)
+        except PendingTransactionError:
+            if raise_pending:
+                raise
             continue
+        except (MemfwError, OSError, UnicodeDecodeError, ValueError):
+            continue
+        _check_deadline(deadline)
         if document.open_question is None:
             continue
         if select is not None and not select(document):
@@ -844,6 +862,7 @@ def open_question_index(
     select: Callable[[MemoryDocument], bool] | None = None,
     prefilter: Callable[[bytes], bool] | None = None,
     raise_pending: bool = False,
+    max_bytes: int | None = None,
 ) -> OpenQuestionIndex:
     """The open questions ``policy`` lets this caller see, keyed for labelling.
 
@@ -851,12 +870,13 @@ def open_question_index(
     tenant, or one the policy drops, contributes nothing and its id can never
     appear in a label. ``keep`` (the caller's privacy clearance, MM0) drops
     more: a question it refuses gives neither its id nor ``conflicted``.
-    ``raise_pending`` is passed to :func:`open_questions`.
+    ``raise_pending`` and ``max_bytes`` are passed to :func:`open_questions`.
     """
 
     questions = open_questions(
         repository, policy, now=now, lifecycle=lifecycle, deadline=deadline, select=select,
         prefilter=prefilter, raise_pending=raise_pending, strict_readonly=strict_readonly,
+        max_bytes=max_bytes,
     )
     kept: list[tuple[str, list[str], list[str]]] = []
     for document in questions:
@@ -882,6 +902,7 @@ def open_question_labels_for(
     deadline: float | None = None,
     relevant_only: bool = False,
     raise_pending: bool = False,
+    max_bytes: int | None = None,
 ) -> dict[str, tuple[str, ...]]:
     """Open-question labels for each hit id that has any (others are absent).
 
@@ -893,12 +914,13 @@ def open_question_labels_for(
     visible open question, means nothing else is read.
 
     ``deadline`` is passed to :func:`open_question_index` and also checked
-    before each hit is read. ``relevant_only`` reads the hits first and keeps
-    only questions that share a concept with one of them or list one in
-    ``conflicts`` before ``policy`` and ``keep`` run: the labels are the same,
-    with less work when most questions concern other hits.
+    before and after each hit is read. ``relevant_only`` reads the hits first
+    and keeps only questions that share a concept with one of them or list one
+    in ``conflicts`` before ``policy`` and ``keep`` run: the labels are the
+    same, with less work when most questions concern other hits. ``max_bytes``
+    skips non-regular files and files exceeding ``max_bytes`` before reading.
 
-    ``raise_pending`` raises ``IntegrityError`` when reading a hit or a
+    ``raise_pending`` raises ``PendingTransactionError`` when reading a hit or a
     question fails while the vault has a pending transaction (a concurrent
     write), instead of skipping that file, so a caller can report the step as
     failed rather than return fewer labels. The default skips, as before.
@@ -913,11 +935,19 @@ def open_question_labels_for(
             _check_deadline(deadline)
             if not _ID_RE.fullmatch(memory_id):
                 continue
+            if max_bytes is not None and not _within_file_budget(
+                repository.root / "memories" / f"{memory_id}.md", max_bytes
+            ):
+                continue
             try:
                 document = repository.get(memory_id)
-            except (MemfwError, OSError, UnicodeDecodeError, ValueError):
-                _raise_if_pending(repository, raise_pending)
+            except PendingTransactionError:
+                if raise_pending:
+                    raise
                 continue
+            except (MemfwError, OSError, UnicodeDecodeError, ValueError):
+                continue
+            _check_deadline(deadline)
             if document.tenant != policy.tenant:
                 continue
             hits[memory_id] = document
@@ -945,8 +975,9 @@ def open_question_labels_for(
         # A value with whitespace may be folded: then every question is parsed.
         # A value with an apostrophe may be single-quoted with it doubled
         # (``'#concept:O''Brien'``): then every question is parsed too.
-        # A file with a backslash may hold an escaped value, and one with a YAML
-        # tag (``!!binary``, ``!<...>``) an encoded one: both are parsed too.
+        # A file with a backslash may hold an escaped value, one with a YAML
+        # directive (``%TAG``) may redefine tag prefixes, and one with a YAML
+        # tag (``!!binary``, ``!<...>``) an encoded one: all are parsed too.
         # A needle UTF-8 cannot encode (a lone surrogate) turns the filter off.
         encoded: tuple[bytes, ...] | None = None
         if all(
@@ -962,7 +993,8 @@ def open_question_labels_for(
 
             def prefilter(raw: bytes) -> bool:
                 return (
-                    b"\\" in raw
+                    b"%TAG" in raw
+                    or b"\\" in raw
                     or b"!!" in raw
                     or b"!<" in raw
                     or any(needle in raw for needle in needles_utf8)
@@ -972,6 +1004,7 @@ def open_question_labels_for(
         repository, policy, now=now, keep=keep, lifecycle=lifecycle,
         deadline=deadline, select=select, prefilter=prefilter,
         raise_pending=raise_pending, strict_readonly=strict_readonly,
+        max_bytes=max_bytes,
     )
     if not index:
         return {}

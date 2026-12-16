@@ -18,6 +18,7 @@ import typer
 
 from ..core import invocation
 from ..core.errors import MemfwError
+from ..ports.privacy import config_flag
 from .adapter import checked_location, store_path
 from .backends import PROMPT_VERSION, backend_status, expect_backend, gated_loader
 from .policy import OPERATOR, SharePolicy
@@ -387,11 +388,13 @@ def worker(
     from memfw.meta import MetaWriteGateHook
 
     try:
+        config, _vault = read_config(root)
+        config_flag(config, "write", "tombstone_check", default=True)
+        config_flag(config, "privacy", "missing_default_unified", default=True)
         # No --backend: the one vault.yaml names (gated on conversations.cloud).
         # With --backend, a non-local one needs --allow-cloud AND conversations.cloud.
         model = None
         if backend:
-            config, _vault = read_config(root)
             model = gated_loader(config)(backend, allow_cloud=allow_cloud)
         runner = open_worker(
             root,

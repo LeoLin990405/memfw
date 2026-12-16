@@ -15,6 +15,7 @@ from ..core.context import RepositoryHost
 from ..core.errors import IntegrityError
 from ..core.markdown_parse import _OPTIONAL_DEFAULT_FIELDS, parse_memory_markdown
 from ..core.models import MemoryDocument
+from ..core.privacy_snapshot import bind_privacy_snapshot
 from ..core.vault_yaml import VaultYamlReadError, read_vault_yaml
 
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -93,7 +94,9 @@ class MarkdownStorageMixin:
                     )
                     values = base_doc.model_dump(mode="json", exclude={"body"})
                     values.update(delta["metadata_changes"])
-                    doc = MemoryDocument.model_validate({**values, "body": base_doc.body})
+                    payload = {**values, "body": base_doc.body}
+                    doc = MemoryDocument.model_validate(payload)
+                    bind_privacy_snapshot(doc, payload, "")
                     # ``model_dump`` above materialises every default, so the
                     # reconstructed file must inherit which optional fields the
                     # base version actually carried; otherwise a legacy delta
@@ -127,7 +130,9 @@ class MarkdownStorageMixin:
                         str,
                         cast(Any, self)._body_object_path(body_hash).read_text(encoding="utf-8"),
                     )
-                doc = MemoryDocument.model_validate({**metadata, "body": body})
+                payload = {**metadata, "body": body}
+                doc = MemoryDocument.model_validate(payload)
+                bind_privacy_snapshot(doc, payload, "")
                 # ``metadata`` is the original frontmatter, so its keys say
                 # exactly which optional defaults that version spelled out.
                 doc._observed_default_fields = _observed_default_fields_from_metadata(metadata)

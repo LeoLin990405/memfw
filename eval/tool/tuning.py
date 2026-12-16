@@ -4,18 +4,27 @@ Each dev question is retrieved once with the base arm; every candidate is a
 re-fusion of those channel lists. Held-out ids are refused before any
 retrieval. ``accept`` scores one recommendation on held-out and adds Holm
 correction. Nothing here writes a default value.
+
+``zero_flip`` is an opt-in gate: every question the baseline got right must
+stay right in the candidate. ``accept(..., zero_flip=True)`` adds it to the
+verdict, and ``python -m eval.tool.tuning zero-flip`` compares two
+``items.jsonl`` files from ``eval.tool run``. Without the option, ``accept`` and
+the ``eval.tool.tune`` command line are unchanged.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import itertools
 import json
 import math
+import sys
 from collections.abc import Iterable, Mapping, Sequence
 from fractions import Fraction
 from importlib.metadata import version
-from typing import Any
+from pathlib import Path
+from typing import Any, NoReturn
 
 from eval.banks.split import split_of
 from eval.tool.arms import validate_arm
@@ -609,10 +618,14 @@ def accept(
     *,
     split: str,
     questions_sha256: str | None = None,
+    zero_flip: bool = False,
 ) -> dict[str, Any]:
     """Score a frozen recommendation on held-out rows.
 
     The once-per-held-out-set rule lives in the CLI ledger, not here.
+    ``zero_flip=True`` adds the zero-flip gate (see :func:`zero_flip`) as
+    ``verdict["zero_flip"]`` plus a ``zero_flip`` block. Left false, the
+    payload is the same as before the option existed.
     """
 
     if split != "held-out":
@@ -639,7 +652,7 @@ def accept(
         # Raw direction, no test: true when any metric lost more than it gained.
         "any_minus_gt_plus": any(pair["minus"] > pair["plus"] for pair in pairs),
     }
-    return {
+    payload = {
         "schema": ACCEPT_SCHEMA,
         "fingerprint": recommendation["fingerprint"],
         "bank_version": recommendation["bank_version"],
@@ -653,6 +666,315 @@ def accept(
         "alpha": ALPHA,
         "verdict": verdict,
     }
+    if zero_flip:
+        gate = _zero_flip_bits(rows, base_score["bits"], tuned_score["bits"])
+        payload["zero_flip"] = gate
+        verdict["zero_flip"] = gate["pass"]
+    return payload
+
+
+# --------------------------------------------------------------------------- zero_flip
+
+ZERO_FLIP_METRICS = ("hit_at_10", "remember_correct")
+# accept() keeps the per-question overall hit under "overall".
+_BIT_FIELD = {"hit_at_10": "overall", "remember_correct": "remember_correct"}
+
+
+def _judged(value: Any) -> int | None:
+    """A per-question metric is 1, 0 or None (not judged). Anything else is refused."""
+
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value not in (0, 1):
+        raise ValueError("metric_value")
+    return value
+
+
+def _by_id(rows: Iterable[Any], metrics: Sequence[str]) -> dict[str, dict[str, int | None]]:
+    table: dict[str, dict[str, int | None]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise ValueError("question_id")
+        qid = row.get("id")
+        if not isinstance(qid, str) or not qid:
+            raise ValueError("question_id")
+        if qid in table:
+            raise ValueError("duplicate_id")
+        if any(metric not in row for metric in metrics):
+            raise ValueError("metric_value")
+        table[qid] = {metric: _judged(row[metric]) for metric in metrics}
+    return table
+
+
+def zero_flip(
+    baseline: Iterable[Mapping[str, Any]],
+    candidate: Iterable[Mapping[str, Any]],
+    *,
+    metrics: Sequence[str] = ZERO_FLIP_METRICS,
+) -> dict[str, Any]:
+    """Zero-flip gate: every question the baseline got right stays right.
+
+    Rows are paired by ``id`` (the ``items.jsonl`` shape of ``eval.tool run``:
+    ``{"id", "hit_at_10", "remember_correct", ...}``). For each metric, a
+    question whose baseline value is 1 flips when the candidate value is not 1
+    (0, or None: a judgement the candidate lost fails closed). Baseline 0 or
+    None does not take part. Both sides must hold the same ids, once each, and
+    at least one question. Per-source hits are not part of the gate: the
+    question counts as right when its overall hit (and, for temporal
+    questions, remember-correct) holds.
+    """
+
+    names = list(metrics)
+    if not names or len(set(names)) != len(names) or set(names) - set(ZERO_FLIP_METRICS):
+        raise ValueError("metrics")
+    left = _by_id(baseline, names)
+    right = _by_id(candidate, names)
+    if set(left) != set(right):
+        raise ValueError("id_mismatch")
+    if not left:
+        # No question at all is no evidence: refuse instead of passing.
+        raise ValueError("items_empty")
+    by_metric: dict[str, list[str]] = {name: [] for name in names}
+    protected = 0
+    for qid in sorted(left):
+        if any(left[qid][name] == 1 for name in names):
+            protected += 1
+        for name in names:
+            if left[qid][name] == 1 and right[qid][name] != 1:
+                by_metric[name].append(qid)
+    flips = sorted({qid for ids in by_metric.values() for qid in ids})
+    return {
+        "gate": "zero_flip",
+        "metrics": names,
+        "n": len(left),
+        "baseline_correct": protected,
+        "flips": flips,
+        "by_metric": by_metric,
+        "pass": not flips,
+    }
+
+
+def _zero_flip_bits(
+    rows: Sequence[Mapping[str, Any]],
+    base_bits: Sequence[Mapping[str, Any]],
+    tuned_bits: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    def table(bits: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {"id": str(question["id"]), **{m: bit[_BIT_FIELD[m]] for m in ZERO_FLIP_METRICS}}
+            for question, bit in zip(rows, bits, strict=True)
+        ]
+
+    return zero_flip(table(base_bits), table(tuned_bits))
+
+
+def _reject_constant(_token: str) -> NoReturn:
+    raise ValueError("items_invalid_json")
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    keys = [key for key, _value in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("items_invalid_json")
+    return dict(pairs)
+
+
+def _same_file(left: Path, right: Path) -> bool:
+    try:
+        return left.samefile(right)
+    except OSError:
+        return False
+
+
+def _run_meta(path: Path) -> tuple[tuple[Any, ...], Mapping[str, Any]] | None:
+    """Bank identity and summary of a run: ``manifest.json`` and ``summary.json``
+    next to the items.
+
+    None when neither file is there (a bare items file); ValueError when one
+    is there but unreadable or incomplete.
+    """
+
+    path = path.resolve()  # a symlink to a run's items.jsonl is that run
+    if path.is_dir():
+        root = path
+    elif path.name == "items.jsonl" or _same_file(path, path.parent / "items.jsonl"):
+        # The second test catches ITEMS.jsonl on a case-insensitive file system.
+        root = path.parent
+    else:
+        # Another file name inside a results directory must not borrow that
+        # directory's identity.
+        return None
+    manifest_path, summary_path = root / "manifest.json", root / "summary.json"
+    if not manifest_path.exists() and not summary_path.exists():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        meta = (
+            manifest["bank_version"],
+            manifest["questions_sha256"],
+            summary["k"],
+            summary["split"],
+        )
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
+        raise ValueError("run_meta_invalid") from None
+    bank, sha, k, split = meta
+    strings = all(isinstance(value, str) and value for value in (bank, sha, split))
+    if not strings or isinstance(k, bool) or not isinstance(k, int):
+        raise ValueError("run_meta_invalid")
+    if not isinstance(summary, Mapping):
+        raise ValueError("run_meta_invalid")
+    return meta, summary
+
+
+def _count(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("run_meta_invalid")
+    return value
+
+
+def _check_complete(rows: Sequence[Mapping[str, Any]], summary: Mapping[str, Any]) -> None:
+    """A verified run directory must hold every question of every arm it names.
+
+    ``summary.json`` says how many questions the run scored (``n``) and which
+    arms it ran (``arms``, each with its own ``n``). Per arm, ``items.jsonl``
+    must hold exactly ``n`` rows with ``n`` distinct ids, and every arm the
+    same ids; the arms in the items must be the arms in the summary. A file
+    cut short (or with rows of an arm removed) is ``items_incomplete``: a
+    truncated pair would otherwise pass on the few questions left.
+    """
+
+    arms = summary.get("arms")
+    if not isinstance(arms, Mapping) or not arms:
+        raise ValueError("run_meta_invalid")
+    n = _count(summary.get("n"))
+    per_arm: dict[str, list[str]] = {}
+    for row in rows:
+        qid = row.get("id")
+        if not isinstance(qid, str) or not qid:
+            raise ValueError("question_id")
+        per_arm.setdefault(str(row["arm"]), []).append(qid)
+    if set(per_arm) != {str(name) for name in arms}:
+        raise ValueError("items_incomplete")
+    expected: set[str] | None = None
+    for name, report in arms.items():
+        if not isinstance(report, Mapping):
+            raise ValueError("run_meta_invalid")
+        ids = per_arm[str(name)]
+        if _count(report.get("n")) != n or len(ids) != n or len(set(ids)) != n:
+            raise ValueError("items_incomplete")
+        if expected is None:
+            expected = set(ids)
+        elif set(ids) != expected:
+            raise ValueError("items_incomplete")
+
+
+def _same_bank(
+    baseline: Path,
+    candidate: Path,
+    allow_unverified: bool,
+    rows: tuple[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]]],
+) -> None:
+    left, right = _run_meta(baseline), _run_meta(candidate)
+    # A side that carries a run identity is checked for completeness even when
+    # the other side is a bare file and --allow-unverified-bank is given.
+    for meta, side_rows in ((left, rows[0]), (right, rows[1])):
+        if meta is not None:
+            _check_complete(side_rows, meta[1])
+    if left is None or right is None:
+        if not allow_unverified:
+            raise ValueError("bank_unverified")
+        return
+    if left[0] != right[0]:
+        raise ValueError("bank_mismatch")
+
+
+def _read_rows(path: Path) -> list[dict[str, Any]]:
+    """Every row (all arms) of an ``items.jsonl`` file or a results directory."""
+
+    target = path / "items.jsonl" if path.is_dir() else path
+    try:
+        text = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise ValueError("items_missing") from None
+    except (OSError, UnicodeDecodeError):
+        raise ValueError("items_unreadable") from None
+    rows: list[Any] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            rows.append(
+                json.loads(line, parse_constant=_reject_constant, object_pairs_hook=_unique_keys)
+            )
+        except json.JSONDecodeError:
+            raise ValueError("items_invalid_json") from None
+    if not all(isinstance(row, Mapping) for row in rows):
+        raise ValueError("question_id")
+    if not all(isinstance(row.get("arm"), str) for row in rows):
+        raise ValueError("arm_invalid")
+    return rows
+
+
+def _select_arm(rows: list[dict[str, Any]], arm: str | None) -> list[dict[str, Any]]:
+    """Rows of one arm; ``arm`` may be omitted only when there is one arm."""
+
+    arms = sorted({row["arm"] for row in rows})
+    if arm is None:
+        if len(arms) > 1:
+            raise ValueError("arm_required")
+        return rows
+    if arm not in arms:
+        raise ValueError("arm_missing")
+    return [row for row in rows if row["arm"] == arm]
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        raise SystemExit(2)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """``zero-flip``: exit 0 when no question flipped, 1 when one did, 2 on bad input.
+
+    Both sides must come from the same bank, k and split: the ``manifest.json``
+    and ``summary.json`` beside each ``items.jsonl`` are compared. A bare items
+    file without them is refused unless ``--allow-unverified-bank`` is given.
+    A side with them must also be complete: every arm holds ``summary.n``
+    distinct questions (else ``items_incomplete``, exit 2).
+    """
+
+    parser = _Parser(prog="python -m eval.tool.tuning", description="zero_flip gate")
+    sub = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
+    gate = sub.add_parser("zero-flip")
+    gate.add_argument("--baseline", type=Path, required=True)
+    gate.add_argument("--candidate", type=Path, required=True)
+    gate.add_argument("--baseline-arm")
+    gate.add_argument("--candidate-arm")
+    gate.add_argument("--allow-unverified-bank", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        base_rows = _read_rows(args.baseline)
+        cand_rows = _read_rows(args.candidate)
+        baseline = _select_arm(base_rows, args.baseline_arm)
+        candidate = _select_arm(cand_rows, args.candidate_arm)
+        _same_bank(
+            args.baseline,
+            args.candidate,
+            args.allow_unverified_bank,
+            (base_rows, cand_rows),
+        )
+        result = zero_flip(baseline, candidate)
+    except ValueError as exc:
+        print(str(exc) or "ValueError", file=sys.stderr)
+        return 2
+    except Exception:  # noqa: BLE001 - never exit 1 (a flip) or print a traceback
+        print("internal_error", file=sys.stderr)
+        return 2
+    json.dump(result, sys.stdout, sort_keys=True)
+    sys.stdout.write("\n")
+    return 0 if result["pass"] else 1
 
 
 __all__ = [
@@ -671,4 +993,9 @@ __all__ = [
     "restrict_aliases",
     "source_of",
     "validate_grid",
+    "zero_flip",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

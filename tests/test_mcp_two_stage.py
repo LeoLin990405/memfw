@@ -34,7 +34,8 @@ TWO_STAGE_ONLY = ("score", "providers", "recall_labels")
 
 
 def _vault(tmp_path: Path) -> Repository:
-    repository = Repository(tmp_path / "vault")
+    seeded_at = datetime(2026, 6, 1, tzinfo=UTC)
+    repository = Repository(tmp_path / "vault", clock=lambda: seeded_at)
     repository.init()
     add = repository.add
     add("Homelab backup", "nightly homelab backup to the NAS", memory_id="m-backup")

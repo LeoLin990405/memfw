@@ -14,10 +14,13 @@ from ..ports.privacy import (
     LEGACY_PRIVACY_FALLBACK,
     PrivacyLevel,
     legacy_default,
+    missing_like,
     sensitivity_key_levels,
     strictest,
+    unified_read_level,
 )
 from .models import MemoryDocument
+from .privacy_snapshot import privacy_inputs
 
 if TYPE_CHECKING:
     from memfw_catalog_contract import AdmissionProfile, ObjectRecord, Tombstone
@@ -122,9 +125,7 @@ def object_record_from_metadata(
             effective_privacy
             if resolved
             else (
-                metadata.get("privacy")
-                if metadata.get("privacy") is not None
-                else legacy_privacy
+                metadata.get("privacy") if metadata.get("privacy") is not None else legacy_privacy
             )
         ),
         sensitivity_private=(
@@ -178,7 +179,10 @@ def _has_active_sqlite_sidecar(path: Path) -> bool:
 
 
 def active_tombstones(
-    database: str | Path, *, strict_readonly: bool = False, diagnostic: bool = False,
+    database: str | Path,
+    *,
+    strict_readonly: bool = False,
+    diagnostic: bool = False,
 ) -> dict[str, Tombstone]:
     """Read the catalog's active tombstones without opening a writable database.
 
@@ -234,11 +238,39 @@ def active_tombstones(
     return latest
 
 
+def _resolved_privacy(
+    document: MemoryDocument,
+    privacy: Any,
+    present: bool | None,
+    *,
+    unified: bool = False,
+) -> tuple[Any, bool | None]:
+    """Explicit ``present`` wins. Otherwise the bound raw snapshot when unified.
+
+    ``present is None`` and ``unified=True`` prefer ``privacy_inputs`` so
+    absent/null vs empty/non-string fields keep exact YAML presence. With
+    ``unified=False``, fall back to ``(document.privacy, None)`` (baseline).
+    """
+
+    if present is not None:
+        return privacy, present
+    if unified:
+        raw, bound = privacy_inputs(document)
+        if bound is not None and (privacy is None or privacy == document.privacy):
+            return raw, bound
+    if privacy is None:
+        return document.privacy, None
+    return privacy, None
+
+
 def _privacy_object_record(
     document: MemoryDocument,
     *,
     legacy: str = LEGACY_PRIVACY_FALLBACK,
     extra_level: str | None = None,
+    unified: bool = False,
+    privacy: Any = None,
+    present: bool | None = None,
 ) -> ObjectRecord | None:
     """Build a minimal ``ObjectRecord`` carrying all privacy inputs for ``admit()``.
 
@@ -250,7 +282,28 @@ def _privacy_object_record(
     tags pass through raw for ``catalog-v1`` §4 literal matching inside ``admit()``.
     """
 
-    privacy = document.privacy if document.privacy is not None else legacy_default(legacy)
+    raw, present_flag = _resolved_privacy(document, privacy, present, unified=unified)
+    classified: str
+    # Empty, whitespace, and non-string values become ``local-private``
+    # even when the legacy default is public. Absent and YAML null take
+    # that default. Present strings, including ``none`` and ``null``, stay
+    # raw so ``admit()`` keeps the catalogue spelling. Tags still tighten.
+    if unified and missing_like(raw, present=present_flag):
+        classified = unified_read_level(
+            raw,
+            (),
+            present=present_flag,
+            legacy=legacy,
+            unified=True,
+        )
+    elif present_flag is False or raw is None:
+        classified = legacy_default(legacy)
+    elif isinstance(raw, str):
+        classified = raw
+    elif isinstance(document.privacy, str):
+        classified = document.privacy
+    else:
+        classified = legacy_default(legacy)
     extra_levels: list[str] = list(sensitivity_key_levels(document.top_level_sensitivity))
     if extra_level is not None and extra_level != "none":
         extra_levels.append(extra_level)
@@ -261,7 +314,7 @@ def _privacy_object_record(
             kind="memory",
             tenant=document.tenant,
             source=document.source,
-            privacy=privacy,
+            privacy=classified,
             sensitivity_private=False,
             sensitivity_class=sensitivity_class,
             join_status="ok",
@@ -297,10 +350,11 @@ def admit_document_for_clearance(
     *,
     legacy: str = LEGACY_PRIVACY_FALLBACK,
     extra_level: str | None = None,
+    unified: bool = False,
 ) -> bool:
     """Decide clearance admission strictly through ``memfw_catalog_contract.admit()``."""
 
-    obj = _privacy_object_record(document, legacy=legacy, extra_level=extra_level)
+    obj = _privacy_object_record(document, legacy=legacy, extra_level=extra_level, unified=unified)
     if obj is None:
         return False
     return _admit_privacy_clearance(obj, clearance)
@@ -311,10 +365,20 @@ def document_privacy_class(
     *,
     legacy: str = LEGACY_PRIVACY_FALLBACK,
     extra_level: str | None = None,
+    unified: bool = False,
+    privacy: Any = None,
+    present: bool | None = None,
 ) -> PrivacyLevel:
     """Resolve a document's canonical privacy class via ``memfw_catalog_contract.admit()``."""
 
-    obj = _privacy_object_record(document, legacy=legacy, extra_level=extra_level)
+    obj = _privacy_object_record(
+        document,
+        legacy=legacy,
+        extra_level=extra_level,
+        unified=unified,
+        privacy=privacy,
+        present=present,
+    )
     if obj is None:
         return "unknown"
     for level in ("public", "shared", "local-private"):
@@ -360,6 +424,7 @@ def admit_privacy_values(
     legacy_privacy: str,
     sensitivity: Any = None,
     present: bool | None = None,
+    unified: bool = False,
 ) -> bool:
     """Judge privacy through ``memfw_catalog_contract.admit()`` (catalog-v1 §4).
 
@@ -380,14 +445,15 @@ def admit_privacy_values(
         frozen_tags = tuple(tags)
     except TypeError:
         return False
-    from memfw.ports.privacy import effective_level
+    from memfw.ports.privacy import unified_read_level
 
-    field_privacy = effective_level(
+    field_privacy = unified_read_level(
         privacy,
         (),
         present=present,
         legacy=legacy_privacy,
         sensitivity=sensitivity,
+        unified=unified,
     )
     try:
         record = ObjectRecord(
@@ -420,17 +486,21 @@ def admit_document_privacy(
     *,
     clearance: frozenset[str] | None,
     legacy_privacy: str,
+    unified: bool = False,
+    privacy: Any = None,
     present: bool | None = None,
 ) -> bool:
     """Judge one memory document's privacy through ``memfw_catalog_contract.admit()``."""
 
+    raw, present_flag = _resolved_privacy(document, privacy, present, unified=unified)
     return admit_privacy_values(
-        document.privacy,
+        raw,
         document.tags,
         clearance=clearance,
         legacy_privacy=legacy_privacy,
         sensitivity=document.top_level_sensitivity,
-        present=present,
+        present=present_flag,
+        unified=unified,
     )
 
 
@@ -441,6 +511,7 @@ def contract_privacy_band(
     legacy_privacy: str,
     sensitivity: Any = None,
     present: bool | None = None,
+    unified: bool = False,
 ) -> Literal["public", "shared", "local-private", "unknown"]:
     """Derive ``public`` / ``shared`` / ``local-private`` / ``unknown`` solely via ``admit()``."""
 
@@ -457,6 +528,7 @@ def contract_privacy_band(
         legacy_privacy=legacy_privacy,
         sensitivity=sensitivity,
         present=present,
+        unified=unified,
     ):
         return "public"
     if admit_privacy_values(
@@ -466,6 +538,7 @@ def contract_privacy_band(
         legacy_privacy=legacy_privacy,
         sensitivity=sensitivity,
         present=present,
+        unified=unified,
     ):
         return "shared"
     if admit_privacy_values(
@@ -475,6 +548,7 @@ def contract_privacy_band(
         legacy_privacy=legacy_privacy,
         sensitivity=sensitivity,
         present=present,
+        unified=unified,
     ):
         return "local-private"
     return "unknown"
