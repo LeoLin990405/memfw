@@ -15,7 +15,7 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
-## [0.8.3] — 未发布
+## [0.8.3] — 2026-12-16
 
 Integration branch on top of `v0.8.2`. What this release adds is read-only or
 opt-in (`memfw privacy audit`, `memfw candidate-apply --override-tombstone`,
