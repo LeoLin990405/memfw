@@ -609,6 +609,20 @@ gone, and items whose status changed are rewritten; the others keep their
     volume and skip with no switch; planned for 0.8.4;
   - the standalone notebook-catalog wheel build needs `uv` on `PATH`
     (`MEMFW_REQUIRE_UV=1` makes it fail) (release CI simulation C-2).
+
+  The acceptance suites added in 0.8.3 follow the same rules. `delete_unreadable`,
+  `related_staleness`, `privacy_lineage` and `risk_matrix` drop the variables
+  that make Typer and Rich render for a terminal (`GITHUB_ACTIONS`,
+  `FORCE_COLOR`, `TERM`, `COLUMNS` and the like) from the commands they start,
+  and strip ANSI styles before substring checks. The `privacy_lineage`
+  rollback goldens record where they were made (platform, architecture,
+  SQLite version): there they compare byte for byte; elsewhere the SQLite
+  file is compared with its 4-byte library-version stamp zeroed, and BM25
+  `score` values to a relative 1e-12 with the rest of the output byte for
+  byte, and a warning says so (`MEMFW_PRIVACY_LINEAGE_STRICT=1` refuses the
+  portable comparison). `risk_matrix` runs the bm25s adapter from its source
+  tree with a warning when its console script is missing
+  (`MEMFW_RISK_MATRIX_STRICT=1` refuses that fallback).
 - Running the developer tests with `MEMFW_CACHE_DIR` set fails 12 of them
   (11 in `tests/test_gemini7_working_graph_rev3_fixes.py` and one in
   `tests/test_m9_write_gate_wiring.py`): they isolate `HOME` but not that
