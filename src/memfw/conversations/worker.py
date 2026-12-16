@@ -2135,6 +2135,8 @@ class ConversationWorker:
             supporting = self._verify(claim, evidence)
             if supporting is not None:
                 verified.append((claim, supporting))
+        # Tombstone marks are applied by the stager on claims that passed
+        # verify-first. A verbatim copy is not staged just because it was deleted.
         if not verified:
             return "done", "no_verified_claims"
         staged = self._stage(job, verified)

@@ -1354,14 +1354,14 @@ def test_gateway_base_source_app_and_runtime_dream_run_forwarding(
         repo.root,
         write_gate_hook=_DreamSpyHook(),  # type: ignore[arg-type]
     )
-    # Seed a memory that is > stale_days old at 2030-01-01 so curate produces a candidate.
-    repo.add(
+    # Seed a memory and evaluate stale_days relative to its own timestamp.
+    seeded = repo.add(
         title="Aged Fact",
-        body="Fact that becomes stale by 2030.",
+        body="Fact that becomes stale after 30 days.",
         tags=["topic:d"],
         source="manual",
     )
-    dream_now = datetime(2030, 1, 1, tzinfo=UTC)
+    dream_now = seeded.created_at + timedelta(days=30)
     assert spy_rt.dream_run(
         repo,
         now=dream_now,
@@ -1825,29 +1825,53 @@ def test_candidates_review_list_candidate_id_filter_and_convlink_scanner_error(
 def test_pinned_review_clock_drives_candidate_expiry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Self-check for ``pinned_review_clock``: the list path reads the pinned clock.
+    """Self-check for ``pinned_review_clock``: both list and review paths read the pinned clock.
 
-    Inside the TTL the seeded candidates list; with the same seam moved past the
-    30-day TTL they drop out. If the list path stopped reading the patched
-    modules' clock, the second assertion would fail (or the first one, once the
-    wall clock passes the TTL).
+    Inside the TTL the seeded candidates list and approve-preview cleanly; with the
+    same seam moved past the 30-day TTL they drop out on both paths. If either
+    ``memfw.meta.staging`` or ``memfw.meta.review_batch`` stopped reading the patched
+    clock, the inside-TTL or post-TTL assertions would fail regardless of wall clock.
     """
 
     repo = _init_vault(tmp_path / "vault")
     cid_a, cid_b, _ = _seed_staged_candidates(repo.root)
     runner = CliRunner()
+    human_ctx = SourceContext(actor="human", human_decision=True, source_app="cli")
 
     def _cli_listed() -> list[str]:
         res = runner.invoke(app, ["candidates-review", "-r", str(repo.root), "--action", "list"])
         assert res.exit_code == 0, res.output
         return sorted(c["candidate_id"] for c in json.loads(res.output)["candidates"])
 
+    def _review_dry() -> dict[str, Any]:
+        return batch_review_candidates(
+            repo.root,
+            action="approve",
+            context=human_ctx,
+            decision_id="dec-clock-selfcheck",
+            reviewer="synth-reviewer",
+            candidate_ids=[cid_a, cid_b],
+            dry_run=True,
+        )
+
     _pin_review_clock(monkeypatch, REVIEW_NOW)
     assert sorted(r.candidate_id for r in list_batch_candidates(repo.root)) == sorted(
         [cid_a, cid_b]
     )
     assert _cli_listed() == sorted([cid_a, cid_b])
+    in_ttl_dry = _review_dry()
+    assert in_ttl_dry["dry_run"] is True
+    assert in_ttl_dry["count"] == 2
+    assert in_ttl_dry["missing_candidate_ids"] == []
+    assert not (repo.root / "_candidates" / "review-audit.jsonl").exists()
+    assert not (repo.root / "_candidates" / "approved").exists()
 
     _pin_review_clock(monkeypatch, NOW + timedelta(days=31))
     assert list_batch_candidates(repo.root) == []
     assert _cli_listed() == []
+    past_ttl_dry = _review_dry()
+    assert past_ttl_dry["dry_run"] is True
+    assert past_ttl_dry["count"] == 0
+    assert sorted(past_ttl_dry["missing_candidate_ids"]) == sorted([cid_a, cid_b])
+    assert not (repo.root / "_candidates" / "review-audit.jsonl").exists()
+    assert not (repo.root / "_candidates" / "approved").exists()

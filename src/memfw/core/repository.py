@@ -41,7 +41,7 @@ from .epistemic import (
     validate_proposed_open_question,
     validate_proposed_write,
 )
-from .errors import IntegrityError, MemfwError, NotFoundError
+from .errors import IntegrityError, MemfwError, NotFoundError, PendingTransactionError
 from .models import (
     CaptureState,
     Event,
@@ -271,6 +271,25 @@ class Repository(
         if not self.config_path.exists():
             return legacy_default_from_config(None)
         return legacy_default_from_config(self.read_config())
+
+    def _config_flag(self, section: str, key: str, *, default: bool = True) -> bool:
+        """Nested vault flag. A missing file or an unreadable value stays ``default``."""
+
+        from ..ports.privacy import config_flag
+
+        if not self.config_path.exists():
+            return default
+        return config_flag(self.read_config(), section, key, default=default)
+
+    def privacy_missing_unified(self) -> bool:
+        """``privacy.missing_default_unified``. Absent or invalid → on."""
+
+        return self._config_flag("privacy", "missing_default_unified", default=True)
+
+    def tombstone_check_enabled(self) -> bool:
+        """``write.tombstone_check``. Absent or invalid → on."""
+
+        return self._config_flag("write", "tombstone_check", default=True)
 
     def read_context_bytes(self, memory_id: str) -> bytes:
         """Read the current Markdown snapshot used by the core context pack."""
@@ -674,7 +693,7 @@ class Repository(
             and not getattr(self._mutation_local, "depth", 0)
             and not self._recovering
         ):
-            raise IntegrityError("A pending transaction needs explicit `memfw recover`")
+            raise PendingTransactionError("A pending transaction needs explicit `memfw recover`")
 
     def _now(self) -> datetime:
         value = self.clock()

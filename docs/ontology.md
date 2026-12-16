@@ -160,6 +160,21 @@ build time stops matching at its first write, like any stale projection.
 A projection from the release before (schema 1, no identity) is refused as
 "another schema version: rebuild it".
 
+**Delete cascade and residue.** With `delete.cascade_derived` enabled (the
+vault default), hard-deleting a memory removes every row in this projection
+where that memory is a `memory` endpoint (`source_kind = 'memory' AND source
+= <id>` or `target_kind = 'memory' AND target = <id>`), leaving
+`target_kind = 'concept'` rows (such as `about: [<id>]`), unrelated edges, and
+`meta.version` intact (so `memfw graph health` keeps reporting `stale` until
+`memfw graph rebuild`). When the projection cannot be read or fails schema or
+`vault_identity` verification, the cascade leaves the file unchanged and
+reports `edges` in its warning. `memfw forget residue <id>` checks the
+projection as store `edges` (`rows.outgoing` and `rows.incoming`, both counted
+as residue for deleted/absent memories with remedy `memfw graph rebuild`, and
+reporting `unverified` when unreadable or mismatched); setting
+`delete.cascade_derived: false` disables both the cascade cleanup and the
+`edges` residue check.
+
 **Moved, symlinked and `$HOME` vaults.** The file is keyed by the vault's
 *resolved* path:
 

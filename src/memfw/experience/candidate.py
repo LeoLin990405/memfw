@@ -43,6 +43,12 @@ def render_candidate(draft: DraftDocument, *, created_at: str) -> str:
         "experience": experience.model_dump(mode="json"),
         "payload": draft.payload,
     }
+    # Spec observation point: the candidate file's frontmatter top level.
+    # The payload copy stays, and the dry-run JSON still reads that payload
+    # as ``document`` (privacy beside title and tags).
+    privacy = draft.payload.get("privacy")
+    if isinstance(privacy, str):
+        front["privacy"] = privacy
     header = yaml.safe_dump(front, allow_unicode=True, sort_keys=False).rstrip()
     if "\n---\n" in header:
         raise IntegrityError("experience candidate frontmatter is not safe to publish")
@@ -85,6 +91,7 @@ def stage_candidate(
             if exp_obj is not None and hasattr(exp_obj, "model_dump")
             else None
         )
+        inherited = draft.payload.get("privacy")
         outcome = effective_hook.check_write(
             base,
             entry_path="propose",
@@ -96,6 +103,7 @@ def stage_candidate(
             tags=[str(item) for item in draft.values.get("tags") or ()],
             evidence=[str(item) for item in draft.values.get("evidence") or ()],
             experience=exp_payload,
+            privacy=inherited if isinstance(inherited, str) else None,
             stage_on_quarantine=(effective_hook.mode == "enforce"),
         )
         enforce_outcome_allowed(outcome)

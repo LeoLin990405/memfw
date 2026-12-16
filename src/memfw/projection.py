@@ -29,6 +29,7 @@ Every function here is read-only on the vault. The export writes only under its
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import os
@@ -48,12 +49,25 @@ from typing import Any, Literal
 
 import yaml
 
+from memfw.ports.privacy import (
+    LEGACY_PRIVACY_FALLBACK,
+    bind_unified,
+    config_flag,
+    current_unified,
+    legacy_default_from_config,
+    malformed_privacy,
+    reset_unified,
+    strictest,
+    unified_read_level,
+)
 from memfw.searchable import ChangeEventMarker
 from memfw.searchable import is_change_event as _searchable_is_change_event
 
 from .core.errors import IntegrityError, MemfwError
 from .core.markdown_parse import parse_memory_markdown
 from .core.models import MemoryDocument
+from .core.privacy_snapshot import privacy_inputs
+from .core.vault_yaml import read_vault_yaml
 
 MANIFEST_SCHEMA_VERSION = 1
 POLICY_SCHEMA_VERSION = 1
@@ -117,7 +131,12 @@ _CONTRACT_PRIVACY_RANK: dict[str, int] = {
     "unknown": 3,
 }
 _INTERNAL_ADMISSION_KEYS: frozenset[str] = frozenset(
-    {"admission_tags", "admission_privacy", "admission_sensitivity"}
+    {
+        "admission_tags",
+        "admission_privacy",
+        "admission_sensitivity",
+        "admission_unified_level",
+    }
 )
 
 DEFAULT_TENANTS: frozenset[str] = frozenset({""})
@@ -473,6 +492,7 @@ def _legacy_load_lifecycle(root: Path | str, source: Path | str | None = None) -
     except (OSError, ProjectionError):
         return Lifecycle(unreadable=True)
 
+
 load_lifecycle = _legacy_load_lifecycle
 
 
@@ -542,6 +562,7 @@ def _legacy_tag_privacy_class(tags: Iterable[str]) -> PrivacyClass:
         return "local-private"
     return "unknown"
 
+
 tag_privacy_class = _legacy_tag_privacy_class
 
 
@@ -566,6 +587,7 @@ def _legacy_classify_privacy(
     if _PRIVACY_STRICTNESS[tag_class] > _PRIVACY_STRICTNESS[meta_class]:
         return tag_class, mismatch
     return meta_class, mismatch
+
 
 classify_privacy = _legacy_classify_privacy
 
@@ -745,6 +767,7 @@ def _legacy_lifecycle_source_state(
     lag = max(0, int((latest_change - generated).total_seconds()))
     return ("stale" if lag > max_lag_seconds else "ok"), lag
 
+
 lifecycle_source_state = _legacy_lifecycle_source_state
 
 
@@ -775,6 +798,7 @@ def label_tags(tags: Iterable[str]) -> list[str]:
 
 def _legacy_is_change_event(document: MemoryDocument, policy: ProjectionPolicy) -> bool:
     return _searchable_is_change_event(document, marker=policy.change_event_marker)
+
 
 is_change_event = _legacy_is_change_event
 
@@ -1076,7 +1100,12 @@ def _load_catalog_tombstones() -> dict[str, Any]:
     try:
         return active_tombstones(database)
     except (
-        ImportError, OSError, RuntimeError, sqlite3.Error, TypeError, ValueError,
+        ImportError,
+        OSError,
+        RuntimeError,
+        sqlite3.Error,
+        TypeError,
+        ValueError,
         UnicodeError,
     ) as exc:
         raise ProjectionError(f"catalog tombstones unreadable: {database}: {exc}") from exc
@@ -1087,10 +1116,7 @@ def _catalog_tombstones_sha256(tombstones: Mapping[str, Any]) -> str:
 
     return _sha256(
         _canonical(
-            [
-                [ref, marker.reason, _iso(marker.time)]
-                for ref, marker in sorted(tombstones.items())
-            ]
+            [[ref, marker.reason, _iso(marker.time)] for ref, marker in sorted(tombstones.items())]
         )
     )
 
@@ -1186,9 +1212,7 @@ def _catalog_object_record(
         kind=kind,
         content_hash=record.get("content_sha256"),
         tenant=tenant,
-        source=record.get(
-            "source", document.source if document is not None else "manual"
-        ),
+        source=record.get("source", document.source if document is not None else "manual"),
         privacy=privacy,
         sensitivity_private=False,
         sensitivity_class=(
@@ -1196,19 +1220,13 @@ def _catalog_object_record(
             if doc_sensitivity_class is not None
             else (privacy if isinstance(privacy, str) else None)
         ),
-        status=record.get(
-            "status", document.status if document is not None else "unconfirmed"
-        ),
+        status=record.get("status", document.status if document is not None else "unconfirmed"),
         lifecycle=record.get("lifecycle"),
         superseded_by=record.get("superseded_by"),
-        valid_from=record.get(
-            "valid_from", document.valid_from if document is not None else None
-        ),
+        valid_from=record.get("valid_from", document.valid_from if document is not None else None),
         valid_to=record.get("valid_to"),
         valid_until=record.get("valid_until"),
-        created_at=record.get(
-            "created_at", document.created_at if document is not None else None
-        ),
+        created_at=record.get("created_at", document.created_at if document is not None else None),
         tier=tier,
         is_stub=record.get("is_stub", document.is_stub if document is not None else False),
         layer=layer,
@@ -1263,8 +1281,29 @@ def _legacy__skip_reason(
     )
     reason = verdict.reason
     if isinstance(reason, str) or reason is None:
+        if current_unified():
+            if reason not in (None, "privacy"):
+                return reason
+            if _unified_should_skip(
+                document,
+                policy,
+                off_host=off_host,
+                meta_raw=record.get("privacy_raw"),
+            ):
+                return "privacy"
+            if reason == "privacy" and _EXPORT_ROOT.get() is None:
+                return "privacy"
+            return None
+        if reason is None and _unified_should_skip(
+            document,
+            policy,
+            off_host=off_host,
+            meta_raw=record.get("privacy_raw"),
+        ):
+            return "privacy"
         return reason
     return None
+
 
 _skip_reason = _legacy__skip_reason
 
@@ -1287,16 +1326,25 @@ def _legacy_skip_reason(
     lifecycle = record["lifecycle"]
     if isinstance(lifecycle, str) and lifecycle in policy.exclude_lifecycle:
         return lifecycle
-    effective_class = _merge_legacy_privacy(
-        record.get("privacy_class"),
-        getattr(document, "privacy", None),
-        getattr(document, "top_level_sensitivity", None),
-        record.get("privacy_raw"),
-    )
-    if effective_class in policy.skip_privacy:
-        return "privacy"
-    if off_host and effective_class != "none":
-        return "privacy"
+    if current_unified() and _EXPORT_ROOT.get() is not None:
+        if _unified_should_skip(
+            document,
+            policy,
+            off_host=off_host,
+            meta_raw=record.get("privacy_raw"),
+        ):
+            return "privacy"
+    else:
+        effective_class = _merge_legacy_privacy(
+            record.get("privacy_class"),
+            getattr(document, "privacy", None),
+            getattr(document, "top_level_sensitivity", None),
+            record.get("privacy_raw"),
+        )
+        if effective_class in policy.skip_privacy:
+            return "privacy"
+        if off_host and effective_class != "none":
+            return "privacy"
     if not policy.include_change_events and is_change_event(document, policy):
         return "change_event"
     return None
@@ -1396,6 +1444,208 @@ def _record_qmd_projection(registration: tuple[Path, dict[str, Any]] | None) -> 
     record_projection(database, **arguments)
 
 
+_EXPORT_ROOT: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
+    "memfw_projection_export_root", default=None
+)
+_EXPORT_LEGACY: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "memfw_projection_export_legacy", default=LEGACY_PRIVACY_FALLBACK
+)
+_PROJ_LEVEL = {
+    "public": "none",
+    "shared": "shared",
+    "local-private": "local-private",
+    "unknown": "unknown",
+}
+
+
+def _vault_privacy_switch(root: Path) -> tuple[bool, str]:
+    """``(privacy_unified, legacy_privacy_default)`` from one vault.yaml read.
+
+    Duplicate keys, a symlink, an over-size file, or any read failure stays on
+    with legacy ``local-private``.
+    """
+
+    try:
+        snapshot = read_vault_yaml(root)
+    except (OSError, RuntimeError, ValueError):
+        return True, LEGACY_PRIVACY_FALLBACK
+    if snapshot.error_code or not isinstance(snapshot.config, dict):
+        return True, LEGACY_PRIVACY_FALLBACK
+    return (
+        config_flag(snapshot.config, "privacy", "missing_default_unified", default=True),
+        legacy_default_from_config(snapshot.config),
+    )
+
+
+def _same_privacy_config(previous_config: Any, unified_on: bool, legacy: str) -> bool:
+    """Switch on requires both keys. Switch off matches a baseline manifest.
+
+    A previous manifest with no privacy keys is the baseline (switch off).
+    ``privacy_unified: true`` does not match a switch-off export, so an
+    on-to-off incremental run cannot reuse the on generation.
+    """
+
+    if not isinstance(previous_config, Mapping):
+        return not unified_on
+    previous_unified = previous_config.get("privacy_unified", False)
+    if unified_on:
+        if "privacy_unified" not in previous_config:
+            return False
+        if "legacy_privacy_default" not in previous_config:
+            return False
+        return previous_unified is True and previous_config.get("legacy_privacy_default") == legacy
+    if previous_unified is True:
+        return False
+    if "legacy_privacy_default" in previous_config:
+        return previous_config.get("legacy_privacy_default") == legacy
+    return True
+
+
+class _ExportPrivacy:
+    """Bind one already-read vault privacy switch for ``export_projection``."""
+
+    def __init__(self, root: Path, enabled: bool, legacy: str) -> None:
+        self.root = root
+        self.enabled = enabled
+        self.legacy = legacy
+        self._tokens: tuple[Any, Any, Any] | None = None
+
+    def __enter__(self) -> None:
+        self._tokens = (
+            _EXPORT_ROOT.set(self.root),
+            _EXPORT_LEGACY.set(self.legacy),
+            bind_unified(self.enabled),
+        )
+
+    def __exit__(self, *exc: object) -> None:
+        if self._tokens is None:
+            return
+        root_token, legacy_token, unified_token = self._tokens
+        reset_unified(unified_token)
+        _EXPORT_LEGACY.reset(legacy_token)
+        _EXPORT_ROOT.reset(root_token)
+
+
+def _snapshot_privacy(document: MemoryDocument) -> tuple[Any, bool | None]:
+    """Raw privacy from the parse that built ``document``. Never re-opens the file."""
+
+    return privacy_inputs(document)
+
+
+def _catalogue_unified_level(
+    document: MemoryDocument,
+    *,
+    privacy: Any,
+    present: bool,
+    legacy: str,
+    with_tags: bool,
+) -> str:
+    """Unified level. ``none`` / ``null`` stay the catalogue spelling of public."""
+
+    if isinstance(privacy, str) and privacy.strip().lower() in {"none", "null"}:
+        privacy = "public"
+    return unified_read_level(
+        privacy,
+        document.tags if with_tags else (),
+        present=present,
+        legacy=legacy,
+        sensitivity=document.top_level_sensitivity if with_tags else None,
+        unified=True,
+    )
+
+
+def _unified_meta_level(meta_raw: Any) -> str | None:
+    """Unified privacy level of a lifecycle meta-index ``privacy`` field.
+
+    Absent or JSON ``null`` (``None``) does not tighten. Empty string,
+    whitespace-only string, or non-string fails closed as ``local-private``.
+    """
+
+    if meta_raw is None:
+        return None
+    if malformed_privacy(meta_raw, present=True):
+        return "local-private"
+    from memfw_catalog_contract import normalize_privacy
+
+    return normalize_privacy(meta_raw)
+
+
+def _unified_should_skip(
+    document: MemoryDocument,
+    policy: ProjectionPolicy,
+    *,
+    off_host: bool,
+    meta_raw: Any = None,
+) -> bool:
+    """True when this export must not write the document body."""
+
+    if not current_unified():
+        return False
+    if _EXPORT_ROOT.get() is None:
+        return False
+    privacy, present = _snapshot_privacy(document)
+    if present is None:
+        return True
+    legacy = _EXPORT_LEGACY.get()
+    # A malformed value is local-private, same as an explicit local-private.
+    # An absent key or YAML null keeps the legacy default. An unknown level
+    # string stays unknown.
+    if malformed_privacy(privacy, present=present):
+        judged: Any = "local-private"
+        judged_present = True
+    else:
+        judged = privacy
+        judged_present = present
+    qmd_enabled = _catalog_admit_qmd_enabled()
+    if (
+        qmd_enabled
+        and not policy.skip_privacy
+        and not off_host
+        and (present is False or privacy is None or judged == "local-private")
+    ):
+        # QMD=1's default export withholds a missing key and local-private,
+        # including a malformed value, even when the legacy default is public.
+        return True
+    fm_level = _catalogue_unified_level(
+        document, privacy=judged, present=judged_present, legacy=legacy, with_tags=True
+    )
+    meta_level = _unified_meta_level(meta_raw)
+    level = strictest((fm_level, meta_level)) if meta_level is not None else fm_level
+    projected = _PROJ_LEVEL.get(level, "unknown")
+    # Off-host still carries public and shared. It drops local-private and
+    # unknown, including a malformed value the legacy class called public.
+    if off_host and projected in {"local-private", "unknown"}:
+        return True
+    skip = set(policy.skip_privacy)
+    if qmd_enabled and not policy.skip_privacy:
+        # QMD=1's default export skips local-private and unknown (N1).
+        skip.update(("local-private", "unknown"))
+    if projected in skip:
+        return True
+    # Skipping local-private also skips an unknown level string (R3) and a
+    # field a tag has tightened from local-private to unknown.
+    if projected == "unknown" and "local-private" in skip:
+        return True
+    # QMD=1 custom policies never readmit unknown, and QMD=0 default (empty
+    # skip_privacy) also withholds unknown (M13).
+    return projected == "unknown" and (qmd_enabled or not policy.skip_privacy)
+
+
+def _export_failure_bytes(failures: Sequence[Mapping[str, Any]], *, filtering: bool) -> bytes:
+    """Per-item lines, or counts by reason when this export is filtering."""
+
+    if not filtering:
+        return "".join(_canonical(dict(item)) + "\n" for item in failures).encode("utf-8")
+    counts: dict[str, int] = {}
+    for item in failures:
+        reason = item.get("reason")
+        if not isinstance(reason, str) or not reason:
+            reason = "invalid"
+        counts[reason] = counts.get(reason, 0) + 1
+    lines = [_canonical({"count": counts[reason], "reason": reason}) for reason in sorted(counts)]
+    return "".join(line + "\n" for line in lines).encode("utf-8")
+
+
 def export_projection(
     root: Path,
     out: Path,
@@ -1450,6 +1700,8 @@ def export_projection(
         if isinstance(previous_config, Mapping)
         else None
     )
+    unified_on, legacy = _vault_privacy_switch(root)
+    privacy_matches = _same_privacy_config(previous_config, unified_on, legacy)
 
     if (
         previous_manifest is not None
@@ -1460,6 +1712,7 @@ def export_projection(
         and previous_catalog_admit == catalog_admit
         and previous_off_host == off_host
         and previous_tombstones_sha == tombstones_sha
+        and privacy_matches
     ):
         registration = _qmd_projection_registration(
             authority_head=head,
@@ -1501,64 +1754,67 @@ def export_projection(
     rendered: dict[str, bytes] = {}
     documents: list[dict[str, Any]] = []
 
-    for entry in entries:
-        if entry.document is None:
-            skipped["invalid"] += 1
-            failures.append({"id": entry.memory_id, "reason": "invalid", "detail": entry.error})
-            continue
-        document = entry.document
-        join = join_meta(document.id, document.tags, meta)
-        record = joined_record(document, join, policy)
-        if join.status != "ok":
-            join_counts[join.status] += 1
-            failures.append(
+    with _ExportPrivacy(root, unified_on, legacy):
+        for entry in entries:
+            if entry.document is None:
+                skipped["invalid"] += 1
+                failures.append({"id": entry.memory_id, "reason": "invalid", "detail": entry.error})
+                continue
+            document = entry.document
+            join = join_meta(document.id, document.tags, meta)
+            record = joined_record(document, join, policy)
+            if join.status != "ok":
+                join_counts[join.status] += 1
+                failures.append(
+                    {
+                        "id": document.id,
+                        "fleet_path": join.fleet_path,
+                        "reason": join.status,
+                        "detail": join.reason,
+                    }
+                )
+            else:
+                klass = str(record["privacy_class"])
+                privacy_counts[klass] = privacy_counts.get(klass, 0) + 1
+                privacy_mismatch += int(bool(record["privacy_source_mismatch"]))
+            reason = _skip_reason(
+                document, record, policy, tombstones=tombstones, off_host=off_host
+            )
+            if reason is not None:
+                skipped[reason] = skipped.get(reason, 0) + 1
+                continue
+            assert join.fleet_path is not None
+            text = render_projection(document, join.fleet_path, policy).encode("utf-8")
+            rendered[document.id] = text
+            meta_block = {
+                key: record[key]
+                for key in (
+                    "status",
+                    "layer",
+                    "tier",
+                    "valid_to",
+                    "valid_until",
+                    "superseded_by",
+                    "tenant",
+                    "privacy_raw",
+                    "privacy_class",
+                    "scope",
+                    "type",
+                    "lifecycle",
+                    "epistemic",
+                    "causal",
+                )
+            }
+            meta_block["privacy"] = meta_block.pop("privacy_raw")
+            documents.append(
                 {
                     "id": document.id,
+                    "path": record["path"],
                     "fleet_path": join.fleet_path,
-                    "reason": join.status,
-                    "detail": join.reason,
+                    "content_sha256": hashlib.sha256(text).hexdigest(),
+                    "meta": meta_block,
                 }
             )
-        else:
-            klass = str(record["privacy_class"])
-            privacy_counts[klass] = privacy_counts.get(klass, 0) + 1
-            privacy_mismatch += int(bool(record["privacy_source_mismatch"]))
-        reason = _skip_reason(document, record, policy, tombstones=tombstones, off_host=off_host)
-        if reason is not None:
-            skipped[reason] = skipped.get(reason, 0) + 1
-            continue
-        assert join.fleet_path is not None
-        text = render_projection(document, join.fleet_path, policy).encode("utf-8")
-        rendered[document.id] = text
-        meta_block = {
-            key: record[key]
-            for key in (
-                "status",
-                "layer",
-                "tier",
-                "valid_to",
-                "valid_until",
-                "superseded_by",
-                "tenant",
-                "privacy_raw",
-                "privacy_class",
-                "scope",
-                "type",
-                "lifecycle",
-                "epistemic",
-                "causal",
-            )
-        }
-        meta_block["privacy"] = meta_block.pop("privacy_raw")
-        documents.append(
-            {
-                "id": document.id,
-                "path": record["path"],
-                "fleet_path": join.fleet_path,
-                "content_sha256": hashlib.sha256(text).hexdigest(),
-                "meta": meta_block,
-            }
-        )
 
     documents.sort(key=lambda item: str(item["id"]))
     projection_sha = _sha256(
@@ -1632,11 +1888,10 @@ def export_projection(
             "skip_privacy": list(policy.skip_privacy),
             **({"catalog_admit": True} if catalog_admit else {}),
             **({"off_host": True} if off_host else {}),
-            **(
-                {"catalog_tombstones_sha256": tombstones_sha}
-                if tombstones_sha is not None
-                else {}
-            ),
+            # Switch off omits these keys so the export matches the baseline
+            # golden. Switch on records them so a later fast path can see it.
+            **({"privacy_unified": True, "legacy_privacy_default": legacy} if unified_on else {}),
+            **({"catalog_tombstones_sha256": tombstones_sha} if tombstones_sha is not None else {}),
         },
         "counts": counts,
         "projection_sha256": projection_sha,
@@ -1667,7 +1922,10 @@ def export_projection(
             _write_private(memories / f"{memory_id}.md", text)
         _write_private(
             staging / "export-failures.jsonl",
-            "".join(_canonical(item) + "\n" for item in failures).encode("utf-8"),
+            _export_failure_bytes(
+                failures,
+                filtering=bool(unified_on),
+            ),
         )
         _write_private(
             staging / "delta.json",
@@ -1780,6 +2038,7 @@ def resolve(
     started = time.monotonic()
     policy = policy or ProjectionPolicy()
     root = _check_vault(root)
+    unified_on, legacy = _vault_privacy_switch(root)
     if len(hits) > MAX_RESOLVE_BATCH:
         raise ProjectionError(f"at most {MAX_RESOLVE_BATCH} ids per resolve call")
     meta = load_meta_index(lifecycle_source)
@@ -1815,9 +2074,33 @@ def resolve(
         document = entry.document
         join = join_meta(document.id, document.tags, meta)
         if join.status != "ok":
-            documents.append(_withheld_record(document.id, join, hit))
+            withheld = _withheld_record(document.id, join, hit)
+            if unified_on:
+                # Same key as a joined absent or null row, and no level.
+                field, present = _snapshot_privacy(document)
+                if present is None:
+                    field, present = None, False
+                if present is False or field is None:
+                    withheld["admission_unified_level"] = None
+            documents.append(withheld)
             continue
         record = joined_record(document, join, policy)
+        if unified_on:
+            # Absent key and YAML null take the vault default. The catalog
+            # verdict still calls that public. Stamp the outlet level so a
+            # catalog clearance filter matches export. Empty and other
+            # malformed values are left to the catalog verdict.
+            field, present = _snapshot_privacy(document)
+            if present is None:
+                field, present = None, False
+            if present is False or field is None:
+                record["admission_unified_level"] = _catalogue_unified_level(
+                    document,
+                    privacy=field,
+                    present=present,
+                    legacy=legacy,
+                    with_tags=True,
+                )
         body, truncated = _truncate(document.body, max_lines)
         record.update(
             {
@@ -1947,9 +2230,7 @@ def _catalog_filter_decision(
             # when no document is attached; fail closed at step 4 (filtered_tenant)
             # just like _legacy_filter_decision rather than admitting tenant=None.
             tenants=(
-                settings.tenants
-                if isinstance(admitted_record.get("tenant"), str)
-                else frozenset()
+                settings.tenants if isinstance(admitted_record.get("tenant"), str) else frozenset()
             ),
             include_retired=settings.include_retired,
             now=settings.now,
@@ -1957,7 +2238,38 @@ def _catalog_filter_decision(
         ),
     )
     reason = "filtered_tombstone" if verdict.reason == "tombstone" else verdict.reason
+    if reason is None and _stamped_level_blocked(
+        admitted_record.get("admission_unified_level"),
+        settings.clearance,
+        off_host=off_host,
+    ):
+        return "filtered_privacy", []
     return reason, list(verdict.labels)
+
+
+_CATALOG_CLEARANCE_LEVELS = frozenset({"public", "shared", "local-private"})
+
+
+def _stamped_level_blocked(level: Any, clearance: frozenset[str], *, off_host: bool) -> bool:
+    """Whether a stamped missing-key level is outside this catalog clearance.
+
+    No stamp means the switch is off or the field is not absent. A clearance
+    of only ``none``, or one that names neither ``none`` nor a catalog level,
+    stays on the catalog verdict. Any other clearance expands ``none`` to
+    ``public`` and ``shared`` before the membership check, the same way
+    catalog admission does. Off-host still drops ``local-private``.
+    """
+
+    if not isinstance(level, str):
+        return False
+    names_catalog = bool(clearance & _CATALOG_CLEARANCE_LEVELS)
+    if clearance == frozenset({"none"}) or ("none" not in clearance and not names_catalog):
+        return False
+    if "none" in clearance:
+        clearance = (clearance - {"none"}) | frozenset({"public", "shared"})
+    if level == "unknown" or (off_host and level not in {"public", "shared"}):
+        return True
+    return level not in clearance
 
 
 filter_decision = _catalog_filter_decision

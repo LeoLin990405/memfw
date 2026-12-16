@@ -303,20 +303,28 @@ def walk_files(
     *,
     keep: Callable[[str], bool],
     skip_top: frozenset[str] = frozenset(),
+    skip_dir: Callable[[Path, list[os.DirEntry[str]] | None], bool] | None = None,
 ) -> Iterator[Path]:
     """Regular files under the directory ``base`` whose name passes ``keep``, sorted.
 
     Symlinked directories and files inside are not followed and not listed
     (the tree's own content rule); a directory that cannot be listed raises
     :class:`Unverified`. ``skip_top`` names subdirectories of ``base`` not
-    entered.
+    entered. ``skip_dir``, when given, is called with ``(path, None)`` before
+    entering a subdirectory and with ``(path, listing)`` after listing it;
+    returning True skips the subdirectory and its subtree. It is never called
+    for ``base`` itself: the scan root is always scanned.
     """
 
     stack: list[tuple[Path, bool]] = [(base, True)]
     while stack:
         current, top = stack.pop()
+        if not top and skip_dir is not None and skip_dir(current, None):
+            continue
         listing = entries(current)
         if listing is None:
+            continue
+        if not top and skip_dir is not None and skip_dir(current, listing):
             continue
         subdirs: list[Path] = []
         for entry in listing:

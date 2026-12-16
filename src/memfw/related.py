@@ -738,7 +738,13 @@ class RelatedIndex:
         )[: max(0, limit)]
 
 
-__all__ = ["RelatedEdge", "RelatedIndex", "RelatedItem"]
+__all__ = [
+    "RelatedEdge",
+    "RelatedIndex",
+    "RelatedItem",
+    "RelatedProjectionError",
+    "iter_related_batches",
+]
 
 
 def shareable_item(
@@ -809,3 +815,246 @@ def shareable_item(
         return False
 
     return admit
+
+
+class RelatedProjectionError(RuntimeError):
+    """Derived related projection could not be opened or held malformed data."""
+
+    def __init__(self) -> None:
+        super().__init__("related_unavailable")
+
+
+def _reject_nonfinite_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _validate_finite_json(value: Any) -> None:
+    import math
+
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("non-finite float in evidence")
+        return
+    if isinstance(value, dict):
+        for item_val in value.values():
+            _validate_finite_json(item_val)
+        return
+    if isinstance(value, list):
+        for item_val in value:
+            _validate_finite_json(item_val)
+
+
+def _related_ro_uri(path: Path) -> str:
+    return f"{Path(os.path.abspath(path)).as_uri()}?mode=ro"
+
+
+def iter_related_batches(
+    db_path: Path | str,
+    source: str,
+    identifier: str,
+    *,
+    batch_size: int = 64,
+    tenant: str | None = None,
+    scope: str | None = None,
+    max_neighbors: int | None = None,
+    validate_first_batch: bool = False,
+) -> Iterator[list[dict[str, Any]]]:
+    """Yield neighbour batches in ``(-score, source, id)`` order without writing to SQLite.
+
+    Reads via ``?mode=ro`` URI, fills missing ``tenant``/``scope`` columns as ``''``
+    without ``ALTER TABLE``, enforces ``_check_semantic_evidence`` over all semantic
+    rows of the subject when ``MEMFW_CATALOG_EMBEDDER_RELATED=1``, sorts evidence
+    deterministically (outgoing then incoming, binary ascending by ``method``),
+    validates ``title``/``path`` types and finite numeric values, and omits
+    ``title``/``path`` from yielded dicts so callers populate them from the vault.
+    """
+    import math
+
+    path = Path(db_path)
+    if not path.exists():
+        return
+    step = max(1, batch_size)
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = sqlite3.connect(_related_ro_uri(path), uri=True)
+        connection.row_factory = sqlite3.Row
+        item_columns = {
+            str(row[1]) for row in connection.execute("PRAGMA table_info(related_items)")
+        }
+        edge_columns = {
+            str(row[1]) for row in connection.execute("PRAGMA table_info(related_edges)")
+        }
+        if not item_columns or not edge_columns:
+            raise RelatedProjectionError
+
+        has_tenant = "tenant" in item_columns
+        has_scope = "scope" in item_columns
+
+        if tenant is not None:
+            tenant_expr = "tenant" if has_tenant else "'' AS tenant"
+            subject = connection.execute(
+                f"SELECT {tenant_expr} FROM related_items WHERE source=? AND id=?",
+                (source, identifier),
+            ).fetchone()
+            if subject is None or str(subject["tenant"]) != tenant:
+                return
+
+        filters: list[str] = []
+        params: list[Any] = []
+        if tenant is not None:
+            if has_tenant:
+                filters.append("i.tenant=?")
+            else:
+                filters.append("i.id IS NOT NULL AND ''=?")
+            params.append(tenant)
+        if scope is not None:
+            if has_scope:
+                filters.append("i.scope=?")
+            else:
+                filters.append("i.id IS NOT NULL AND ''=?")
+            params.append(scope)
+        where = (" AND " + " AND ".join(filters)) if filters else ""
+
+        if os.environ.get(_RELATED_SWITCH) == "1":
+            sem_rows = connection.execute(
+                "SELECT e.method, e.evidence FROM related_edges e "
+                "LEFT JOIN related_items i ON i.source=e.dst_source AND i.id=e.dst_id "
+                "WHERE e.src_source=? AND e.src_id=? AND e.method='semantic'"
+                + where
+                + " UNION ALL "
+                "SELECT e.method, e.evidence FROM related_edges e "
+                "LEFT JOIN related_items i ON i.source=e.src_source AND i.id=e.src_id "
+                "WHERE e.dst_source=? AND e.dst_id=? AND e.method='semantic'" + where,
+                [source, identifier, *params, source, identifier, *params],
+            ).fetchall()
+            _check_semantic_evidence(sem_rows)
+
+        rank_rows = connection.execute(
+            "SELECT other_source, other_id, MAX(score) AS max_score FROM ("
+            "  SELECT e.dst_source AS other_source, e.dst_id AS other_id, e.score AS score "
+            "  FROM related_edges e "
+            "  LEFT JOIN related_items i ON i.source=e.dst_source AND i.id=e.dst_id "
+            "  WHERE e.src_source=? AND e.src_id=?" + where + "  UNION ALL "
+            "  SELECT e.src_source AS other_source, e.src_id AS other_id, e.score AS score "
+            "  FROM related_edges e "
+            "  LEFT JOIN related_items i ON i.source=e.src_source AND i.id=e.src_id "
+            "  WHERE e.dst_source=? AND e.dst_id=?" + where + ") GROUP BY other_source, other_id "
+            "ORDER BY CASE WHEN max_score > 0.0 THEN -max_score ELSE 0.0 END ASC, "
+            "other_source ASC, other_id ASC",
+            [source, identifier, *params, source, identifier, *params],
+        ).fetchall()
+
+        ranked_keys: list[tuple[str, str]] = []
+        for rrow in rank_rows:
+            other_src = rrow["other_source"]
+            other_id = rrow["other_id"]
+            raw_max = rrow["max_score"]
+            if (
+                not isinstance(other_src, str)
+                or not isinstance(other_id, str)
+                or isinstance(raw_max, bool)
+                or not isinstance(raw_max, int | float)
+                or not math.isfinite(float(raw_max))
+            ):
+                raise RelatedProjectionError
+            ranked_keys.append((other_src, other_id))
+
+        if max_neighbors is not None:
+            ranked_keys = ranked_keys[: max(0, max_neighbors)]
+
+        def _fetch_and_validate_batch(batch_keys: list[tuple[str, str]]) -> list[dict[str, Any]]:
+            assert connection is not None
+            dst_clause = " OR ".join("(e.dst_source=? AND e.dst_id=?)" for _ in batch_keys)
+            src_clause = " OR ".join("(e.src_source=? AND e.src_id=?)" for _ in batch_keys)
+            key_params: list[Any] = [val for pair in batch_keys for val in pair]
+
+            outgoing = connection.execute(
+                "SELECT e.src_source, e.src_id, e.dst_source, e.dst_id, "
+                "e.method, e.score, e.evidence, i.title AS item_title, i.path AS item_path "
+                "FROM related_edges e "
+                "LEFT JOIN related_items i ON i.source=e.dst_source AND i.id=e.dst_id "
+                "WHERE e.src_source=? AND e.src_id=?" + where + f" AND ({dst_clause}) "
+                "ORDER BY e.dst_source ASC, e.dst_id ASC, e.method ASC",
+                [source, identifier, *params, *key_params],
+            ).fetchall()
+            incoming = connection.execute(
+                "SELECT e.src_source, e.src_id, e.dst_source, e.dst_id, "
+                "e.method, e.score, e.evidence, i.title AS item_title, i.path AS item_path "
+                "FROM related_edges e "
+                "LEFT JOIN related_items i ON i.source=e.src_source AND i.id=e.src_id "
+                "WHERE e.dst_source=? AND e.dst_id=?" + where + f" AND ({src_clause}) "
+                "ORDER BY e.src_source ASC, e.src_id ASC, e.method ASC",
+                [source, identifier, *params, *key_params],
+            ).fetchall()
+
+            merged: dict[tuple[str, str], dict[str, Any]] = {}
+            for erow, direction in [
+                *((r, "outgoing") for r in outgoing),
+                *((r, "incoming") for r in incoming),
+            ]:
+                if not isinstance(erow["item_title"], str | None) or not isinstance(
+                    erow["item_path"], str | None
+                ):
+                    raise RelatedProjectionError
+                other_src = erow["dst_source"] if direction == "outgoing" else erow["src_source"]
+                other_id = erow["dst_id"] if direction == "outgoing" else erow["src_id"]
+                method_val = erow["method"]
+                raw_score = erow["score"]
+                raw_evidence = erow["evidence"]
+                if (
+                    not isinstance(other_src, str)
+                    or not isinstance(other_id, str)
+                    or not isinstance(method_val, str)
+                    or isinstance(raw_score, bool)
+                    or not isinstance(raw_score, int | float)
+                    or not math.isfinite(float(raw_score))
+                    or not isinstance(raw_evidence, str)
+                ):
+                    raise RelatedProjectionError
+                parsed_ev = json.loads(raw_evidence, parse_constant=_reject_nonfinite_json_constant)
+                if not isinstance(parsed_ev, dict):
+                    raise RelatedProjectionError
+                _validate_finite_json(parsed_ev)
+
+                key = (other_src, other_id)
+                item = merged.get(key)
+                if item is None:
+                    item = {
+                        "source": other_src,
+                        "id": other_id,
+                        "methods": [],
+                        "score": 0.0,
+                        "evidence": [],
+                    }
+                    merged[key] = item
+                item["score"] = max(float(item["score"]), float(raw_score))
+                if method_val not in item["methods"]:
+                    item["methods"].append(method_val)
+                item["evidence"].append({"direction": direction, "method": method_val, **parsed_ev})
+            return [merged[key] for key in batch_keys if key in merged]
+
+        if validate_first_batch:
+            if ranked_keys:
+                _fetch_and_validate_batch(ranked_keys[:step])
+            return
+
+        for start in range(0, len(ranked_keys), step):
+            batch = _fetch_and_validate_batch(ranked_keys[start : start + step])
+            if batch:
+                yield batch
+    except EmbedderMismatchError:
+        raise
+    except RelatedProjectionError:
+        raise
+    except (
+        sqlite3.Error,
+        OSError,
+        json.JSONDecodeError,
+        TypeError,
+        ValueError,
+        RecursionError,  # evidence JSON nested too deeply to decode
+    ) as exc:
+        raise RelatedProjectionError from exc
+    finally:
+        if connection is not None:
+            connection.close()

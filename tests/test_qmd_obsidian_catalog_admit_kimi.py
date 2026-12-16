@@ -204,16 +204,21 @@ def _write_qmd_vault(root: Path) -> tuple[Path, Path]:
     memories.mkdir(parents=True)
     (vault / "vault.yaml").write_text("{}\n", encoding="utf-8")
     items = []
-    specs = (("public", "none"), ("private", "local-private"), ("unknown", "secret"))
-    for memory_id, privacy in specs:
+    specs = (
+        ("public", "public", "none"),
+        ("private", "local-private", "local-private"),
+        ("unknown", "secret", "secret"),
+    )
+    for memory_id, file_privacy, meta_privacy in specs:
         rel = f"synthetic/{memory_id}.md"
         (memories / f"{memory_id}.md").write_text(
             f"---\nid: {memory_id}\ntitle: {memory_id}\n"
             "created_at: '2026-11-23T12:00:00Z'\nupdated_at: '2026-11-23T12:00:00Z'\n"
+            f"privacy: {file_privacy}\n"
             f"tags: ['fleet_path:{rel}']\n---\n\n{memory_id} body\n",
             encoding="utf-8",
         )
-        items.append({"path": rel, "lifecycle": "active", "privacy": privacy})
+        items.append({"path": rel, "lifecycle": "active", "privacy": meta_privacy})
     meta = root / "meta.json"
     meta.write_text(
         json.dumps({"generated_at": NOW.isoformat(), "items": items}), encoding="utf-8"
@@ -226,8 +231,8 @@ def test_qmd_export_counts_with_switch_off_and_on(
 ) -> None:
     vault, meta = _write_qmd_vault(tmp_path)
     disabled = qmd.export_projection(vault, tmp_path / "off", lifecycle_source=meta, now=NOW)
-    assert disabled["counts"]["projected"] == 3
-    assert "privacy" not in disabled["counts"]["skipped"]
+    assert disabled["counts"]["projected"] == 2
+    assert disabled["counts"]["skipped"]["privacy"] == 1
 
     monkeypatch.setenv("MEMFW_CATALOG_ADMIT_QMD", "1")
     enabled = qmd.export_projection(vault, tmp_path / "on", lifecycle_source=meta, now=NOW)
@@ -273,7 +278,7 @@ def test_qmd_export_previous_manifest_respects_admission_mode(
         now=NOW,
     )
     assert disabled_again["status"] == "exported"
-    assert disabled_again["counts"]["projected"] == 3
+    assert disabled_again["counts"]["projected"] == 2
 
 
 def _write_obsidian_vault(root: Path) -> Path:

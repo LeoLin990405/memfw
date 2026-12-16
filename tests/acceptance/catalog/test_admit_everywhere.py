@@ -1452,11 +1452,29 @@ def _residue(app: Any, runner: Any, memory_id: str, vault: Path, *extra: str) ->
     return result
 
 
-def test_forget_residue_reports_the_documented_exit_codes(tmp_path) -> None:
+def test_forget_residue_reports_the_documented_exit_codes(tmp_path, monkeypatch) -> None:
     """docs/v1-integration.md :513-527: 0 clean, 1 residue, 2 usage error, 3 live.
 
     Measured on ``main@2eae7a8a``.
+
+    HOME is isolated (0.8.3-a card ``agy-g3f``, question QT1): residue of an
+    absent id also scans the other vault keys under ``~/.local/share/memfw``
+    (``edges`` since ``fix-delete-cascade-followups``), so files an earlier
+    run left in the process HOME used to turn "clean" into residue for this
+    in-process call.  Measured: those stores follow ``$HOME``, not
+    ``XDG_*``; the XDG directories are pinned under the same HOME anyway.
     """
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for name, sub in (
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_CACHE_HOME", ".cache"),
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_STATE_HOME", ".local/state"),
+    ):
+        monkeypatch.setenv(name, str(home / sub))
+    monkeypatch.delenv("MEMFW_CACHE_DIR", raising=False)
     app, runner = _app_and_runner()
     vault = _synthetic_vault(tmp_path)
 
@@ -1493,7 +1511,7 @@ def test_forget_residue_reports_the_documented_exit_codes(tmp_path) -> None:
     assert residue.exit_code == 1
 
 
-def test_forget_residue_covers_the_new_projections(tmp_path) -> None:
+def test_forget_residue_covers_the_new_projections(tmp_path, monkeypatch) -> None:
     """The residue check now covers the catalogue, bm25s and the candidates.
 
     This test used to be the current-state tripwire
@@ -1522,7 +1540,38 @@ def test_forget_residue_covers_the_new_projections(tmp_path) -> None:
 
     Qdrant, QMD, entities and the three new explicit stores (summaries,
     handoff, okf_export) stay explicit-only and must still be absent.
+
+    ``fix-delete-cascade-followups`` (0.8.3-a, card ``agy-g3f``, its question
+    Q4) adds one more default store.  Its ``forget-residue`` spec delta,
+    Requirement "residue 检查 typed-edge 投影", requires that with the switch on
+    ``memfw forget residue <id>`` also checks the typed-edge projection as
+    store ``edges``, and that when the projection does not exist the report
+    keeps exactly one ``edges`` check with ``present: false`` (Scenario
+    "从未建过投影": that check is not residue).  This vault never ran
+    ``memfw graph rebuild``, so the default set is now the eight stores above
+    plus ``edges``, and ``edges`` must be that single placeholder.  The spec
+    gives the ``edges`` check no ``origin`` of its own (the ``fix-delete-
+    derived-cascade`` delta only puts ``flag``/``default``/``registered`` on
+    related, catalog and bm25s); with no path argument and no other vault key
+    the only origin it could truthfully carry is ``default``, so an ``origin``
+    is allowed to be absent or ``default`` and nothing else.
+
+    HOME is isolated (question QT1): with no other vault key in it, the
+    ``edges`` check is the single placeholder no matter what an earlier run
+    left in the process HOME.  Measured: the per-user stores follow
+    ``$HOME``, not ``XDG_*``; the XDG directories are pinned under it anyway.
     """
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for name, sub in (
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_CACHE_HOME", ".cache"),
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_STATE_HOME", ".local/state"),
+    ):
+        monkeypatch.setenv(name, str(home / sub))
+    monkeypatch.delenv("MEMFW_CACHE_DIR", raising=False)
     app, runner = _app_and_runner()
     vault = _synthetic_vault(tmp_path)
 
@@ -1540,6 +1589,7 @@ def test_forget_residue_covers_the_new_projections(tmp_path) -> None:
         "catalog",
         "bm25s",
         "candidates",
+        "edges",
         "vault",
     }, f"forget residue 的默认检查集合已变：{sorted(stores)}"
 
@@ -1566,6 +1616,20 @@ def test_forget_residue_covers_the_new_projections(tmp_path) -> None:
         f"candidates 应当恰好一项检查，实际 {len(candidate_entries)} 项：{candidate_entries}"
     )
     assert candidate_entries[0]["residue"] is False
+
+    edge_entries = grouped.get("edges", [])
+    assert len(edge_entries) == 1, (
+        f"从未 graph rebuild 时 edges 应恰好一项占位，实际 {len(edge_entries)} 项：{edge_entries}"
+    )
+    edge_check = edge_entries[0]
+    assert edge_check["present"] is False, (
+        f"这个合成 vault 从未建过 typed-edge 投影，edges 检查应为 present: false：{edge_check}"
+    )
+    assert edge_check["residue"] is False, f"edges 占位不应算残留：{edge_check}"
+    assert edge_check.get("origin", "default") == "default", (
+        f"不带任何路径参数时 edges 的 origin 只能缺省或为 default：{edge_check}"
+    )
+    assert "edges" not in report["residue"], f"residue 列表不应含 edges：{report['residue']}"
     assert report["clean"] is True
 
     for expected in ("qdrant", "qmd", "entities", "summaries", "handoff", "okf_export"):

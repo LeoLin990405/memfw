@@ -144,7 +144,19 @@ from these keys.
   deadline wins. `max_inflight` limits actual workers across overlapping
   requests, including the Fleet notes source. Shadow has its own total budget.
   A shadow job for a busy runtime is skipped. A worker that cannot be
-  interrupted holds its slot until it exits.
+  interrupted holds its slot until it exits; for Fleet `memory_labels` and
+  `memory_metadata` (when its deadline is enabled), a timed-out call waits up
+  to a `0.1` second grace period (never past `total_timeout_seconds + 0.1`
+  seconds) for the worker to release its slot and discards any late result.
+  Under heavy load, a worker that exceeds the `0.1` second grace still holds
+  its slot until it returns.
+  `runtime.recall.memory_metadata_deadline` is a default-on repair exception
+  controlling whether the Fleet `memory_metadata` staleness scan stops at the
+  same cutoff and uses that `0.1` second grace wait. Only YAML boolean `false`
+  turns it off (`no` and `off` also parse as boolean `false` under YAML 1.1;
+  quoted `"false"`, `0`, `null`, missing, `true`, or any non-boolean keeps it
+  on without `config_error`). It is read per request without restarting the
+  server and is not shown in `memory_status`.
 - With Fleet compatibility enabled, `mcp.notes_gateway` takes
   `factory: module:callable`, `options`, and optional `timeout_seconds`
   above zero and at most 300 seconds. Omit the timeout to use its default.
@@ -166,7 +178,13 @@ from these keys.
   filter labels the row already had. A question counts only when Fleet could
   return it as a row itself (tenant, source, clearance, lifecycle, and not
   archived as cold or a stub); `since` does not hide it. Fleet is stricter than
-  native `labels: true` about archived questions and `sensitivity`.
+  native `labels: true` for questions with YAML anchors or aliases, files over
+  2 MB (`2,097,152` bytes, skipped before reading without `degraded`), flow-map
+  frontmatter (`{...}`), YAML directives rejected by Fleet row admission (such
+  as `%TAG` files whose resolved form Fleet rejects; files containing `%TAG`
+  still bypass the byte prefilter for full parsing), pending transactions
+  (Fleet fails as `source_error:memory_labels`, while native skips the file),
+  archived questions, and `sensitivity`.
   Leaving the key out, `false`, or any value that is not a boolean gives the
   0.8.1 reply. The string `"true"` (quoted) is not a boolean, so it also leaves
   labels off. The YAML loader follows YAML 1.1, so bare `yes`, `on`, `no` and
@@ -176,15 +194,19 @@ from these keys.
   is read on each request. The label lookup has its own 1.5 second budget,
   shortened by the memory deadline when one is configured and by
   `runtime.recall.source_timeouts.memory_labels` when that is earlier. The
-  wait and the lookup worker use the same cutoff, so the worker stops and
-  frees its slot when the request stops waiting. A
+  wait and the lookup worker use the same cutoff; the worker checks the
+  cutoff before each file and after each full parse, and on timeout the caller
+  waits up to a `0.1` second grace period (capped at `total_timeout_seconds +
+  0.1` seconds) for the worker to release its slot and discards any late
+  result. A
   lookup that fails, times out or finds no free worker keeps the rows
   unlabelled and reports `memory_labels` in `sources`, `degraded` and
   `retrieval_health` (`source_error:`, `source_timeout:` or
   `source_busy:memory_labels`), which also makes `retrieval_health.mode`
   `degraded`. A file that cannot be read because another process is in the
   middle of a write (a pending transaction) fails the lookup as
-  `source_error:memory_labels` rather than dropping only its labels; native
+  `source_error:memory_labels` (detected by failure type rather than re-checking
+  afterwards) rather than dropping only its labels; native
   `memory_search` with `labels: true` still skips such a file. A file that
   does not parse is skipped in both.
 - Check new gateway wiring with `tools/list`, `notes_search`, `notes_explore`

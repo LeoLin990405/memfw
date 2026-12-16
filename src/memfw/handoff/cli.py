@@ -29,8 +29,17 @@ from memfw.conversations.policy import SharePolicy
 from memfw.conversations.service import read_config
 from memfw.conversations.store import ConversationError, check_id, check_private_location
 from memfw.core.errors import MemfwError
+from memfw.ports.privacy import ConfigFlagError
 
 from .ledger import Ledger, handoff_dir
+from .lineage import (
+    annotate_pack,
+    finish_rendered,
+    lineage_enabled,
+    reserving_measure,
+    scrub_plan,
+    turn_citation_text,
+)
 from .pack import (
     HandoffError,
     build_pack,
@@ -49,7 +58,7 @@ from .schema import (
     EXIT_USAGE,
     SCHEMA,
 )
-from .source import StoreUnavailable
+from .source import StoredSession, StoreUnavailable, load_session
 from .summarize import SummarizeError
 from .tools_map import canonical_agent
 
@@ -140,7 +149,19 @@ def run(
             raise HandoffError(EXIT_REFUSED, message=str(exc)) from exc
         ledger = Ledger(directory)
     render = render_json if fmt == "json" else render_markdown
-    measure = json_size if fmt == "json" else markdown_size
+    plain = json_size if fmt == "json" else markdown_size
+    enabled = lineage_enabled(vault)
+    citation_text: str | None = None
+    rewrite = None
+    withheld: list[str] = []
+    loaded: StoredSession | None = None
+    if enabled:
+        loaded = load_session(db, name, session)
+        if loaded is None:
+            raise HandoffError(EXIT_NOT_INDEXED)
+        citation_text = turn_citation_text(loaded)
+        rewrite, withheld = scrub_plan(citation_text, vault)
+    measure = reserving_measure(plain) if enabled and fmt == "json" else plain
     try:
         previous = ledger.previous(name, session) if ledger else []
         reservation = ledger.reserve(name, session, target, fmt) if ledger else None
@@ -163,8 +184,11 @@ def run(
             measure=measure,
             saved_as=reservation.path.name if reservation else None,
             loader=loader,
+            text_rewrite=rewrite,
+            loaded_session=loaded,
         )
-        body = render(pack)
+        pack = annotate_pack(pack, vault, citation_text=citation_text, measure=plain)
+        body = finish_rendered(pack, withheld, cap=max_bytes, measure=plain, render=render)
         if ledger is not None and reservation is not None:
             ledger.commit(name, session, reservation, body)
     except BaseException:
@@ -239,6 +263,9 @@ def handoff(
             store=store,
             save=not no_save,
         )
+    except ConfigFlagError:
+        typer.echo("error: config_error", err=True)
+        raise typer.Exit(2) from None
     except SummarizeError as exc:
         _fail(fmt, HandoffError(EXIT_USAGE, message=str(exc)))
     except StoreUnavailable as exc:

@@ -22,10 +22,14 @@ import yaml
 from memfw.core.catalog_admit import admit_document_for_clearance, catalog_normalize_privacy
 from memfw.core.epistemic import OPEN_QUESTION_TYPE
 from memfw.core.models import MemoryDocument
+from memfw.core.privacy_snapshot import privacy_inputs
 from memfw.core.repository import Repository
 from memfw.ports.privacy import (
+    LEGACY_PRIVACY_FALLBACK,
+    malformed_privacy,
     parse_clearance,
     sensitivity_key_levels,
+    unified_read_level,
 )
 
 from .profile import (
@@ -95,7 +99,13 @@ def _type(document: MemoryDocument) -> tuple[str, str | None]:
     return ("Memory", None)
 
 
-def _concept(document: MemoryDocument, generated_by: str) -> tuple[str, str, dict[str, Any]]:
+def _concept(
+    document: MemoryDocument,
+    generated_by: str,
+    *,
+    unified: bool = False,
+    legacy: str = LEGACY_PRIVACY_FALLBACK,
+) -> tuple[str, str, dict[str, Any]]:
     concept_type, tag_type = _type(document)
     concept_id = _slug_id(document.id)
     front: dict[str, Any] = {
@@ -140,8 +150,19 @@ def _concept(document: MemoryDocument, generated_by: str) -> tuple[str, str, dic
     if document.limitations:
         memfw["limitations"] = list(document.limitations)
     # Only when the memory sets it, so bundles of older memories are unchanged.
+    raw, present = privacy_inputs(document)
+    source = raw if present is not None else document.privacy
     if document.privacy is not None:
         memfw["privacy"] = document.privacy
+    # A present empty, whitespace, or non-string field is ``local-private`` when
+    # the switch is on, judged from the raw snapshot rather than ``str(value)``.
+    # An absent key stays omitted (null never reaches this branch). ``none`` and
+    # ``null`` stay catalogue spellings so the fold below can still tighten them.
+    # The switch off leaves the stringified field, the baseline bytes.
+    if unified and malformed_privacy(source, present=present):
+        memfw["privacy"] = unified_read_level(
+            source, (), present=present, legacy=legacy, unified=True
+        )
     # A hand-added top-level ``sensitivity`` key is not part of the bundle.
     # ``local-private`` or ``unknown`` travels as ``local-private``. ``shared``
     # (including a ``fleet`` field) must not travel as public or be omitted.
@@ -255,7 +276,8 @@ def _render_index(
         index_front["license"] = license.strip()
     header = (
         yaml.safe_dump(index_front, sort_keys=False, allow_unicode=True, width=100).strip()
-        if okf_version == OKF_V03_VERSION else f'okf_version: "{OKF_VERSION}"'
+        if okf_version == OKF_V03_VERSION
+        else f'okf_version: "{OKF_VERSION}"'
     )
     lines = [
         "---",
@@ -319,6 +341,7 @@ def export_okf(
         supported = sorted(SUPPORTED_OKF_VERSIONS)
         raise ValueError(f"unsupported okf_version {okf_version!r}; expected one of {supported}")
     repository = Repository(Path(root))
+    unified = repository.privacy_missing_unified()
     # Resolve first: ``Path(".").with_name`` raises, and the safety checks
     # below must compare real locations, not spellings or symlinks.
     output_path = Path(output).expanduser().resolve()
@@ -332,7 +355,12 @@ def export_okf(
         kept = [
             document
             for document in documents
-            if admit_document_for_clearance(document, cleared, legacy=legacy)
+            if admit_document_for_clearance(
+                document,
+                cleared,
+                legacy=legacy,
+                unified=unified,
+            )
         ]
         withheld = len(documents) - len(kept)
         documents = kept
@@ -486,11 +514,15 @@ def _write_bundle(
     license: str | None = None,
 ) -> tuple[list[dict[str, Any]], OkfValidation, WikilinkStats]:
     concepts: list[dict[str, Any]] = []
+    unified = repository.privacy_missing_unified()
+    legacy = repository.legacy_privacy_default()
     for document in documents:
         if okf_version == OKF_V03_VERSION:
             concept_id, concept_type, front = _concept_v03(document, generated_by)
         else:
-            concept_id, concept_type, front = _concept(document, generated_by)
+            concept_id, concept_type, front = _concept(
+                document, generated_by, unified=unified, legacy=legacy
+            )
         concepts.append(
             {
                 "concept_id": concept_id,
@@ -513,7 +545,10 @@ def _write_bundle(
                 title_to_files.setdefault(title_str, []).append(item["rel"])
         for item in concepts:
             item["body"], stats = convert_wikilinks(
-                item["body"], item["rel"], bundle_files, title_to_files=title_to_files,
+                item["body"],
+                item["rel"],
+                bundle_files,
+                title_to_files=title_to_files,
             )
             total_resolved += stats.resolved
             total_unresolved += stats.unresolved

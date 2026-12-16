@@ -328,10 +328,22 @@ def _detail_lines(step: VerifiedStep) -> list[str]:
     return lines
 
 
-def render_skill(candidate_id: str, draft: Draft, procedure: Procedure, confidence: float) -> str:
-    """SKILL.md: ``name`` / ``description`` frontmatter, then when-to-use and the procedure."""
+def render_skill(
+    candidate_id: str,
+    draft: Draft,
+    procedure: Procedure,
+    confidence: float,
+    *,
+    privacy: str | None = None,
+) -> str:
+    """SKILL.md: ``name`` / ``description`` frontmatter, then when-to-use and the procedure.
 
-    front = {"name": draft.name, "description": draft.description}
+    ``privacy`` is omitted when ``None``, so an existing draft stays byte-identical.
+    """
+
+    front: dict[str, Any] = {"name": draft.name, "description": draft.description}
+    if privacy is not None:
+        front["privacy"] = privacy
     dumped = yaml.safe_dump(front, allow_unicode=True, sort_keys=False, width=1000).rstrip()
     by_id = {step.key: step for step in procedure.steps}
     lines = ["# " + draft.name, "", "## When to use", "", draft.when_to_use, ""]
