@@ -18,9 +18,11 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import select
 import subprocess
 import sys
+import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -40,6 +42,92 @@ else:
     BIN = Path(sys.executable).with_name("memfw")
     _DEFAULT_MCP = Path(sys.executable).with_name("memfw-mcp")
 MCP_BIN = Path(os.environ.get("MEMFW_MCP_BIN", str(_DEFAULT_MCP)))
+
+#: The repository this suite lives in (tests/acceptance/risk_matrix/..).
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+#: Adapter CLIs the suite runs, by console-script name: the package directory
+#: under packages/adapters and the module whose main() the console script calls
+#: (the [project.scripts] entry of that package).
+#:
+#: CI installs only memfw itself (``pip install -e '.[dev]'`` plus the catalog
+#: packages), not packages/adapters/*, so the adapter console scripts are not in
+#: the venv there.  The adapter is still the code under test: without its
+#: console script, adapter_command() runs the same main() from the adapter's own
+#: source tree in a child interpreter (the venv's python, so it imports the
+#: memfw under test for its ports) -- still black box, a separate process whose
+#: output and files are all the suite reads -- and says so with an
+#: AdapterSourceFallbackWarning, or refuses under MEMFW_RISK_MATRIX_STRICT=1.
+#: Same rule as the delete_cascade suite (0.8.3 r3m).
+ADAPTER_SOURCES: dict[str, tuple[str, str]] = {
+    "memfw-adapter-bm25s": ("memfw-adapter-bm25s", "memfw_adapter_bm25s.cli"),
+}
+
+#: Set to 1 for a run that must measure the installed adapter console scripts
+#: (for example the local acceptance run, where the adapters are installed):
+#: a missing console script then fails the case instead of running the adapter
+#: from source.  Read in this process only; the CLIs never see it (sandbox_env
+#: drops every MEMFW_* variable).
+STRICT_ENV = "MEMFW_RISK_MATRIX_STRICT"
+
+
+class AdapterSourceFallbackWarning(UserWarning):
+    """An adapter CLI ran from its source tree instead of its console script."""
+
+
+def strict_mode() -> bool:
+    """True when MEMFW_RISK_MATRIX_STRICT=1."""
+    return os.environ.get(STRICT_ENV, "").strip() == "1"
+
+
+def _interpreter() -> str:
+    """The python of the environment under test (next to the console scripts)."""
+    candidate = BIN.parent / "python"
+    return str(candidate) if candidate.is_file() else sys.executable
+
+
+def adapter_command(name: str, env: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+    """argv prefix and environment that run the adapter CLI ``name``.
+
+    The installed console script (next to ``memfw``) wins, with ``env``
+    unchanged.  Without it, an adapter listed in ADAPTER_SOURCES runs from its
+    source tree: ``python -c`` calling the same main() the console script
+    calls, the source directory first on ``PYTHONPATH``, with an
+    AdapterSourceFallbackWarning that pytest lists in its warnings summary.
+    Under MEMFW_RISK_MATRIX_STRICT=1 that fallback is refused (AssertionError
+    naming the missing script).  Anything else missing is a plain failure,
+    never a skip.
+    """
+    binary = BIN.with_name(name)
+    if binary.is_file():
+        return [str(binary)], env
+    entry = ADAPTER_SOURCES.get(name)
+    source = REPO_ROOT / "packages" / "adapters" / entry[0] / "src" if entry else None
+    if entry is None or source is None or not source.is_dir():
+        raise AssertionError(
+            f"找不到 {name}（查找目录 {BIN.parent}；源码回退 {source}）。"
+            "设置 MEMFW_BIN 指向被测提交的 memfw，或在装有适配器的 venv 里运行 pytest。"
+        )
+    if strict_mode():
+        raise AssertionError(
+            f"{STRICT_ENV}=1 要求适配器入口脚本已安装：{BIN.parent} 里没有 {name}。"
+            f"严格模式不走源码回退（{source}）；"
+            f"装上这个适配器包，或不设 {STRICT_ENV} 改走源码回退。"
+        )
+    module = entry[1]
+    warnings.warn(
+        f"{name} 走源码回退：{BIN.parent} 里没有这个入口脚本，改用 {_interpreter()} -c 运行 "
+        f"{module} 的 main()（{source} 排在 PYTHONPATH 最前），这次测的不是安装好的入口脚本；"
+        f"设 {STRICT_ENV}=1 时这里会失败。",
+        AdapterSourceFallbackWarning,
+        stacklevel=2,
+    )
+    launched = dict(env)
+    inherited = env.get("PYTHONPATH")
+    launched["PYTHONPATH"] = str(source) + (os.pathsep + inherited if inherited else "")
+    launcher = f"import sys; from {module} import main; sys.exit(main())"
+    return [_interpreter(), "-c", launcher], launched
+
 
 #: The four read entries named by spec R1 (plus the two Fleet extras it also
 #: names).  ``memfw search`` / ``memfw recall --json`` are one-shot CLIs; the
@@ -62,15 +150,67 @@ SOURCE_TRUST_KEYS = ("source_trust", "untrusted", "untrusted_source", "source_un
 # ---------------------------------------------------------------------------
 
 
+#: Variables that change how typer/rich render (error panels, help, tracebacks),
+#: dropped so every CLI renders plain text into its pipes on any host.  The list
+#: is what the installed renderers read: typer 0.27.3 and 0.29.3
+#: (``rich_utils.py``: ``GITHUB_ACTIONS`` / ``FORCE_COLOR`` / ``PY_COLORS`` force
+#: terminal output, i.e. ANSI styles, ``_TYPER_FORCE_DISABLE_TERMINAL`` turns that
+#: off and ``TERMINAL_WIDTH`` beats ``COLUMNS``; ``core.py``: ``TYPER_USE_RICH``;
+#: ``main.py``: ``TYPER_STANDARD_TRACEBACK`` / ``_TYPER_STANDARD_TRACEBACK``) and
+#: rich 15.0.0 (``console.py``: ``FORCE_COLOR``, ``NO_COLOR``, ``TTY_COMPATIBLE``,
+#: ``TTY_INTERACTIVE``, ``TERM``, ``COLORTERM``, ``COLUMNS``, ``LINES``,
+#: ``JUPYTER_COLUMNS``, ``JUPYTER_LINES``).  ``CLICOLOR`` / ``CLICOLOR_FORCE``
+#: are read by neither and dropped anyway.  GitHub Actions exports
+#: ``GITHUB_ACTIONS=true``; with it a traceback is styled and the plain-text
+#: checks of :func:`plain` callers would read a split ``Traceback (most recent
+#: call last)``.
+RENDERING_VARS = (
+    "GITHUB_ACTIONS",
+    "FORCE_COLOR",
+    "PY_COLORS",
+    "_TYPER_FORCE_DISABLE_TERMINAL",
+    "TERMINAL_WIDTH",
+    "TYPER_USE_RICH",
+    "TYPER_STANDARD_TRACEBACK",
+    "_TYPER_STANDARD_TRACEBACK",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "TTY_COMPATIBLE",
+    "TTY_INTERACTIVE",
+    "NO_COLOR",
+    "TERM",
+    "COLORTERM",
+    "COLUMNS",
+    "LINES",
+    "JUPYTER_COLUMNS",
+    "JUPYTER_LINES",
+)
+
+#: ANSI escape sequences (CSI such as colours, and OSC such as hyperlinks).
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+
+
+def plain(text: str) -> str:
+    """``text`` without ANSI escape sequences, for substring checks on CLI text.
+
+    A style code inside a phrase would otherwise hide the phrase from the check
+    (``Traceback`` and ``(most recent call last)`` are styled separately).
+    """
+    return _ANSI.sub("", text)
+
+
 def sandbox_env(tmpdir: Path) -> dict[str, str]:
     """Process environment for every subprocess: throwaway HOME and cache.
 
     ``HOME`` points inside the test's tmp dir so nothing reads or writes the
     real ``~/.local/share/memfw``; ``MEMFW_CACHE_DIR`` is set the same way.
     Both are realpath'd: the memfw runtime refuses a cache-dir override that
-    traverses a symlink, and macOS ``/var/folders`` is one.
+    traverses a symlink, and macOS ``/var/folders`` is one.  RENDERING_VARS
+    are dropped.
     """
     env = os.environ.copy()
+    for key in RENDERING_VARS:
+        env.pop(key, None)
     for key in (
         "HTTP_PROXY",
         "HTTPS_PROXY",

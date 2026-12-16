@@ -334,10 +334,11 @@ def _ordinary_error(proc: subprocess.CompletedProcess[str]) -> str | None:
     counts as a refusal -- prose error messages mentioning ``delete`` or
     ``tombstone`` remain ordinary errors.
     """
-    text = re.sub(r"/\S+", "<path>", proc.stdout + proc.stderr)
+    text = re.sub(r"/\S+", "<path>", rs.plain(proc.stdout + proc.stderr))
     if "Traceback (most recent call last)" in text:
         return "crashed with a traceback"
-    if "Usage:" in proc.stderr or "No such option" in proc.stderr:
+    stderr = rs.plain(proc.stderr)
+    if "Usage:" in stderr or "No such option" in stderr:
         return "CLI usage error"
     if _SYSTEM_ERROR.search(text):
         return "I/O, system or resource error"
@@ -411,12 +412,18 @@ def test_delete_leaves_no_residue_in_main_index_and_history(tmp_path: Path) -> N
 
 
 def _bm25s_docs(root: Path, env: dict[str, str]) -> Path:
-    """Build the bm25s adapter index (public adapter CLI); return docs.json."""
+    """Build the bm25s adapter index (public adapter CLI); return docs.json.
+
+    The adapter's console script when it is installed, else its source tree
+    with a warning (refused under MEMFW_RISK_MATRIX_STRICT=1), see
+    ``risk_support.adapter_command``.
+    """
+    argv, launch_env = rs.adapter_command("memfw-adapter-bm25s", env)
     proc = subprocess.run(
-        [str(rs.BIN.with_name("memfw-adapter-bm25s")), "build", "--vault", str(root)],
+        [*argv, "build", "--vault", str(root)],
         text=True,
         capture_output=True,
-        env=env,
+        env=launch_env,
         timeout=240,
     )
     assert proc.returncode == 0, f"bm25s build failed: {proc.stdout[-800:]} {proc.stderr[-800:]}"
@@ -629,8 +636,9 @@ def _apply_refused(root: Path, env: dict[str, str], candidate: Path, scratch: Pa
     before = {p.relative_to(copy).as_posix() for p in (copy / "memories").rglob("*.md")}
     proc = rs.cli("candidate-apply", target, "--apply", "-r", copy, env=env, check=False)
     detail = f"rc={proc.returncode} stdout={proc.stdout[:300]!r} stderr={proc.stderr[:300]!r}"
-    assert "Traceback (most recent call last)" not in proc.stdout + proc.stderr, detail
-    assert "Usage:" not in proc.stderr and "No such option" not in proc.stderr, detail
+    stderr = rs.plain(proc.stderr)
+    assert "Traceback (most recent call last)" not in rs.plain(proc.stdout) + stderr, detail
+    assert "Usage:" not in stderr and "No such option" not in stderr, detail
     written = {p.relative_to(copy).as_posix() for p in (copy / "memories").rglob("*.md")} != before
     return proc.returncode != 0 and not written and _tombstone_refusal_json(proc)
 

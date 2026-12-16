@@ -11,12 +11,13 @@ from _support import (
     observe,
     related_cli,
     strict_json,
+    strip_ansi,
 )
 
 
 def _everything(outcome: object) -> str:
     if isinstance(outcome, CliRun):
-        return outcome.stdout + outcome.stderr
+        return strip_ansi(outcome.stdout + outcome.stderr)
     return outcome.raw + "\n" + outcome.text  # type: ignore[attr-defined]
 
 

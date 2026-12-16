@@ -117,6 +117,59 @@ _SCRUBBED = (
     "MEMFW_SUITE_TARGET",
 )
 
+#: Variables that change how typer/rich render (help panels, error panels,
+#: tracebacks), dropped from every child environment before ``extra`` is applied,
+#: so the CLI renders as when the goldens were recorded: plain text, because its
+#: stdout/stderr are pipes, not a terminal.  The list is what the installed
+#: renderers read: typer 0.27.3 and 0.29.3 (``rich_utils.py``: ``GITHUB_ACTIONS``
+#: / ``FORCE_COLOR`` / ``PY_COLORS`` force terminal output, i.e. ANSI styles,
+#: ``_TYPER_FORCE_DISABLE_TERMINAL`` turns that off and ``TERMINAL_WIDTH`` beats
+#: ``COLUMNS``; ``core.py``: ``TYPER_USE_RICH``; ``main.py``:
+#: ``TYPER_STANDARD_TRACEBACK`` / ``_TYPER_STANDARD_TRACEBACK``) and rich 15.0.0
+#: (``console.py``: ``FORCE_COLOR``, ``NO_COLOR``, ``TTY_COMPATIBLE``,
+#: ``TTY_INTERACTIVE``, ``TERM``, ``COLORTERM``, ``COLUMNS``, ``LINES``,
+#: ``JUPYTER_COLUMNS``, ``JUPYTER_LINES``).  ``CLICOLOR`` / ``CLICOLOR_FORCE`` are
+#: read by neither and dropped anyway.  GitHub Actions exports
+#: ``GITHUB_ACTIONS=true``: before it was dropped, ``candidate-apply --help`` came
+#: out styled on CI and the ``--override-tombstone`` check missed the option.  A
+#: caller that needs one of them (``collect_help`` pins ``COLUMNS``/``TERM``)
+#: passes it in ``extra``.
+RENDERING_VARS = (
+    "GITHUB_ACTIONS",
+    "FORCE_COLOR",
+    "PY_COLORS",
+    "_TYPER_FORCE_DISABLE_TERMINAL",
+    "TERMINAL_WIDTH",
+    "TYPER_USE_RICH",
+    "TYPER_STANDARD_TRACEBACK",
+    "_TYPER_STANDARD_TRACEBACK",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "TTY_COMPATIBLE",
+    "TTY_INTERACTIVE",
+    "NO_COLOR",
+    "TERM",
+    "COLORTERM",
+    "COLUMNS",
+    "LINES",
+    "JUPYTER_COLUMNS",
+    "JUPYTER_LINES",
+)
+
+#: ANSI escape sequences (CSI such as colours, and OSC such as hyperlinks).
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+
+
+def strip_ansi(text: str) -> str:
+    """``text`` without ANSI escape sequences, for substring checks only.
+
+    Golden comparisons use the captured text as is; a substring check on
+    rendered text (help, stderr) runs on the stripped text, because a style code
+    inside a word would otherwise hide the word from the check.
+    """
+    return _ANSI.sub("", text)
+
+
 #: One isolated HOME for the whole pytest session.  Created at import time so a
 #: test that forgets to pass ``home=`` still cannot touch the real per-user
 #: directories (rev45 lesson: an unisolated probe wrote into ~/.local/share/memfw).
@@ -130,6 +183,7 @@ def base_env(
 ) -> dict[str, str]:
     """A scrubbed environment with an isolated HOME and no proxy variables.
 
+    Every RENDERING_VARS variable is dropped before ``extra`` is applied.
     ``drop`` removes inherited variables *after* ``extra`` was applied.  It
     exists for the rare command whose output must not depend on a
     terminal-shaping variable the caller happens to export: an inherited
@@ -137,7 +191,7 @@ def base_env(
     the width of a ``--help`` panel and therefore its words.
     """
     env = os.environ.copy()
-    for key in _SCRUBBED:
+    for key in (*_SCRUBBED, *RENDERING_VARS):
         env.pop(key, None)
     env["HOME"] = str(HOME)
     env["XDG_DATA_HOME"] = str(HOME / ".local" / "share")

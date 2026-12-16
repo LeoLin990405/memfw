@@ -672,7 +672,7 @@ def test_candidate_apply_override_tombstone_stores_and_logs(tmp_path: Path) -> N
         + NL
         + help_proc.stderr
     )
-    options = " ".join(help_proc.stdout.split())
+    options = " ".join(pl_support.strip_ansi(help_proc.stdout).split())
     assert OVERRIDE_FLAG in options, (
         "the confirmation parameter "
         + OVERRIDE_FLAG

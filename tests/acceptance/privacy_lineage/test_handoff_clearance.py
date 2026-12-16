@@ -313,7 +313,7 @@ def _pack(
     payload: Any = None
     if proc.returncode == 0 and proc.stdout.strip() and fmt == "json":
         payload = json.loads(proc.stdout)
-    return proc.returncode, proc.stdout + proc.stderr, payload
+    return proc.returncode, S.strip_ansi(proc.stdout + proc.stderr), payload
 
 
 def _memories(payload: Any) -> list[dict[str, Any]]:
@@ -716,7 +716,7 @@ def _tail_pack(fixture: dict[str, Path], session: str, fmt: str) -> tuple[int, s
     payload: Any = None
     if proc.returncode == 0 and proc.stdout.strip() and fmt == "json":
         payload = json.loads(proc.stdout)
-    return proc.returncode, proc.stdout + proc.stderr, payload
+    return proc.returncode, S.strip_ansi(proc.stdout + proc.stderr), payload
 
 
 def _private_fragments(text: str) -> list[str]:

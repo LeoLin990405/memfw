@@ -351,7 +351,7 @@ def test_resolve_labels_only_output_carries_no_body(vp: SimpleNamespace) -> None
     )
     for group, group_ids in (("missing/null", ABSENT_IDS), ("malformed", MALFORMED_IDS)):
         for mid in group_ids:
-            assert body_marker(mid) not in proc.stdout + proc.stderr, (
+            assert body_marker(mid) not in P.strip_ansi(proc.stdout + proc.stderr), (
                 f"resolve must not emit the body of a {group} privacy value "
                 f"({mid}); stdout:\n{proc.stdout[-1500:]}"
             )
@@ -400,7 +400,7 @@ def test_catalog_build_output_carries_no_body(
             assert body_marker(mid) not in blob, (
                 f"the catalogue must not carry the body of a {group} privacy value ({mid})"
             )
-            assert body_marker(mid) not in proc.stdout + proc.stderr, (
+            assert body_marker(mid) not in P.strip_ansi(proc.stdout + proc.stderr), (
                 f"memfw catalog build must not print the body of a {group} "
                 f"privacy value ({mid}); stdout:\n{proc.stdout[-1500:]}"
             )

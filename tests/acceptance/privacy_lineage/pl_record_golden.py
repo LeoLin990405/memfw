@@ -18,6 +18,16 @@ use.  The recorder refuses to run anywhere else.
 r8 T also changed the file format: the golden is one JSON document inside a raw
 string, so the generated file is already ``ruff format`` clean and a re-record
 does not need a formatter pass.
+
+0.8.3 cifix (2026-12-16): ``meta.env`` records the recording environment
+(``pl_rollback_fixture.recording_environment``: platform, machine, SQLite
+version) and every database file of the content sections carries
+``sha256_unstamped``.  ``test_rollback_switches`` compares exactly where the run's
+environment is ``meta.env`` and portably elsewhere (see the fixture module).
+Both interpreters were re-recorded on ``v0.8.2`` for it (macOS arm64, SQLite
+3.53.1, py3.14.8 and py3.11.16): every value the tests compare byte for byte came
+out unchanged; the outputs that carry timing keys and the applied-candidate output
+differ only in those keys and in their timestamps/ids, as on every re-record.
 """
 
 from __future__ import annotations
@@ -67,6 +77,7 @@ def main() -> int:
         "meta": {
             "ref": ref,
             "python": sys.version.split()[0],
+            "env": F.recording_environment(),
             "recorded_with": "pl_record_golden.py",
         },
         "outputs": data["outputs"],

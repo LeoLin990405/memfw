@@ -12,6 +12,11 @@
 - 每个测试在 pytest 的 `tmp_path` 下自建世界：HOME（XDG 目录都在里面）、TMPDIR、vault、vault 外的
   `outside/`。子进程环境去掉全部 `MEMFW_*` 与代理变量，`NO_PROXY='*'`，`COLUMNS=80`，去掉强制着色
   的变量，stdio 用 UTF-8。数据全部是编造的（记忆 `m-del`、`m-keep`）。
+- 「强制着色的变量」按已装的 typer（0.27.3、0.29.3）与 rich（15.0.0）源码实际读取的列出，见
+  `delerr_support._TERMINAL_VARS`；其中包括 GitHub Actions 自带的 `GITHUB_ACTIONS`（typer 见到它就按终端
+  输出，带 ANSI 颜色码）。0.8.3 发布 PR 的 CI 上 S11 曾因此与金样不符；去掉后子进程回到录金样时的条件
+  （stderr 是管道、不是终端）。与金样比的仍是原始字节；只有子串检查（`assert_no_leak`：Traceback、
+  路径、条目名）先去掉 ANSI 转义序列再查，免得颜色码把要查的词拆开而漏检。
 - 夹具世界：`init` + `m-del` + `m-keep`，再用公开命令建好派生库（`memory-related-build`、
   `catalog build`、`index rebuild`、`corroboration rebuild`、`memfw-adapter-bm25s build`）。
 - 「快照」= vault 下全部条目（含隐藏文件、`.pending.json`）+ 沙箱 HOME 下全部条目（bm25s、

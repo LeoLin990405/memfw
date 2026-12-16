@@ -70,7 +70,14 @@ the run are compared too.  Rendered tracebacks are normalised as G6 audit M-9
 describes, extended to every frame (see spec gaps): install prefix → `<ROOT>`,
 `file.py:NNN in` and the source-gutter numbers → `<N>`, box padding before the
 right border dropped.  Subprocesses run with `COLUMNS=400` so no traceback line
-wraps whatever the install path length.
+wraps whatever the install path length, and without any variable that makes
+typer/rich render for a terminal (`_support.RENDERING_VARS`, taken from what
+typer 0.27.3/0.29.3 and rich 15.0.0 actually read; `GITHUB_ACTIONS` is one of
+them: on the 0.8.3 release PR's CI it styled the R8 tracebacks with ANSI codes,
+and the normalisation no longer lined the two installs up).  The byte
+comparison stays on the raw bytes; substring checks on stderr (`Traceback`,
+paths, `config_error`, `related_unavailable`) strip ANSI escape sequences
+first, so a style code inside a word cannot hide it from the check.
 
 **Derived-database exceptions** (`_tamper.py`, QUESTION 4 ruled): BLOB title,
 out-of-order evidence rows, evidence `[1,2]`, evidence `{"weight": NaN}`, score

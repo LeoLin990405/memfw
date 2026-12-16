@@ -13,9 +13,10 @@ Isolation rules every helper obeys:
   the targets of symlinks that point out of the vault;
 * every ``MEMFW_*`` variable and every proxy variable is dropped from the child
   environment, ``NO_PROXY='*'``;
-* the terminal shape is pinned (``COLUMNS=80``, colour-forcing variables
-  dropped, UTF-8 stdio), so a golden recorded on one machine compares byte for
-  byte on another;
+* the terminal shape is pinned (``COLUMNS=80``, every variable that makes
+  typer/rich render for a terminal dropped -- ``GITHUB_ACTIONS`` included --
+  UTF-8 stdio), so a golden recorded on one machine compares byte for byte on
+  another (a CI runner included);
 * all data is synthetic: the memories ``m-del`` and ``m-keep`` with invented
   titles and bodies, nothing read from a real vault.
 
@@ -136,7 +137,20 @@ CONCEPT_TEXT = (
 
 TIMEOUT = 300
 
-#: Variables that would change how the CLI renders errors.
+#: Variables that would change how the CLI renders errors, dropped from every
+#: child environment so it renders as when the goldens were recorded (stderr a
+#: pipe, no terminal).  The list is what the installed renderers read: typer
+#: 0.27.3 and 0.29.3 (``rich_utils.py``: ``GITHUB_ACTIONS`` / ``FORCE_COLOR`` /
+#: ``PY_COLORS`` force terminal output, i.e. ANSI styles, and
+#: ``_TYPER_FORCE_DISABLE_TERMINAL`` turns that off; ``TERMINAL_WIDTH`` is an
+#: explicit width that beats ``COLUMNS``; ``core.py``: ``TYPER_USE_RICH``;
+#: ``main.py``: ``TYPER_STANDARD_TRACEBACK`` / ``_TYPER_STANDARD_TRACEBACK``) and
+#: rich 15.0.0 (``console.py``: ``FORCE_COLOR``, ``NO_COLOR``,
+#: ``TTY_COMPATIBLE``, ``TTY_INTERACTIVE``, ``TERM``, ``COLORTERM``,
+#: ``COLUMNS``, ``LINES``, ``JUPYTER_COLUMNS``, ``JUPYTER_LINES``).
+#: ``CLICOLOR`` / ``CLICOLOR_FORCE`` are read by neither and dropped anyway.
+#: GitHub Actions exports ``GITHUB_ACTIONS=true``: before it was listed here,
+#: S11's error panel came out in colour on CI and missed its golden.
 _TERMINAL_VARS = (
     "COLUMNS",
     "LINES",
@@ -149,7 +163,30 @@ _TERMINAL_VARS = (
     "TTY_INTERACTIVE",
     "TERM",
     "COLORTERM",
+    "GITHUB_ACTIONS",
+    "TERMINAL_WIDTH",
+    "_TYPER_FORCE_DISABLE_TERMINAL",
+    "TYPER_USE_RICH",
+    "TYPER_STANDARD_TRACEBACK",
+    "_TYPER_STANDARD_TRACEBACK",
+    "JUPYTER_COLUMNS",
+    "JUPYTER_LINES",
 )
+
+#: ANSI escape sequences (CSI such as colours, and OSC such as hyperlinks).
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+
+
+def strip_ansi(text: str) -> str:
+    """``text`` without ANSI escape sequences, for substring checks only.
+
+    Byte comparisons with a golden use the raw bytes: a styled output there is
+    a difference.  A substring check (``"Traceback" not in ...``, a path that
+    must not leak) runs on the stripped text, because a style code inside a
+    word would otherwise hide the word from the check.
+    """
+
+    return _ANSI.sub("", text)
 
 
 # ---------------------------------------------------------------------------
@@ -496,11 +533,14 @@ def leak_needles(world: World) -> list[str]:
 
 
 def assert_no_leak(run: Run, world: World, names: tuple[str, ...] = ()) -> None:
-    """No traceback, no absolute path, none of the test's real paths, no entry name."""
+    """No traceback, no absolute path, none of the test's real paths, no entry name.
 
-    both = run.out + "\n" + run.err
+    Checked on the output with ANSI escape sequences removed (strip_ansi).
+    """
+
+    both = strip_ansi(run.out + "\n" + run.err)
     assert "Traceback" not in both, f"输出含 Traceback\n{run.describe()}"
-    assert not _ABS_PATH.search(run.err), f"stderr 含 / 开头的路径\n{run.describe()}"
+    assert not _ABS_PATH.search(strip_ansi(run.err)), f"stderr 含 / 开头的路径\n{run.describe()}"
     flat = _dewrap(both)
     for needle in leak_needles(world):
         assert _dewrap(needle) not in flat, f"输出含本测试的真实路径 {needle}\n{run.describe()}"

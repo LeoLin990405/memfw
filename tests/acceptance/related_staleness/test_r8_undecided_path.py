@@ -13,6 +13,7 @@ from _support import (
     db_state,
     parse_related,
     related_cli,
+    strip_ansi,
 )
 
 RELATED_CLEARANCE_OFF = "privacy:\n  related_clearance: false\n"
@@ -59,8 +60,9 @@ def test_r8_s2_damaged_database_fails_as_on_v081(scenes, refs) -> None:
             scene, "cli", [Request("m-pub")], reference, yaml=yaml, clearance=clearance
         )[0]
         assert outcome.returncode == 1, outcome.describe()
-        assert "Traceback" in outcome.stderr, outcome.describe()
-        assert "related_unavailable" not in outcome.stdout + outcome.stderr, outcome.describe()
+        assert "Traceback" in strip_ansi(outcome.stderr), outcome.describe()
+        visible = strip_ansi(outcome.stdout + outcome.stderr)
+        assert "related_unavailable" not in visible, outcome.describe()
 
 
 UNDECIDED = {

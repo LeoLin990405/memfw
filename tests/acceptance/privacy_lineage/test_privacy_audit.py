@@ -148,7 +148,7 @@ def _switch_off(vault: Path) -> None:
 
 def _looks_like_usage_error(proc: subprocess.CompletedProcess[str]) -> bool:
     """True for a usage error about options/arguments, False for 'No such command'."""
-    err = proc.stderr.lower()
+    err = pl_support.strip_ansi(proc.stderr).lower()
     if "no such command" in err:
         return False
     markers = (

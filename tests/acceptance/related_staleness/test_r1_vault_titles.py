@@ -16,6 +16,7 @@ from _support import (
     parse_related,
     related_cli,
     related_rows_any,
+    strip_ansi,
 )
 
 
@@ -23,7 +24,7 @@ def _visible_text(outcome: object) -> str:
     """Everything an entry printed: stdout+stderr, or the reply line and its text."""
 
     if isinstance(outcome, CliRun):
-        return outcome.stdout + outcome.stderr
+        return strip_ansi(outcome.stdout + outcome.stderr)
     return outcome.raw + "\n" + outcome.text  # type: ignore[attr-defined]
 
 

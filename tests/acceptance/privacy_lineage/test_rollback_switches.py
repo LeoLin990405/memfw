@@ -42,6 +42,19 @@ What is compared (ruling glm-5):
   sub-commands and arguments is compared, and no word the baseline documented
   may disappear; the MCP tool lists are unchanged.
 
+Exact or portable (0.8.3 cifix, 2026-12-16; details in ``pl_rollback_fixture``):
+the golden records the environment it was recorded in (platform, machine,
+SQLite version; the Python minor is its key).  On that environment the read
+outputs and the index files are compared exactly as described above.  On any
+other host (CI runs Linux) two host-dependent details cannot hold byte for
+byte, so those nodes compare portably instead, and say so with a
+``GoldenEnvironmentWarning``: an index file by its sha256 with the 4-byte SQLite
+library-version stamp zeroed (plus its size), and a read output byte for byte
+except the digits of its ``score`` values, which must agree to a relative 1e-12.
+Nothing is skipped.  ``MEMFW_PRIVACY_LINEAGE_STRICT=1`` refuses the portable
+comparison: every node then compares exactly, so a host that is not the
+recording one fails.
+
 r8 T (2026-12-15, card agy-sliceA-r8 「T 验收」T1): the golden is re-recorded on
 ``v0.8.2`` (``4438e615``) -- the r7 golden was recorded on ``afb90a55`` and its
 index bytes drifted with v0.8.2 itself (基线漂移, not a delivery defect).  The
@@ -61,6 +74,8 @@ from __future__ import annotations
 
 import json
 import sys
+import warnings
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -99,7 +114,51 @@ def golden() -> dict[str, Any]:
             f"the golden for {PY_KEY} predates the review round (missing {missing}); "
             "re-record it on the pinned baseline with pl_record_golden.py"
         )
+    if set(entry["meta"].get("env") or {}) != set(F.recording_environment()):
+        raise AssertionError(
+            f"the golden for {PY_KEY} does not record its environment (meta.env); "
+            "re-record it on the pinned baseline with pl_record_golden.py"
+        )
     return entry
+
+
+class GoldenEnvironmentWarning(UserWarning):
+    """The golden was recorded on another environment: portable comparison."""
+
+
+@dataclass(frozen=True)
+class Mode:
+    """How the host-dependent nodes compare: exactly, or portably (see module doc)."""
+
+    exact: bool
+    note: str
+
+
+@pytest.fixture(scope="module")
+def mode(golden: dict[str, Any]) -> Mode:
+    """Exact on the recorded environment or under MEMFW_PRIVACY_LINEAGE_STRICT=1,
+    portable (with a GoldenEnvironmentWarning) anywhere else."""
+    recorded = golden["meta"]["env"]
+    here = F.recording_environment()
+    where = f"golden recorded on {recorded}, this run on {here}"
+    if here == recorded:
+        return Mode(True, "exact comparison: this run is on the recorded environment")
+    if F.strict_mode():
+        return Mode(True, f"exact comparison forced by {F.STRICT_ENV}=1; {where}")
+    note = (
+        f"portable comparison ({where}): index files without the SQLite version stamp, "
+        f"score values to rel {F.SCORE_REL_TOL}; {F.STRICT_ENV}=1 makes these nodes exact"
+    )
+    warnings.warn(note, GoldenEnvironmentWarning, stacklevel=1)
+    return Mode(False, note)
+
+
+def _text_matches(got: str, want: str, mode: Mode) -> tuple[bool, str]:
+    """One read output against its golden, exactly or portably (``mode``)."""
+    if mode.exact:
+        return got == want, F.first_diff(got, want) + f"\n[{mode.note}]"
+    ok, detail = F.scores_match(got, want)
+    return ok, f"{detail}\n[{mode.note}]"
 
 
 @pytest.fixture(scope="module")
@@ -174,23 +233,25 @@ def test_rollback_golden_was_recorded_on_the_pinned_baseline(golden: dict[str, A
 
 @pytest.mark.parametrize("label", F.BYTE_STABLE_LABELS)
 def test_rollback_outputs_are_byte_identical_to_baseline(
-    current: dict[str, Any], golden: dict[str, Any], label: str
+    current: dict[str, Any], golden: dict[str, Any], mode: Mode, label: str
 ) -> None:
     """Requirement: 缺失与畸形隐私值统一判定
 
     Scenario: 关闭开关回到基线
 
     With ``privacy.missing_default_unified`` and ``write.tombstone_check`` both
-    false, this read entry prints exactly the bytes the baseline printed.
+    false, this read entry prints exactly the bytes the baseline printed
+    (portably on a host that is not the recording one: see the module doc).
     """
     got = current["outputs"][label]
     want = golden["outputs"][label]
-    assert got == want, f"{label} differs from the baseline golden\n{F.first_diff(got, want)}"
+    ok, detail = _text_matches(got, want, mode)
+    assert ok, f"{label} differs from the baseline golden\n{detail}"
 
 
 @pytest.mark.parametrize("label", F.TIMING_LABELS)
 def test_rollback_recall_outputs_match_baseline_excluding_timing(
-    current: dict[str, Any], golden: dict[str, Any], label: str
+    current: dict[str, Any], golden: dict[str, Any], mode: Mode, label: str
 ) -> None:
     """Requirement: 缺失与畸形隐私值统一判定
 
@@ -198,14 +259,13 @@ def test_rollback_recall_outputs_match_baseline_excluding_timing(
 
     This entry carries a timing field that differs between two runs of the
     baseline itself, so it is compared with only the volatile keys removed,
-    plus a shape check on exactly those subtrees.
+    plus a shape check on exactly those subtrees (the rest portably on a host
+    that is not the recording one: see the module doc).
     """
     got = current["outputs"][label]
     want = golden["outputs"][label]
-    assert F.canonical(got) == F.canonical(want), (
-        f"{label} differs from the baseline outside the volatile keys\n"
-        f"{F.first_diff(F.canonical(got), F.canonical(want))}"
-    )
+    ok, detail = _text_matches(F.canonical(got), F.canonical(want), mode)
+    assert ok, f"{label} differs from the baseline outside the volatile keys\n{detail}"
     assert F.volatile_shape(got) == F.volatile_shape(want), (
         f"{label} changed the shape of a volatile subtree\n"
         f"  got : {F.volatile_shape(got)}\n  want: {F.volatile_shape(want)}"
@@ -233,23 +293,31 @@ def test_rollback_tool_lists_are_unchanged(current: dict[str, Any], golden: dict
 
 
 def test_rollback_index_and_memory_files_are_byte_identical(
-    current: dict[str, Any], golden: dict[str, Any]
+    current: dict[str, Any], golden: dict[str, Any], mode: Mode
 ) -> None:
     """Requirement: 缺失与畸形隐私值统一判定
 
     Scenario: 关闭开关回到基线
 
     Index content and memory files are compared by sha256 before and after
-    the read entries run.
+    the read entries run.  On a host that is not the recording one an index
+    file is compared without the 4 bytes in which SQLite stamps its own
+    library version (``sha256_unstamped``, plus the size); memory files and
+    ``vault.yaml`` are compared by their full sha256 everywhere.
     """
     for phase in ("content_before", "content_after"):
-        got = current[phase]
-        want = golden[phase]
+        if mode.exact:
+            got = current[phase]
+            want = golden[phase]
+        else:
+            got = {rel: F.portable_content(entry) for rel, entry in current[phase].items()}
+            want = {rel: F.portable_content(entry) for rel, entry in golden[phase].items()}
         differing = sorted(rel for rel in set(got) | set(want) if got.get(rel) != want.get(rel))
         assert not differing, (
             f"{phase}: {differing} differ from the baseline\n"
             f"  got : {json.dumps({k: got.get(k) for k in differing}, sort_keys=True)}\n"
-            f"  want: {json.dumps({k: want.get(k) for k in differing}, sort_keys=True)}"
+            f"  want: {json.dumps({k: want.get(k) for k in differing}, sort_keys=True)}\n"
+            f"[{mode.note}]"
         )
 
 
@@ -579,7 +647,7 @@ def test_rollback_switch_config_is_accepted_by_the_ref(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("label", F.I3_LABELS)
 def test_rollback_null_privacy_spellings_read_as_on_the_baseline(
-    current: dict[str, Any], golden: dict[str, Any], label: str
+    current: dict[str, Any], golden: dict[str, Any], mode: Mode, label: str
 ) -> None:
     """Requirement: 开关关闭时 null 隐私值按基线处理（I3）
 
@@ -593,21 +661,21 @@ def test_rollback_null_privacy_spellings_read_as_on_the_baseline(
     ``memfw search``, ``memfw recall --json``, native MCP ``memory_search``
     (``fts`` and ``two_stage``) and ``memory_get``: the output is the v0.8.2
     one byte for byte (recall and two_stage with only the documented timing
-    keys removed, plus a shape check on exactly those subtrees).
+    keys removed, plus a shape check on exactly those subtrees; portably on a
+    host that is not the recording one, see the module doc).
     """
     got = current["i3"][label]
     want = golden["i3"][label]
     if F.i3_label_has_timing(label):
-        assert F.canonical(got) == F.canonical(want), (
-            f"{label} differs from the v0.8.2 golden outside the volatile keys\n"
-            f"{F.first_diff(F.canonical(got), F.canonical(want))}"
-        )
+        ok, detail = _text_matches(F.canonical(got), F.canonical(want), mode)
+        assert ok, f"{label} differs from the v0.8.2 golden outside the volatile keys\n{detail}"
         assert F.volatile_shape(got) == F.volatile_shape(want), (
             f"{label} changed the shape of a volatile subtree\n"
             f"  got : {F.volatile_shape(got)}\n  want: {F.volatile_shape(want)}"
         )
     else:
-        assert got == want, f"{label} differs from the v0.8.2 golden\n{F.first_diff(got, want)}"
+        ok, detail = _text_matches(got, want, mode)
+        assert ok, f"{label} differs from the v0.8.2 golden\n{detail}"
 
 
 @pytest.mark.parametrize("clr", ["lp", "full"])

@@ -20,6 +20,7 @@ from _support import (
     parse_related,
     related_cli,
     related_rows_any,
+    strip_ansi,
     under_test,
 )
 
@@ -126,7 +127,7 @@ def test_r7_s3_undecided_path_does_not_read_switch(scenes, refs) -> None:
     )
     assert isinstance(outcomes[0], CliRun)
     assert outcomes[0].returncode == 0, outcomes[0].describe()
-    assert "config_error" not in outcomes[0].stderr
+    assert "config_error" not in strip_ansi(outcomes[0].stderr)
 
 
 ON_SPELLINGS = {

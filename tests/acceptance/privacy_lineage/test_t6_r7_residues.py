@@ -294,7 +294,7 @@ def test_candidate_refusal_omits_the_title_of_a_deleted_suggested_memory(
     if mode == "apply":
         args.append("--apply")
     proc = P.run_cli(*args)
-    out = proc.stdout + proc.stderr
+    out = P.strip_ansi(proc.stdout + proc.stderr)
     assert proc.returncode != 0, f"candidate-apply was expected to refuse: rc=0\n{out[-1500:]}"
     assert t_live in out, (
         f"positive control: the live memory's suggestion title is not in the refusal, so the "

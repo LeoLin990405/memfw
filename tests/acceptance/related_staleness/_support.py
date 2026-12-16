@@ -117,17 +117,68 @@ def home() -> Path:
     return _HOME
 
 
+#: Variables that change how typer/rich render a traceback or an error panel,
+#: dropped from every child environment so both installs render plain text (the
+#: output is a pipe, not a terminal) at the pinned width.  The list is what the
+#: installed renderers read: typer 0.27.3 and 0.29.3 (``rich_utils.py``:
+#: ``GITHUB_ACTIONS`` / ``FORCE_COLOR`` / ``PY_COLORS`` force terminal output,
+#: i.e. ANSI styles, ``_TYPER_FORCE_DISABLE_TERMINAL`` turns that off and
+#: ``TERMINAL_WIDTH`` beats ``COLUMNS``; ``core.py``: ``TYPER_USE_RICH``;
+#: ``main.py``: ``TYPER_STANDARD_TRACEBACK`` / ``_TYPER_STANDARD_TRACEBACK``) and
+#: rich 15.0.0 (``console.py``: ``FORCE_COLOR``, ``NO_COLOR``,
+#: ``TTY_COMPATIBLE``, ``TTY_INTERACTIVE``, ``TERM``, ``COLORTERM``, ``LINES``,
+#: ``JUPYTER_COLUMNS``, ``JUPYTER_LINES``; ``COLUMNS`` is pinned instead).
+#: ``CLICOLOR_FORCE`` is read by neither and dropped anyway.  GitHub Actions
+#: exports ``GITHUB_ACTIONS=true``: before it was listed, the damaged-database
+#: tracebacks of R8 came out styled on CI, and the M-9 normalisation (which
+#: anchors on the plain ``│`` gutter) no longer lined the two installs up.
+RENDERING_VARS = (
+    "GITHUB_ACTIONS",
+    "FORCE_COLOR",
+    "PY_COLORS",
+    "_TYPER_FORCE_DISABLE_TERMINAL",
+    "TERMINAL_WIDTH",
+    "TYPER_USE_RICH",
+    "TYPER_STANDARD_TRACEBACK",
+    "_TYPER_STANDARD_TRACEBACK",
+    "CLICOLOR_FORCE",
+    "TTY_COMPATIBLE",
+    "TTY_INTERACTIVE",
+    "NO_COLOR",
+    "TERM",
+    "COLORTERM",
+    "LINES",
+    "JUPYTER_COLUMNS",
+    "JUPYTER_LINES",
+)
+
+#: ANSI escape sequences (CSI such as colours, and OSC such as hyperlinks).
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+
+
+def strip_ansi(text: str) -> str:
+    """``text`` without ANSI escape sequences, for substring checks only.
+
+    Byte comparisons (with the reference release) use the raw bytes; a
+    substring check runs on the stripped text, because a style code inside a
+    word would otherwise hide the word from the check.
+    """
+
+    return _ANSI.sub("", text)
+
+
 def clean_env(
     extra: dict[str, str] | None = None, *, pythonpath: str | None = None
 ) -> dict[str, str]:
-    """Environment with no memfw setting and no proxy, HOME under pytest's tmp."""
+    """Environment with no memfw setting and no proxy, HOME under pytest's tmp,
+    and none of the RENDERING_VARS (COLUMNS pinned instead)."""
 
     env = {
         key: value
         for key, value in os.environ.items()
         if not key.startswith("MEMFW_") and not key.upper().endswith("_PROXY")
     }
-    for key in ("FORCE_COLOR", "CLICOLOR_FORCE", "TTY_COMPATIBLE", "TTY_INTERACTIVE", "NO_COLOR"):
+    for key in RENDERING_VARS:
         env.pop(key, None)
     env["NO_PROXY"] = "*"
     env["no_proxy"] = "*"
@@ -395,8 +446,12 @@ def assert_cli_error(run: CliRun, message: str, *, paths: Sequence[object] = ())
 
 
 def assert_clean_text(text: str, *, paths: Sequence[object] = ()) -> None:
-    """No traceback, no SQLite error text and no fixture path in text."""
+    """No traceback, no SQLite error text and no fixture path in text.
 
+    Checked on the text with ANSI escape sequences removed (strip_ansi).
+    """
+
+    text = strip_ansi(text)
     assert "Traceback" not in text, f"traceback leaked: {text!r}"
     for needle in ("sqlite", "SQLite", "no such table", "database is locked", "not a database"):
         assert needle not in text, f"raw SQLite error text {needle!r} leaked: {text!r}"

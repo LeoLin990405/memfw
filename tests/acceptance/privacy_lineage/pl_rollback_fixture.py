@@ -23,6 +23,24 @@ command's stdout and exit code byte for byte, minus the documented timing keys
 index files by sha256; the event log only as the sequence of event kinds plus the
 key set of every ``details`` object.
 
+Recording environment (0.8.3 cifix, 2026-12-16): two parts of that surface depend
+on the host, not on the ref.  SQLite stamps its own library version into bytes
+96..99 of every database file it writes (``SQLITE_VERSION_NUMBER``, file format
+section 1.3), and FTS5's ``bm25()`` goes through the platform's ``log()``, so a
+``score`` can differ in its last bit or two between macOS and Linux.  On the 0.8.3
+release PR's CI (Linux x86_64, SQLite 3.46.1) and in a Linux aarch64 container
+(SQLite 3.45.1) the index file differed from the macOS golden (SQLite 3.53.1) in
+exactly those four bytes, and the scores by at most 2.5e-16 relative (1 ulp);
+nothing else differed.  The golden therefore records its environment
+(:func:`recording_environment`) and, per database file, a sha256 with those four
+bytes zeroed (``sha256_unstamped``).  Where the run's environment is the recorded
+one, everything is compared exactly as before; elsewhere the comparison is
+*portable*: database files by ``sha256_unstamped`` and size, and output text byte
+for byte except the digits of ``score`` values, which must agree to
+:data:`SCORE_REL_TOL` (:func:`scores_match`).  ``MEMFW_PRIVACY_LINEAGE_STRICT=1``
+refuses the portable comparison (exact comparison everywhere, so a host that is
+not the recording one fails).
+
 r8 T (2026-12-15, card agy-sliceA-r8 「T 验收」T1): the golden is re-recorded on
 ``v0.8.2`` (``4438e615``) instead of ``afb90a55``, and the minimal inputs gain the
 four samples the card adds to the rollback scenario:
@@ -51,7 +69,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
+import platform
 import re
+import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -157,6 +180,106 @@ I3_LABELS: tuple[str, ...] = tuple(
 def i3_label_has_timing(label: str) -> bool:
     """Whether an I3 label is compared with the volatile keys removed."""
     return label.endswith("_cli_recall") or label.endswith("_two_stage")
+
+
+#: Set to 1 to refuse the portable comparison: every golden comparison is then
+#: exact, as on the recording host, whatever the environment.
+STRICT_ENV = "MEMFW_PRIVACY_LINEAGE_STRICT"
+
+#: Relative tolerance of a ``score`` value in the portable comparison: the two
+#: values must agree in about their first 12 significant digits.  The observed
+#: host drift is at most 2.5e-16 relative (one ulp of ``log()`` inside FTS5's
+#: ``bm25()``; a handful of terms cannot accumulate more than ~1e-14), so 1e-12
+#: leaves two orders of magnitude of headroom, while any change of the scoring
+#: itself (another formula or parameter, one token more or less in a document,
+#: another term frequency) moves a score by far more than 1e-12 relative.  The
+#: ranking is not covered by the tolerance: ids and their order are part of the
+#: text that must match byte for byte.
+SCORE_REL_TOL = 1e-12
+
+#: A ``"score": <number>`` pair, also inside a JSON string (``\"score\": ...``).
+_SCORE = re.compile(r'(\\*"score\\*":\s*)(-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)')
+
+#: The magic string every SQLite database file starts with, and the header bytes in
+#: which SQLite records the version of the library that last wrote the file.
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+_SQLITE_VERSION_FIELD = (96, 100)
+
+
+def recording_environment() -> dict[str, str]:
+    """What the exact parts of the golden depend on besides the ref and Python.
+
+    ``platform`` and ``machine`` (the C library's ``log()`` behind the scores),
+    and the SQLite library version (the version stamp in every database file,
+    and FTS5 itself).  The Python minor is the key of the golden entry already.
+    The CLI under test is assumed to run on this interpreter's SQLite (the
+    console scripts live in the venv of the interpreter running pytest).
+    """
+    return {
+        "platform": sys.platform,
+        "machine": platform.machine(),
+        "sqlite": sqlite3.sqlite_version,
+    }
+
+
+def strict_mode() -> bool:
+    """True when MEMFW_PRIVACY_LINEAGE_STRICT=1."""
+    return os.environ.get(STRICT_ENV, "").strip() == "1"
+
+
+def sqlite_unstamped(data: bytes) -> bytes:
+    """A SQLite database file with its library-version stamp zeroed.
+
+    Bytes 96..99 hold ``SQLITE_VERSION_NUMBER`` of the library that last wrote
+    the file; every other byte (pages, change counter, schema cookie, the
+    ``version-valid-for`` number) is kept.  Anything that is not a SQLite file
+    is returned unchanged.
+    """
+    lo, hi = _SQLITE_VERSION_FIELD
+    if len(data) >= hi and data.startswith(_SQLITE_MAGIC):
+        return data[:lo] + bytes(hi - lo) + data[hi:]
+    return data
+
+
+def portable_content(entry: Any) -> Any:
+    """A :func:`content_hashes` entry without what the SQLite library stamps.
+
+    A database file keeps its ``sha256_unstamped`` and ``size``; any other entry
+    (memory files, ``vault.yaml``) is returned whole, so it is still compared by
+    its full sha256.
+    """
+    if isinstance(entry, dict) and "sha256_unstamped" in entry:
+        return {"sha256_unstamped": entry["sha256_unstamped"], "size": entry["size"]}
+    return entry
+
+
+def split_scores(text: str) -> tuple[str, list[float]]:
+    """``text`` with every ``score`` value replaced by ``<score>``, and the values."""
+    values: list[float] = []
+
+    def keep(match: re.Match[str]) -> str:
+        values.append(float(match.group(2)))
+        return match.group(1) + "<score>"
+
+    return _SCORE.sub(keep, text), values
+
+
+def scores_match(got: str, want: str) -> tuple[bool, str]:
+    """The portable comparison of one output text with its golden.
+
+    Byte for byte once every ``score`` value is replaced by a placeholder (so
+    keys, ids, their order, every other value and the number and position of
+    the scores all match exactly), and then each pair of scores within
+    :data:`SCORE_REL_TOL` (``math.isclose``, no absolute tolerance).
+    """
+    got_text, got_scores = split_scores(got)
+    want_text, want_scores = split_scores(want)
+    if got_text != want_text:
+        return False, "text outside the score values differs\n" + first_diff(got_text, want_text)
+    for index, (a, b) in enumerate(zip(got_scores, want_scores, strict=True)):
+        if not math.isclose(a, b, rel_tol=SCORE_REL_TOL, abs_tol=0.0):
+            return False, f"score #{index} differs beyond rel {SCORE_REL_TOL}: {a!r} != {b!r}"
+    return True, ""
 
 
 #: r8 (M3, M4): the candidate-apply outputs the rollback golden pins.
@@ -391,7 +514,11 @@ def volatile_shape(text: str) -> str:
 
 
 def content_hashes(vault: Path, *, include_config: bool = True) -> dict[str, Any]:
-    """sha256 + size of ``vault.yaml``, every memory file and every index file."""
+    """sha256 + size of ``vault.yaml``, every memory file and every index file.
+
+    An index file also carries ``sha256_unstamped``: the sha256 of its bytes with
+    the SQLite library-version stamp zeroed (:func:`sqlite_unstamped`).
+    """
     snapshot = S.vault_snapshot(vault)
     out: dict[str, Any] = {}
     for rel, data in sorted(snapshot.items()):
@@ -399,7 +526,13 @@ def content_hashes(vault: Path, *, include_config: bool = True) -> dict[str, Any
             if include_config:
                 out[rel] = {"sha256": S.sha256_bytes(data), "size": len(data)}
             continue
-        if rel.startswith("memories/") or rel.endswith(".sqlite3"):
+        if rel.endswith(".sqlite3"):
+            out[rel] = {
+                "sha256": S.sha256_bytes(data),
+                "sha256_unstamped": S.sha256_bytes(sqlite_unstamped(data)),
+                "size": len(data),
+            }
+        elif rel.startswith("memories/"):
             out[rel] = {"sha256": S.sha256_bytes(data), "size": len(data)}
     return out
 
@@ -450,7 +583,7 @@ def run_tombstone_scenario(root: Path) -> dict[str, Any]:
     S.rebuild_index(vault)
     search = S.run_cli("search", TOMB_TOKEN, "-r", vault, "-n", "50", "--json")
     ids = S.result_ids(S.cli_json(search)) if search.returncode == 0 else []
-    combined = readd.stdout + readd.stderr
+    combined = S.strip_ansi(readd.stdout + readd.stderr)
 
     # A candidate for the same body, staged while the switch is off: it must not
     # gain a ``tombstoned`` key.
@@ -497,7 +630,7 @@ def run_tombstone_scenario(root: Path) -> dict[str, Any]:
         applied = S.run_cli("candidate-apply", marked, "-r", vault, "--apply")
         marked_apply_rc = applied.returncode
         marked_apply_output = f"rc={applied.returncode}\n{applied.stdout}"
-        marked_marker_seen = "tombstoned" in (applied.stdout + applied.stderr)
+        marked_marker_seen = "tombstoned" in S.strip_ansi(applied.stdout + applied.stderr)
         if applied.returncode == 0 and applied.stdout.strip():
             try:
                 marked_apply_status = json.loads(applied.stdout).get("status")
