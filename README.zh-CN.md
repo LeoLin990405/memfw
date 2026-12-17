@@ -547,7 +547,7 @@ memfw 用小 PR 推进，每个 PR 只做一件事；截至 2026-11-20，已有 
 | 架构守卫 | 包的分层表、只减不增的导入白名单、替换演练、逐字节一致性测试工具 | [`tests/architecture/`](tests/architecture)、[`tests/harness/`](tests/harness)、`tests/test_architecture_layers.py`、`tests/test_swap_drills.py` |
 | 静态检查 | `ruff`；`src` 和带类型的包跑 `mypy` | CI 的 `checks` 任务 |
 | 独立 wheel | 每个包单独构建 wheel，在不含 memfw 源码的干净环境里安装并冒烟测试 | `standalone-wheels` 任务、[`tests/standalone/wheel_smoke.py`](tests/standalone/wheel_smoke.py) |
-| CI | 每个 PR、每次推到 main 或发布 tag、以及每晚，GitHub Actions 都会跑 `lint`、`checks` 和 `standalone-wheels`；每晚、手动和 tag 这几轮还会跑只记录、不判门的时延测量 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
+| CI | 每个 PR、每次推到 main 或发布 tag、以及每晚，GitHub Actions 都会跑 `lint`、8 个并行的 `pytest` 分片、`checks`（lint 和每个分片都通过、且各分片合起来恰好把整套测试跑了一遍才算通过）和 `standalone-wheels`；每晚、手动和 tag 这几轮还会跑只记录、不判门的时延测量 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
 
 **这个候选**（`b7f1ee5f`，`release/0.6.0-r3`）。pytest 串行，没有 xdist，清掉代理变量，`HOME` 隔离。Codex 第四轮 MERGE ＠ `b7f1ee5f`。细节见 [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md)。
 
