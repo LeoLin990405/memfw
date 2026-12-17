@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from functools import cache
 from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from . import cjk_joint_admission
 from .core.errors import SearchIndexUnavailableError
@@ -589,17 +589,21 @@ class MemoryHybridRetriever:
 
         if self.admit is not None and self.admit_key is None:
             return None
-        return (
-            type(self),
-            self._visible,
-            tenant,
-            source,
-            self.allowed_sources,
-            include_history,
-            None if as_of is None else as_of.isoformat(),
-            include_change_events,
-            only_change_events,
-            self.admit_key,
+        # A bound method hashes at runtime; mypy 2.5 no longer treats callables as Hashable.
+        return cast(
+            Hashable,
+            (
+                type(self),
+                self._visible,
+                tenant,
+                source,
+                self.allowed_sources,
+                include_history,
+                None if as_of is None else as_of.isoformat(),
+                include_change_events,
+                only_change_events,
+                self.admit_key,
+            ),
         )
 
     def _admitted(self, document: MemoryDocument) -> bool:

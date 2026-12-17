@@ -37,7 +37,8 @@ def _base_tool_schema(name: str) -> dict[str, Any]:
 
     for tool in TOOLS:
         if tool.get("name") == name:
-            return copy.deepcopy(tool["inputSchema"])
+            schema: dict[str, Any] = copy.deepcopy(tool["inputSchema"])
+            return schema
     raise KeyError(f"base MCP tool schema not found: {name}")
 
 
