@@ -10,7 +10,9 @@ run (or from a local full run) when the shards drift apart:
 
 The isolated nodes (scan-timing and record-only tests, see run-pytest.py) are
 recorded one by one under "nodes" and left out of their files' totals, because
-they never run with the rest of their file.
+they never run with the rest of their file. A node the reports do not time
+(the record-only one, after a pr-scope run) keeps its number from the existing
+file.
 """
 
 from __future__ import annotations
@@ -88,6 +90,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not data["files"]:
         print("no test files found in the reports", file=sys.stderr)
         return 1
+    # A pr-scope run never times the record-only nodes: keep their last numbers.
+    if args.output.is_file():
+        previous = json.loads(args.output.read_text(encoding="utf-8")).get("nodes", {})
+        kept = {node: seconds for node, seconds in previous.items() if node not in data["nodes"]}
+        data["nodes"] = dict(sorted({**kept, **data["nodes"]}.items()))
     args.output.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     print(
         f"wrote {len(data['files'])} files and {len(data['nodes'])} isolated nodes to {args.output}"

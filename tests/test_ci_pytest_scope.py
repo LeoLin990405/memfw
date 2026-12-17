@@ -562,3 +562,26 @@ def test_lint_runs_ruff_and_mypy_and_the_shards_do_not() -> None:
     # The same installs as the shards, so mypy sees the same packages.
     installs = [line for line in _run_lines(jobs["pytest"]) if line.startswith("pip install")]
     assert [line for line in lint_lines if line.startswith("pip install")] == installs
+
+
+def test_a_refresh_keeps_the_numbers_of_untimed_isolated_nodes(
+    runner: ModuleType, tmp_path: Path
+) -> None:
+    updater = _load("update-test-durations")
+    record = runner.RECORD_ONLY_NODES[0]
+    timing = runner.TIMING_NODES[0]
+    output = tmp_path / "durations.json"
+    output.write_text(
+        json.dumps({"files": {"gone.py": 9.0}, "nodes": {record: 900.0, timing: 9.0}})
+    )
+    timing_file, timing_name = timing.split("::")
+    root = ET.Element("testsuites")
+    suite = ET.SubElement(root, "testsuite")
+    ET.SubElement(suite, "testcase", file="tests/test_ci_pytest_scope.py", name="t", time="1.0")
+    ET.SubElement(suite, "testcase", file=timing_file, name=timing_name, time="2.0")
+    report = tmp_path / "junit.xml"
+    ET.ElementTree(root).write(report)
+    assert updater.main([str(report), "-o", str(output)]) == 0
+    data = json.loads(output.read_text())
+    assert data["files"] == {"tests/test_ci_pytest_scope.py": 1.0}  # gone.py is dropped
+    assert data["nodes"] == {record: 900.0, timing: 2.0}
