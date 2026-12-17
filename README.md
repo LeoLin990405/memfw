@@ -970,7 +970,7 @@ By convention, every change passes these gates before it is merged.
 | Architecture guards | the package layer map, the shrinking import allowlist, the swap drills and the byte-identical harness | [`tests/architecture/`](tests/architecture), [`tests/harness/`](tests/harness), `tests/test_architecture_layers.py`, `tests/test_swap_drills.py` |
 | Static checks | `ruff`, and `mypy` on `src` and the typed packages | the `checks` job in CI |
 | Standalone wheels | builds every package as its own wheel, then installs and smoke-tests them in a clean environment without the memfw source tree | the `standalone-wheels` job, [`tests/standalone/wheel_smoke.py`](tests/standalone/wheel_smoke.py) |
-| CI | GitHub Actions runs `lint`, six parallel `pytest` shards, `checks` (passes only when lint and every shard passed and the shards together ran the whole suite once) and `standalone-wheels` on every pull request, on each push to main or a release tag, and nightly; the nightly, manual and tag runs also take the record-only latency measurement | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
+| CI | GitHub Actions runs `lint`, eight parallel `pytest` shards, `checks` (passes only when lint and every shard passed and the shards together ran the whole suite once) and `standalone-wheels` on every pull request, on each push to main or a release tag, and nightly; the nightly, manual and tag runs also take the record-only latency measurement | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
 
 **This candidate** (`b7f1ee5f`, `release/0.6.0-r3`). Serial pytest, no xdist, proxy variables cleared, isolated `HOME`. Codex round 4: MERGE @ `b7f1ee5f`. Detail is in [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md).
 

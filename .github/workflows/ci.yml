@@ -20,7 +20,7 @@ concurrency:
 env:
   # How many pytest shards run in parallel; jobs.pytest.strategy.matrix.shard
   # lists 1..PYTEST_SHARDS (tests/test_ci_pytest_scope.py checks they agree).
-  PYTEST_SHARDS: 6
+  PYTEST_SHARDS: 8
 jobs:
   lint:
     # ruff and mypy, without waiting for pytest: a lint or type error shows
@@ -47,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
       # full: every test (nightly, manual runs, release tags).
       # pr: skips the record-only latency measurement (pull requests, pushes to main).
