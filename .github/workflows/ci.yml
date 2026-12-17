@@ -17,11 +17,14 @@ concurrency:
   # Every other run has a group of its own and is never cancelled.
   group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: true
+env:
+  # How many pytest shards run in parallel; jobs.pytest.strategy.matrix.shard
+  # lists 1..PYTEST_SHARDS (tests/test_ci_pytest_scope.py checks they agree).
+  PYTEST_SHARDS: 6
 jobs:
   lint:
-    # The same ruff and mypy commands as the end of `checks`, without waiting for
-    # pytest: a lint or type error shows here within minutes. `checks` still runs
-    # them, because `checks` is the status the main branch requires.
+    # ruff and mypy, without waiting for pytest: a lint or type error shows
+    # within minutes. `checks` requires this job to pass.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -34,8 +37,17 @@ jobs:
       - run: mypy src
       - run: mypy packages/memfw-pipeline/src
       - run: mypy packages/memfw-wiki-gate/src
-  checks:
+  pytest:
+    # The suite split by test file into PYTEST_SHARDS parts of similar duration
+    # (.github/test-durations.json), each on its own runner. Every shard
+    # collects the whole suite and computes the same split; shard 1 also runs
+    # the isolated timing and record-only tests. See .github/scripts/run-pytest.py.
+    name: pytest ${{ matrix.shard }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
     env:
       # full: every test (nightly, manual runs, release tags).
       # pr: skips the record-only latency measurement (pull requests, pushes to main).
@@ -54,19 +66,42 @@ jobs:
       - run: |
           memfw_bin="$(command -v memfw)"
           "$(dirname "$memfw_bin")/python" -I -c "import memfw_adapter_agent_native"
-      - run: python .github/scripts/run-pytest.py --scope "$PYTEST_SCOPE" --record-dir "$RUNNER_TEMP/latency-records"
-      - run: ruff check src/memfw tests packages/adapters packages/memfw-pipeline packages/memfw-wiki-gate
-      - run: mypy src
-      - run: mypy packages/memfw-pipeline/src
-      - run: mypy packages/memfw-wiki-gate/src
-      # The record-only latency measurement writes its numbers here (full scope).
+      - run: python .github/scripts/run-pytest.py --scope "$PYTEST_SCOPE" --shard "${{ matrix.shard }}/$PYTEST_SHARDS" --durations-file .github/test-durations.json --report-dir "$RUNNER_TEMP/pytest-report" --record-dir "$RUNNER_TEMP/latency-records"
+      # The shard's manifest and junit reports, for `checks` (and for refreshing
+      # the durations with .github/scripts/update-test-durations.py).
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ always() && env.PYTEST_SCOPE == 'full' }}
+        if: ${{ always() }}
+        with:
+          name: pytest-report-${{ matrix.shard }}
+          path: ${{ runner.temp }}/pytest-report/
+          if-no-files-found: error
+          retention-days: 14
+      # The record-only latency measurement writes its numbers here (full scope, shard 1).
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() && env.PYTEST_SCOPE == 'full' && matrix.shard == 1 }}
         with:
           name: latency-records
           path: ${{ runner.temp }}/latency-records/
           if-no-files-found: warn
           retention-days: 90
+  checks:
+    # The status the main branch requires. It always runs and passes only when
+    # lint and every pytest shard passed and the shards' manifests show the whole
+    # collected suite ran exactly once (.github/scripts/check-shards.py).
+    needs: [lint, pytest]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        # A missing report is reported by check-shards.py, by shard number.
+        continue-on-error: true
+        with:
+          pattern: pytest-report-*
+          path: ${{ runner.temp }}/pytest-reports
+      - run: python3 .github/scripts/check-shards.py --shards "$PYTEST_SHARDS" --reports "$RUNNER_TEMP/pytest-reports"
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
   standalone-wheels:
     # memfw-ports, memfw-recall, memfw-pipeline and the adapters build as wheels and pass the
     # contract kit in a fresh venv without memfw (docs/ports-and-recall.md

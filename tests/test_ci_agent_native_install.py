@@ -12,13 +12,18 @@ CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
 
 def _active_checks_lines(workflow: dict[str, Any]) -> list[tuple[int, int, str]]:
-    """Return uncommented ``run`` lines as ``(step_idx, line_idx, line)`` for ``checks``."""
+    """Return uncommented ``run`` lines as ``(step_idx, line_idx, line)`` for ``pytest``.
+
+    The pytest shards install and probe memfw; ``checks`` is the job that gathers
+    their results.
+    """
 
     jobs = workflow["jobs"]
     assert "checks" in jobs
+    assert "pytest" in jobs
     assert "standalone-wheels" in jobs
     active: list[tuple[int, int, str]] = []
-    for step_idx, step in enumerate(jobs["checks"]["steps"]):
+    for step_idx, step in enumerate(jobs["pytest"]["steps"]):
         if not isinstance(step, dict) or "run" not in step:
             continue
         cond = step.get("if")
@@ -34,7 +39,7 @@ def _active_checks_lines(workflow: dict[str, Any]) -> list[tuple[int, int, str]]
 
 
 def test_ci_checks_installs_and_probes_agent_native_before_pytest() -> None:
-    """Verify checks installs agent-native with --no-deps and probes import before pytest."""
+    """Verify each pytest shard installs agent-native with --no-deps and probes it first."""
 
     workflow = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
     assert isinstance(workflow, dict)
