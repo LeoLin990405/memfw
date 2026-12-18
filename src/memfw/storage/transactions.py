@@ -8,8 +8,10 @@ import json
 import logging
 import os
 import shutil
+import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
 from typing import Any, Concatenate, ParamSpec, TypeVar, cast
@@ -21,6 +23,33 @@ from ..core.ops_config import attachment_projection_cache_root
 from ..core.vault_yaml import MAX_VAULT_YAML_BYTES, VaultYamlReadError, read_vault_yaml_bytes
 
 _LOG = logging.getLogger(__name__)
+
+#: Absolute ``time.monotonic()`` instant after which acquiring the vault lock
+#: gives up with ``TimeoutError``. ``None`` (the default) keeps the historic
+#: unbounded wait that writers rely on. Recall sets it around its index
+#: preparation so a worker stuck behind an externally held ``.memfw.lock``
+#: ends at the caller's deadline and frees its ``max_inflight`` slot.
+_LOCK_DEADLINE: ContextVar[float | None] = ContextVar("memfw_vault_lock_deadline", default=None)
+
+
+@contextmanager
+def bounded_lock_wait(deadline: float | None) -> Iterator[None]:
+    """Bound every vault-lock acquisition in this context by ``deadline``.
+
+    ``deadline`` is an absolute ``time.monotonic()`` value; ``None`` or an
+    infinite value leaves the wait unbounded. A lock already held by this
+    thread is re-entered at once, so only a real wait can time out. The wait
+    raises ``TimeoutError`` and never reports success without the lock.
+    """
+
+    if deadline is None or deadline == float("inf"):
+        yield
+        return
+    token = _LOCK_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        _LOCK_DEADLINE.reset(token)
 
 
 class VaultUnreadableError(OSError):
@@ -139,7 +168,21 @@ class TransactionMixin:
     @contextmanager
     def _locked(self: RepositoryHost) -> Iterator[None]:
         self.root.mkdir(parents=True, exist_ok=True)
-        with self._thread_lock, self._file_lock:
+        deadline = _LOCK_DEADLINE.get()
+        if deadline is None:
+            with self._thread_lock, self._file_lock:
+                yield
+            return
+        with ExitStack() as stack:
+            if not self._thread_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                raise TimeoutError("vault lock wait exceeded its deadline")
+            stack.callback(self._thread_lock.release)
+            try:
+                # filelock.Timeout subclasses TimeoutError; timeout=0 tries once.
+                self._file_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+            except TimeoutError:
+                raise TimeoutError("vault lock wait exceeded its deadline") from None
+            stack.callback(self._file_lock.release)
             yield
 
     @staticmethod

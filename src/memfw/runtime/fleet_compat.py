@@ -103,6 +103,7 @@ from memfw.runtime.notes_gateway_loader import (
     NotesGatewayState,
     PendingGatewayCall,
 )
+from memfw.storage.transactions import bounded_lock_wait
 from memfw.runtime.recall_adapters import (
     FailedAdapter,
     LoadedAdapter,
@@ -5878,7 +5879,11 @@ class FleetCompatEngine:
             loaded, wiring_failed = self._load_lifecycle_strict(repository, wiring=recall_wiring)
             if time.monotonic() >= memory_deadline:
                 raise TimeoutError
-            self._runtime.ensure_index(repository)
+            # A rebuild waits for the vault lock. If another process holds it, this
+            # worker must end at the memory deadline, not sit on its slot until the
+            # holder lets go (that starved every later request with source_busy).
+            with bounded_lock_wait(memory_deadline):
+                self._runtime.ensure_index(repository)
             if time.monotonic() >= memory_deadline:
                 raise TimeoutError
             admission = _FleetSearchAdmission(
