@@ -207,7 +207,11 @@ def _request_payload(memory_text: str, evidence_text: str) -> dict[str, Any]:
 def _probability(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ShadowCallError("malformed_json")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        # An int too large for a float is not a probability.
+        raise ShadowCallError("non_finite_prob") from None
     if not math.isfinite(number) or number < 0.0 or number > 1.0:
         raise ShadowCallError("non_finite_prob")
     return number
@@ -240,11 +244,16 @@ def parse_choice(raw: bytes) -> tuple[str, dict[str, float]]:
     can abstain. Vendor ``confidence`` is ignored.
     """
 
+    if not isinstance(raw, (bytes, bytearray)):
+        raise ShadowCallError("malformed_json")
     try:
-        payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+        payload = json.loads(bytes(raw).decode("utf-8"), parse_constant=_reject_constant)
     except ShadowCallError:
         raise
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, ValueError, RecursionError, MemoryError):
+        # ``JSONDecodeError`` is a ``ValueError``; so is the int-digit cap
+        # (``Exceeds the limit ... for integer string conversion``). Deeply
+        # nested arrays/objects raise ``RecursionError`` from the scanner.
         raise ShadowCallError("malformed_json") from None
     block = _choice_block(payload)
     choice = block.get("choice", block.get("decision"))
@@ -297,15 +306,23 @@ class SystemOneShadow:
             raise ValueError("systemone_timeout")
         if isinstance(min_confidence, bool) or not isinstance(min_confidence, (int, float)):
             raise ValueError("systemone_min_confidence")
-        if not math.isfinite(float(timeout)) or not 0 < float(timeout) <= 20:
+        try:
+            timeout_value = float(timeout)
+        except OverflowError:
+            raise ValueError("systemone_timeout") from None
+        try:
+            confidence_value = float(min_confidence)
+        except OverflowError:
+            raise ValueError("systemone_min_confidence") from None
+        if not math.isfinite(timeout_value) or not 0 < timeout_value <= 20:
             raise ValueError("systemone_timeout")
-        if not math.isfinite(float(min_confidence)) or not 0.0 <= float(min_confidence) <= 1.0:
+        if not math.isfinite(confidence_value) or not 0.0 <= confidence_value <= 1.0:
             raise ValueError("systemone_min_confidence")
         self.endpoint = endpoint
         self.log_path = log_path
         self.vault = vault
-        self.timeout = float(timeout)
-        self.min_confidence = float(min_confidence)
+        self.timeout = timeout_value
+        self.min_confidence = confidence_value
         self._transport = transport or _post
         self.records = 0
         self.abstained = 0
@@ -328,12 +345,28 @@ class SystemOneShadow:
         endpoint = getattr(options, "systemone_endpoint", None)
         if not endpoint:
             endpoint = os.environ.get("MEMFW_SYSTEMONE_ENDPOINT", "").strip() or DEFAULT_ENDPOINT
+        timeout = getattr(options, "systemone_timeout", 5.0)
+        min_confidence = getattr(options, "systemone_min_confidence", 0.5)
+        # ``float(True)`` is 1.0: check the type before converting so a bool
+        # cannot slip past the constructor's own bool refusal.
+        if isinstance(timeout, bool):
+            raise ValueError("systemone_timeout")
+        if isinstance(min_confidence, bool):
+            raise ValueError("systemone_min_confidence")
+        try:
+            timeout = float(timeout)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("systemone_timeout") from None
+        try:
+            min_confidence = float(min_confidence)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("systemone_min_confidence") from None
         return cls(
             endpoint=str(endpoint),
             log_path=Path(log),
             vault=vault,
-            timeout=float(getattr(options, "systemone_timeout", 5.0)),
-            min_confidence=float(getattr(options, "systemone_min_confidence", 0.5)),
+            timeout=timeout,
+            min_confidence=min_confidence,
         )
 
     def decide(

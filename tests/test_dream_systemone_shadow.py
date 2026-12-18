@@ -620,3 +620,169 @@ def test_tied_argmax_wrong_type_and_quoted_body(tmp_path: Path) -> None:
         leak.decide(quoted, EVIDENCE, memory_id=quoted, evidence_ref=REF)
     assert leaked.value.code == "body_leak"
     assert not leak.log_path.exists()
+
+
+def _malformed_cases() -> list[tuple[str, bytes, str]]:
+    huge_prob = b"9" * 400  # fits json's digit cap, overflows float()
+    long_int = b"9" * 5000  # over CPython's int-string conversion cap
+    deep = b"[" * 7000 + b"]" * 7000
+    deep_in_probs = (
+        b'{"choice":"support","probabilities":{"support":' + deep + b',"contradict":0,"neutral":0}}'
+    )
+    return [
+        (
+            "huge_int_probability",
+            b'{"choice":"support","probabilities":{"support":'
+            + huge_prob
+            + b',"contradict":0,"neutral":0}}',
+            "non_finite_prob",
+        ),
+        (
+            "huge_negative_int_probability",
+            b'{"choice":"support","probabilities":{"support":-'
+            + huge_prob
+            + b',"contradict":0,"neutral":0}}',
+            "non_finite_prob",
+        ),
+        (
+            "overlong_int_digits",
+            b'{"choice":"support","probabilities":{"support":'
+            + long_int
+            + b',"contradict":0,"neutral":0}}',
+            "malformed_json",
+        ),
+        ("deeply_nested_array", deep, "malformed_json"),
+        ("deeply_nested_object_value", deep_in_probs, "malformed_json"),
+        (
+            "deeply_nested_objects",
+            b'{"a":' * 7000 + b"1" + b"}" * 7000,
+            "malformed_json",
+        ),
+    ]
+
+
+@pytest.mark.parametrize(("name", "body", "code"), _malformed_cases())
+def test_parse_choice_normalises_pathological_numbers_and_nesting(
+    name: str, body: bytes, code: str
+) -> None:
+    del name
+    with pytest.raises(ShadowCallError) as caught:
+        parse_choice(body)
+    assert caught.value.code == code
+    # Must be exactly the shadow error, not a leaked OverflowError / RecursionError.
+    assert type(caught.value) is ShadowCallError
+
+
+def test_parse_choice_rejects_non_bytes_body() -> None:
+    with pytest.raises(ShadowCallError) as caught:
+        parse_choice("not bytes")  # type: ignore[arg-type]
+    assert caught.value.code == "malformed_json"
+
+
+@pytest.mark.parametrize(("name", "body", "code"), _malformed_cases())
+def test_decide_and_observe_abstain_on_pathological_response(
+    tmp_path: Path, name: str, body: bytes, code: str
+) -> None:
+    del name
+    root = _vault(tmp_path)
+    rule, _values = classify(MEMORY, EVIDENCE)
+
+    def transport(endpoint: str, payload: dict[str, Any], limit: float) -> bytes:
+        del endpoint, payload, limit
+        return body
+
+    adapter = _adapter(tmp_path, root, transport)
+    assert adapter.decide(MEMORY, EVIDENCE, memory_id="m-humidity", evidence_ref=REF) == rule
+    assert (
+        adapter.observe(
+            memory_id="m-humidity",
+            evidence_ref=REF,
+            memory_text=MEMORY,
+            evidence_text=EVIDENCE,
+            rule_polarity=rule,
+        )
+        == rule
+    )
+    rows = _rows(adapter.log_path)
+    assert len(rows) == 2
+    for row in rows:
+        assert row["reason_code"] == code
+        assert row["abstained"] is True
+        assert row["model_polarity"] is None
+        assert row["rule_polarity"] == rule
+        assert row["probs"] == {"support": None, "contradict": None, "neutral": None}
+    _assert_quiet(adapter.log_path, root)
+
+
+@pytest.mark.parametrize("field", ["systemone_timeout", "systemone_min_confidence"])
+@pytest.mark.parametrize("value", [True, False])
+def test_from_options_rejects_bool_before_float(
+    tmp_path: Path, field: str, value: bool
+) -> None:
+    class Options:
+        shadow_log = tmp_path / "outside" / "shadow.jsonl"
+        systemone_endpoint = None
+        systemone_timeout = 5.0
+        systemone_min_confidence = 0.5
+
+    options = Options()
+    setattr(options, field, value)
+    with pytest.raises(ValueError) as caught:
+        SystemOneShadow.from_options(options, _vault(tmp_path))
+    assert str(caught.value) == field
+
+
+@pytest.mark.parametrize("field", ["systemone_timeout", "systemone_min_confidence"])
+@pytest.mark.parametrize("value", ["abc", None, 10**400])
+def test_from_options_rejects_unconvertible_numbers(
+    tmp_path: Path, field: str, value: Any
+) -> None:
+    class Options:
+        shadow_log = tmp_path / "outside" / "shadow.jsonl"
+        systemone_endpoint = None
+        systemone_timeout = 5.0
+        systemone_min_confidence = 0.5
+
+    options = Options()
+    setattr(options, field, value)
+    with pytest.raises(ValueError) as caught:
+        SystemOneShadow.from_options(options, _vault(tmp_path))
+    assert str(caught.value) == field
+
+
+def test_from_options_accepts_plain_numbers(tmp_path: Path) -> None:
+    class Options:
+        shadow_log = tmp_path / "outside" / "shadow.jsonl"
+        systemone_endpoint = None
+        systemone_timeout = 3
+        systemone_min_confidence = 0.75
+
+    adapter = SystemOneShadow.from_options(Options(), _vault(tmp_path))
+    assert adapter.timeout == 3.0
+    assert adapter.min_confidence == 0.75
+
+
+@pytest.mark.parametrize(
+    "z",
+    [-1.96, 0.0, -0.0, float("nan"), float("inf"), float("-inf"), True, False, "1.96", None],
+)
+def test_wilson_interval_rejects_bad_z(z: Any) -> None:
+    with pytest.raises(ValueError):
+        wilson_interval(5, 10, z=z)
+
+
+def test_wilson_interval_accepts_int_z_and_rejects_overflow() -> None:
+    assert wilson_interval(5, 10, z=2) == canonical_wilson(5, 10, z=2.0)
+    with pytest.raises(ValueError):
+        wilson_interval(5, 10, z=10**400)
+    with pytest.raises(ValueError):
+        wilson_interval(5, 10**400)
+
+
+def test_polarity_eval_huge_int_probability_is_value_error() -> None:
+    with pytest.raises(ValueError):
+        decision_probability("nemotron", {"yes": 10**400})
+    with pytest.raises(ValueError):
+        decision_probability("lemondecider", {"true": 10**400, "unknown": 0.0})
+    with pytest.raises(ValueError):
+        binned_ece([10**400], [True])

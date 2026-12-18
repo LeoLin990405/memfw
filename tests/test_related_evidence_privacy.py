@@ -137,16 +137,65 @@ def test_related_foreign_db_even_with_identical_ids_and_terms(
     assert rows[0]["evidence"] == []
 
 
-def test_related_direct_read_rechecks_privacy_without_clearance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("MEMFW_MCP_CLEARANCE")
+def test_related_direct_read_rechecks_privacy_with_clearance(tmp_path: Path) -> None:
     repo = _vault(tmp_path / "v")
     index = RelatedIndex(repo.root / ".memfw-related.sqlite")
     _replace(repo, "m-other", "privacy: public", "privacy: local-private")
     evidence = json.dumps(index.related("memory", "m-subject")[0]["evidence"])
     assert "OrchidQuartz" not in evidence
     assert "lanternfold" not in evidence
+
+
+@pytest.mark.parametrize("rollback", [False, True], ids=["default", "rollback"])
+def test_related_no_clearance_keeps_live_private_evidence_and_drops_deleted_terms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rollback: bool
+) -> None:
+    monkeypatch.delenv("MEMFW_MCP_CLEARANCE")
+    repo = _vault(tmp_path / "v")
+    index = RelatedIndex(repo.root / ".memfw-related.sqlite")
+    public = json.dumps(index.related("memory", "m-subject")[0]["evidence"])
+    if rollback:
+        config = repo.read_config()
+        config["privacy"] = {"related_from_vault": False}
+        repo.configure(config)
+    for identifier in ("m-subject", "m-other"):
+        _replace(repo, identifier, "privacy: public", "privacy: local-private")
+    before = json.dumps(index.related("memory", "m-subject")[0]["evidence"])
+    assert before == public
+    assert "OrchidQuartz" in before
+    assert "lanternfold" in before
+    _replace(repo, "m-other", "OrchidQuartz", "replacement")
+    current = index.related("memory", "m-subject")[0]["evidence"]
+    assert "OrchidQuartz" not in json.dumps(current)
+    assert "lanternfold" in json.dumps(current)
+
+
+@pytest.mark.parametrize("mode", ["copied", "symlink"])
+def test_related_rollback_false_never_releases_ownerless_foreign_payload(
+    tmp_path: Path, mode: str
+) -> None:
+    local = _vault(tmp_path / "local")
+    foreign = _vault(tmp_path / "foreign")
+    for identifier in ("m-subject", "m-other"):
+        _replace(foreign, identifier, "lanternfold", "ForeignSecretMarker")
+    foreign_db = foreign.root / ".memfw-related.sqlite"
+    RelatedIndex(foreign_db).rebuild_memory(foreign)
+    assert "ForeignSecretMarker" in json.dumps(_related(foreign))
+    with sqlite3.connect(foreign_db) as connection:
+        connection.execute("DROP TABLE related_memory_owner")
+    local_db = local.root / foreign_db.name
+    local_db.unlink()
+    if mode == "copied":
+        shutil.copyfile(foreign_db, local_db)
+    else:
+        local_db.symlink_to(foreign_db)
+    config = local.read_config()
+    config["privacy"] = {"related_from_vault": False}
+    local.configure(config)
+    rows = _related(local)
+    assert "ForeignSecretMarker" not in json.dumps(rows)
+    evidence = rows[0]["evidence"]
+    assert evidence and all(set(item) == {"direction", "method"} for item in evidence)
 
 
 def test_related_custom_db_uses_build_owner_and_not_its_directory(tmp_path: Path) -> None:

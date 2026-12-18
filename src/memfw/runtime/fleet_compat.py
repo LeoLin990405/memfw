@@ -103,7 +103,6 @@ from memfw.runtime.notes_gateway_loader import (
     NotesGatewayState,
     PendingGatewayCall,
 )
-from memfw.storage.transactions import bounded_lock_wait
 from memfw.runtime.recall_adapters import (
     FailedAdapter,
     LoadedAdapter,
@@ -128,6 +127,7 @@ from memfw.runtime.vault_yaml import (
     read_vault_yaml,
 )
 from memfw.searchable import CHANGE_EVENT_KIND, PROGRESS_INTENT, is_change_event
+from memfw.storage.transactions import bounded_lock_wait
 
 FLEET_COMPAT_ENV = "MEMFW_MCP_FLEET_COMPAT"
 FLEET_APP_ENV = "FLEET_MEMORY_APP"

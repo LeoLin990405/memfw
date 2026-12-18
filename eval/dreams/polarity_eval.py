@@ -33,17 +33,28 @@ def wilson_interval(successes: int, n: int, *, z: float = WILSON_Z) -> tuple[flo
     so those two cases are pinned.
     """
 
-    if isinstance(successes, bool) or isinstance(n, bool):
+    if isinstance(successes, bool) or isinstance(n, bool) or isinstance(z, bool):
         raise ValueError("type")
+    if not isinstance(z, (int, float)):
+        raise ValueError("z")
+    try:
+        z = float(z)
+    except OverflowError:
+        raise ValueError("z") from None
+    if not math.isfinite(z) or z <= 0.0:
+        raise ValueError("z")
     if not isinstance(n, int) or n <= 0:
         raise ValueError("n")
     if not isinstance(successes, int) or not 0 <= successes <= n:
         raise ValueError("successes")
-    phat = successes / n
-    z2 = z * z
-    denom = 1.0 + z2 / n
-    center = (phat + z2 / (2.0 * n)) / denom
-    margin = z * math.sqrt(phat * (1.0 - phat) / n + z2 / (4.0 * n * n)) / denom
+    try:
+        phat = successes / n
+        z2 = z * z
+        denom = 1.0 + z2 / n
+        center = (phat + z2 / (2.0 * n)) / denom
+        margin = z * math.sqrt(phat * (1.0 - phat) / n + z2 / (4.0 * n * n)) / denom
+    except OverflowError:
+        raise ValueError("n") from None
     lower = max(0.0, center - margin)
     upper = min(1.0, center + margin)
     if successes == 0:
@@ -220,7 +231,10 @@ def _family(name: str) -> str:
 def _unit(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("probability")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValueError("probability") from None
     if not math.isfinite(number) or number < 0.0 or number > 1.0:
         raise ValueError("probability")
     return number

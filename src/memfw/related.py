@@ -28,6 +28,7 @@ from .core.repository import Repository
 from .entities import extract_entities, load_dictionary
 from .notes.index import EmbeddingProvider
 from .ports.privacy import (
+    PRIVACY_LEVELS,
     REMOTE_CLEARANCE,
     legacy_default_from_config,
     parse_clearance,
@@ -192,10 +193,11 @@ def _memory_evidence(
     """Filter projected payloads against the live endpoints of this query.
 
     Old projections without an owner retain direction and method only. The
-    legacy reader also serves the explicit rollback, which keeps its payloads
-    unless the projection is foreign.
+    explicit rollback applies only to a bound local projection with configured
+    clearance; unconfigured local reads still recheck live endpoint terms.
     """
     repository = Repository(_query_root(root))
+    clearance = parse_clearance(os.getenv("MEMFW_MCP_CLEARANCE"))
     bound = foreign = False
     config: dict[str, Any] = {}
     try:
@@ -219,15 +221,24 @@ def _memory_evidence(
             if (
                 legacy_reader
                 and not foreign
-                and (bound or not has_owner)
+                and bound
                 and isinstance(privacy, dict)
                 and privacy.get("related_from_vault") is False
+                and clearance is not None
             ):
                 return None
     except Exception:  # noqa: BLE001 - unreadable identity cannot authorise any payload
         bound = False
 
-    clearance = parse_clearance(os.getenv("MEMFW_MCP_CLEARANCE")) or REMOTE_CLEARANCE
+    if clearance is None:
+        # A direct local read has no remote exit policy. Keep local-private
+        # evidence eligible while still validating every term against both
+        # current endpoints.
+        clearance = (
+            frozenset(PRIVACY_LEVELS)
+            if legacy_reader and bound and not foreign
+            else REMOTE_CLEARANCE
+        )
     legacy = legacy_default_from_config(config)
     expected_tenant = tenant if tenant is not None else os.getenv("MEMFW_TENANT", "")
 
