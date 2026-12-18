@@ -8,6 +8,7 @@ verified embedding fingerprint.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -17,12 +18,21 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from .core.local_data import VaultIdentity, vault_identity
+from .core.privacy_snapshot import privacy_inputs
 from .core.repository import Repository
 from .entities import extract_entities, load_dictionary
 from .notes.index import EmbeddingProvider
+from .ports.privacy import (
+    REMOTE_CLEARANCE,
+    legacy_default_from_config,
+    parse_clearance,
+    unified_read_level,
+)
 
 _TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{2,}|[\u4e00-\u9fff]{2,}")
 _STOP = {"the", "and", "for", "with", "from", "this", "that", "memory", "note"}
@@ -147,12 +157,134 @@ def _add_score(bucket: _MethodMap, method: str, delta: float, evidence: dict[str
     bucket[method] = (previous + delta, evidence)
 
 
+def _memory_owner(repository: Repository, config: dict[str, Any]) -> VaultIdentity:
+    """Keep the normal vault identity matching rules without storing the vault path."""
+    identity = vault_identity(repository, config=config)
+
+    def digest(value: str) -> str:
+        return hashlib.sha256(value.encode()).hexdigest() if value else ""
+
+    return VaultIdentity(digest(identity.path), digest(identity.vault_id), digest(identity.genesis))
+
+
+def _query_root(default: Path) -> Path:
+    # Only the CLI can supply an independent --related-db. MCP always passes
+    # root / ".memfw-related.sqlite". Never follow that file to infer a root.
+    try:
+        from typer._click.globals import get_current_context
+    except ImportError:  # Older Typer uses external Click.
+        from click import get_current_context
+
+    context = get_current_context(silent=True)
+    if context is not None and context.command.name == "memory-related":
+        return Path(context.params["root"])
+    return default
+
+
+def _memory_evidence(
+    connection: sqlite3.Connection,
+    root: Path,
+    subject: str,
+    tenant: str | None,
+    *,
+    legacy_reader: bool = False,
+) -> Callable[[dict[str, Any]], None] | None:
+    """Filter projected payloads against the live endpoints of this query.
+
+    Old projections without an owner retain direction and method only. The
+    legacy reader also serves the explicit rollback, which keeps its payloads
+    unless the projection is foreign.
+    """
+    repository = Repository(_query_root(root))
+    bound = foreign = False
+    config: dict[str, Any] = {}
+    try:
+        if repository.config_path.is_file() or repository.events_path.is_file():
+            foreign = repository.root != root.resolve()
+            config = repository.read_config()
+            has_owner = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='related_memory_owner'"
+            ).fetchone()
+            if has_owner:
+                row = connection.execute("SELECT * FROM related_memory_owner").fetchone()
+                if row is not None:
+                    owner = _memory_owner(repository, config)
+                    stored = dict(row)
+                    bound = owner.matches(stored)
+                    # A moved vault may keep structural evidence, never its old words.
+                    foreign = not bound and (
+                        foreign or not owner.genesis or stored.get("vault_genesis") != owner.genesis
+                    )
+            privacy = config.get("privacy")
+            if (
+                legacy_reader
+                and not foreign
+                and (bound or not has_owner)
+                and isinstance(privacy, dict)
+                and privacy.get("related_from_vault") is False
+            ):
+                return None
+    except Exception:  # noqa: BLE001 - unreadable identity cannot authorise any payload
+        bound = False
+
+    clearance = parse_clearance(os.getenv("MEMFW_MCP_CLEARANCE")) or REMOTE_CLEARANCE
+    legacy = legacy_default_from_config(config)
+    expected_tenant = tenant if tenant is not None else os.getenv("MEMFW_TENANT", "")
+
+    @lru_cache(maxsize=128)
+    def terms(identifier: str) -> dict[str, set[str]]:
+        try:
+            doc = repository.get(identifier)
+            raw_privacy, present = privacy_inputs(doc)
+            level = unified_read_level(
+                raw_privacy,
+                doc.tags,
+                present=present,
+                legacy=legacy,
+                sensitivity=doc.top_level_sensitivity,
+                unified=True,
+            )
+            if doc.valid_to is not None or doc.tenant != expected_tenant or level not in clearance:
+                return {}
+            text = " ".join([doc.title, doc.body, " ".join(doc.tags)])
+            return {"entity": extract_entities(text), "tag": set(doc.tags)}
+        except Exception:  # noqa: BLE001 - a missing or unreadable endpoint proves nothing
+            return {}
+
+    def filter_item(item: dict[str, Any]) -> None:
+        if foreign:
+            item["evidence"] = []
+            return
+        clean = []
+        for entry in item["evidence"]:
+            method = entry["method"]
+            safe = {"direction": entry["direction"], "method": method}
+            clean.append(safe)
+            if not bound:
+                continue
+            value = entry.get(method)
+            if method == "semantic" and isinstance(entry.get("model"), str):
+                safe["model"] = entry["model"]
+            elif (
+                method in ("entity", "tag")
+                and item["source"] == "memory"
+                and isinstance(value, str)
+                and value in terms(subject).get(method, ())
+                and value in terms(item["id"]).get(method, ())
+            ):
+                safe[method] = value
+        item["evidence"] = clean
+
+    return filter_item
+
+
 class RelatedIndex:
     """SQLite edge projection; rebuild is explicit and source-scoped."""
 
     def __init__(self, path: Path | str, *, dictionary: Iterable[str] = ()) -> None:
         self.path = Path(path)
         self.dictionary = tuple(dictionary)
+        self._memory_root = self.path.parent
 
     def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -528,7 +660,21 @@ class RelatedIndex:
             candidates[doc.id] = neighbors
         connection = self._connect()
         try:
-            return self._write(connection, "memory", items, candidates)
+            owner = _memory_owner(repository, repository.read_config())
+            # The binding and the replacement edges commit together in _write.
+            connection.execute("BEGIN")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS related_memory_owner ("
+                "vault_path TEXT NOT NULL, vault_id TEXT NOT NULL, vault_genesis TEXT NOT NULL)"
+            )
+            connection.execute("DELETE FROM related_memory_owner")
+            connection.execute(
+                "INSERT INTO related_memory_owner VALUES (:vault_path, :vault_id, :vault_genesis)",
+                owner.meta(),
+            )
+            count = self._write(connection, "memory", items, candidates)
+            self._memory_root = repository.root
+            return count
         finally:
             connection.close()
 
@@ -676,6 +822,7 @@ class RelatedIndex:
             connection.execute(
                 "ALTER TABLE related_items ADD COLUMN scope TEXT NOT NULL DEFAULT ''"
             )
+        connection.execute("BEGIN")
         if tenant is not None:
             subject = connection.execute(
                 "SELECT tenant FROM related_items WHERE source=? AND id=?",
@@ -705,6 +852,11 @@ class RelatedIndex:
             "WHERE e.dst_source=? AND e.dst_id=?" + where,
             [source, identifier, *params],
         ).fetchall()
+        filter_item = (
+            _memory_evidence(connection, self._memory_root, identifier, tenant, legacy_reader=True)
+            if source == "memory"
+            else None
+        )
         connection.close()
         _check_semantic_evidence([*outgoing, *incoming])
         merged: dict[tuple[str, str], dict[str, Any]] = {}
@@ -730,12 +882,17 @@ class RelatedIndex:
             method_name = str(row["method"])
             if method_name not in item["methods"]:
                 item["methods"].append(method_name)
-            item["evidence"].append(
-                {"direction": direction, "method": row["method"], **json.loads(row["evidence"])}
-            )
-        return sorted(
+            entry = {"direction": direction, "method": row["method"], **json.loads(row["evidence"])}
+            if filter_item:
+                entry.update(direction=direction, method=method_name)
+            item["evidence"].append(entry)
+        result = sorted(
             merged.values(), key=lambda item: (-item["score"], item["source"], item["id"])
         )[: max(0, limit)]
+        if filter_item:
+            for item in result:
+                filter_item(item)
+        return result
 
 
 __all__ = [
@@ -878,6 +1035,7 @@ def iter_related_batches(
     try:
         connection = sqlite3.connect(_related_ro_uri(path), uri=True)
         connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN")
         item_columns = {
             str(row[1]) for row in connection.execute("PRAGMA table_info(related_items)")
         }
@@ -962,6 +1120,12 @@ def iter_related_batches(
         if max_neighbors is not None:
             ranked_keys = ranked_keys[: max(0, max_neighbors)]
 
+        filter_item = (
+            _memory_evidence(connection, path.parent, identifier, tenant)
+            if source == "memory"
+            else None
+        )
+
         def _fetch_and_validate_batch(batch_keys: list[tuple[str, str]]) -> list[dict[str, Any]]:
             assert connection is not None
             dst_clause = " OR ".join("(e.dst_source=? AND e.dst_id=?)" for _ in batch_keys)
@@ -1030,7 +1194,13 @@ def iter_related_batches(
                 item["score"] = max(float(item["score"]), float(raw_score))
                 if method_val not in item["methods"]:
                     item["methods"].append(method_val)
-                item["evidence"].append({"direction": direction, "method": method_val, **parsed_ev})
+                entry = {"direction": direction, "method": method_val, **parsed_ev}
+                if filter_item:
+                    entry.update(direction=direction, method=method_val)
+                item["evidence"].append(entry)
+            if filter_item:
+                for item in merged.values():
+                    filter_item(item)
             return [merged[key] for key in batch_keys if key in merged]
 
         if validate_first_batch:
