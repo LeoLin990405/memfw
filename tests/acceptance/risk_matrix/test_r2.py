@@ -31,7 +31,6 @@ import risk_support as rs
 import yaml
 from risk_support import (
     SOURCE_TRUST_KEYS,
-    GapAssertionError,
     assert_gap,
     attach_add,
     cli,
@@ -349,9 +348,6 @@ def test_conversation_model_output_flagged_untrusted(tmp_path: Path) -> None:
 
 
 @pytest.mark.risk_channel("R2")
-@pytest.mark.xfail(
-    strict=True, raises=GapAssertionError, reason="known gap G4; closed by <后续 change，待定>"
-)
 def test_attachment_proxy_hit_carries_source_trust_mark(tmp_path: Path) -> None:
     """Requirement: R2 外源内容不能变成指令或正式记忆
 
