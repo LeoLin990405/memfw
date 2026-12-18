@@ -47,6 +47,7 @@ from .questions import (
     staged_questions,
 )
 from .stage import check_dream_id, stage
+from .systemone_judge import SHADOW_JUDGE_SPEC, SystemOneShadow
 from .verify import Judge, cited, is_current, verify
 
 MAX_SESSIONS = 20
@@ -74,6 +75,13 @@ class DreamOptions:
     """Independent events a distilled lesson needs (never fewer than 2)."""
     dream_id: str | None = None
     judge: str | None = None
+    systemone_shadow: bool = False
+    """Call local SystemOne and log the comparison. Rules still decide."""
+    shadow_log: Path | None = None
+    """JSONL outside the vault. Required when shadow is on. Mode 0600."""
+    systemone_endpoint: str | None = None
+    systemone_timeout: float = 5.0
+    systemone_min_confidence: float = 0.5
     allow_config_judge: bool = False
     """Honour ``dream_judge`` from vault.yaml. Off: the vault must not choose code to run."""
     lifecycle_source: Path | None = None
@@ -198,7 +206,17 @@ def run_dream(
     configured = config.get("dream_judge")
     if spec is None and configured and options.allow_config_judge:
         spec = str(configured)
-    judge = load_judge(spec)
+    # Shadow is opt-in on this call. An unset judge stays None, and the MCP
+    # path (judge=None, allow_config_judge=False) never reaches the adapter.
+    # While shadow is on, an authority judge is not loaded: ``_decide`` uses
+    # ``classify`` only, so the candidates stay those of a run with no model.
+    shadow: SystemOneShadow | None = None
+    judge: Judge | None
+    if options.systemone_shadow or spec == SHADOW_JUDGE_SPEC:
+        shadow = SystemOneShadow.from_options(options, repository.root)
+        judge = None
+    else:
+        judge = load_judge(spec) if spec else None
     tenant_documents = [
         document for document in repository.list() if document.tenant == options.tenant
     ]
@@ -223,6 +241,7 @@ def run_dream(
         until=options.until,
         max_sessions=options.max_sessions,
         judge=judge,
+        shadow=shadow,
     )
     curated = curate(documents, now=now, stale_days=options.stale_days)
     # A conflict curate found also becomes an open-question candidate (U3).
@@ -354,6 +373,14 @@ def run_dream(
         "model_tokens": 0 if judge is None else None,
         "transcript_text_is_data": True,
     }
+    if shadow is not None:
+        # Counts only. The path, the endpoint and the texts stay out of the report.
+        report["systemone_shadow"] = {
+            "mode": "shadow",
+            "authority": False,
+            "records": shadow.records,
+            "abstained": shadow.abstained,
+        }
     result = DreamResult(dream_id=dream_id, dry_run=dry_run, candidates=candidates, report=report)
     if not dry_run:
         staged = stage(
