@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import stat
@@ -532,3 +533,90 @@ def test_log_file_mode_is_owner_read_write(tmp_path: Path) -> None:
     finally:
         os.umask(previous)
     assert stat.S_IMODE(adapter.log_path.stat().st_mode) == 0o600
+
+
+def test_incomplete_read_abstains_without_keeping_the_body(tmp_path: Path) -> None:
+    root = _vault(tmp_path)
+    partial = f'{{"echo":"{TOKEN}"}}'.encode()
+
+    def transport(endpoint: str, payload: dict[str, Any], limit: float) -> bytes:
+        del endpoint, payload, limit
+        raise http.client.IncompleteRead(partial)
+
+    adapter = _adapter(tmp_path, root, transport)
+    rule, _values = classify(MEMORY, EVIDENCE)
+    assert adapter.decide(MEMORY, EVIDENCE, memory_id="m-humidity", evidence_ref=REF) == rule
+    row = _rows(adapter.log_path)[0]
+    assert row["reason_code"] == "http_error"
+    assert row["abstained"] is True
+    assert row["model_polarity"] is None
+    _assert_quiet(adapter.log_path, root)
+
+
+def test_ancestor_symlink_is_refused_before_the_call(tmp_path: Path) -> None:
+    root = _vault(tmp_path)
+    called: list[int] = []
+
+    def transport(endpoint: str, payload: dict[str, Any], limit: float) -> bytes:
+        del endpoint, payload, limit
+        called.append(1)
+        return _contradict("", {}, 1.0)
+
+    real = tmp_path / "real-dir"
+    (real / "nested").mkdir(parents=True)
+    link = tmp_path / "link-dir"
+    link.symlink_to(real, target_is_directory=True)
+    adapter = SystemOneShadow(
+        endpoint=DEFAULT_ENDPOINT,
+        log_path=link / "nested" / "shadow.jsonl",
+        vault=root,
+        transport=transport,
+    )
+    with pytest.raises(ShadowLogError) as caught:
+        adapter.decide(MEMORY, EVIDENCE, memory_id="m-humidity", evidence_ref=REF)
+    assert caught.value.code == "symlink_refused"
+    assert called == []
+    assert not (real / "nested" / "shadow.jsonl").exists()
+
+
+def test_tied_argmax_wrong_type_and_quoted_body(tmp_path: Path) -> None:
+    root = _vault(tmp_path)
+    tied = _choice(
+        "contradict",
+        {"support": 0.5, "contradict": 0.5, "neutral": 0.0},
+    )
+
+    def transport(endpoint: str, payload: dict[str, Any], limit: float) -> bytes:
+        del endpoint, payload, limit
+        return tied
+
+    adapter = _adapter(tmp_path / "tie", root, transport)
+    rule, _values = classify(MEMORY, EVIDENCE)
+    assert adapter.decide(MEMORY, EVIDENCE, memory_id="m-humidity", evidence_ref=REF) == rule
+    assert _rows(adapter.log_path)[0]["reason_code"] == "ok"
+    assert _rows(adapter.log_path)[0]["model_polarity"] == "contradict"
+
+    with pytest.raises(ShadowCallError) as bad_type:
+        parse_choice(
+            b'{"choice":"support","probabilities":'
+            b'{"support":true,"contradict":0,"neutral":0}}'
+        )
+    assert bad_type.value.code == "malformed_json"
+    with pytest.raises(ShadowCallError) as stray:
+        parse_choice(
+            b'{"answers":{"note":{"type":"choice","choice":"support",'
+            b'"probabilities":{"support":1,"contradict":0,"neutral":0}}}}'
+        )
+    assert stray.value.code == "malformed_json"
+
+    quoted = 'The "sensor" reading stays calibrated'
+    leak = SystemOneShadow(
+        endpoint=DEFAULT_ENDPOINT,
+        log_path=tmp_path / "leak" / "shadow.jsonl",
+        vault=root,
+        transport=transport,
+    )
+    with pytest.raises(ShadowLogError) as leaked:
+        leak.decide(quoted, EVIDENCE, memory_id=quoted, evidence_ref=REF)
+    assert leaked.value.code == "body_leak"
+    assert not leak.log_path.exists()

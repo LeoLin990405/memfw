@@ -14,6 +14,7 @@ A line has only ``memory_id``, ``evidence_ref``, ``rule_polarity``,
 from __future__ import annotations
 
 import errno
+import http.client
 import ipaddress
 import json
 import math
@@ -167,6 +168,8 @@ def _post(endpoint: str, payload: Mapping[str, Any], timeout: float) -> bytes:
         if isinstance(exc.reason, TimeoutError):
             raise TimeoutError("timeout") from None
         raise ShadowCallError("http_error") from None
+    except http.client.HTTPException:
+        raise ShadowCallError("http_error") from None
     except OSError:
         raise ShadowCallError("http_error") from None
     if not isinstance(raw, (bytes, bytearray)) or len(raw) > _MAX_RESPONSE_BYTES:
@@ -203,7 +206,7 @@ def _request_payload(memory_text: str, evidence_text: str) -> dict[str, Any]:
 
 def _probability(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ShadowCallError("non_finite_prob")
+        raise ShadowCallError("malformed_json")
     number = float(value)
     if not math.isfinite(number) or number < 0.0 or number > 1.0:
         raise ShadowCallError("non_finite_prob")
@@ -213,19 +216,18 @@ def _probability(value: Any) -> float:
 def _choice_block(payload: Any) -> Mapping[str, Any]:
     if not isinstance(payload, dict):
         raise ShadowCallError("malformed_json")
-    if "choice" in payload or "probabilities" in payload or "probs" in payload:
+    if any(key in payload for key in ("choice", "decision", "probabilities", "probs")):
         return payload
     answers = payload.get("answers")
     if not isinstance(answers, dict):
         raise ShadowCallError("malformed_json")
     for key in ("polarity", "decision"):
-        block = answers.get(key)
-        if isinstance(block, dict):
-            return block
-    if len(answers) == 1:
-        only = next(iter(answers.values()))
-        if isinstance(only, dict):
-            return only
+        if key not in answers:
+            continue
+        block = answers[key]
+        if not isinstance(block, dict) or block.get("type") != "choice":
+            raise ShadowCallError("malformed_json")
+        return block
     raise ShadowCallError("malformed_json")
 
 
@@ -259,8 +261,7 @@ def parse_choice(raw: bytes) -> tuple[str, dict[str, float]]:
     if abs(sum(probs.values()) + unknown - 1.0) > _PROB_SUM_TOLERANCE:
         raise ShadowCallError("malformed_json")
     if choice in _POLARITY_SET:
-        top = max(POLARITIES, key=lambda name: probs[name])
-        if choice != top:
+        if probs[choice] < max(probs.values()):
             raise ShadowCallError("malformed_json")
     elif choice not in _UNKNOWN:
         raise ShadowCallError("malformed_json")
@@ -446,6 +447,8 @@ class SystemOneShadow:
             if isinstance(exc.reason, TimeoutError):
                 raise TimeoutError("timeout") from None
             raise ShadowCallError("http_error") from None
+        except http.client.HTTPException:
+            raise ShadowCallError("http_error") from None
         except OSError:
             raise ShadowCallError("http_error") from None
 
@@ -462,8 +465,23 @@ class SystemOneShadow:
             raise ShadowLogError("bad_shadow_log") from exc
         if any(path.is_relative_to(root) for root in roots):
             raise ShadowLogError("bad_shadow_log")
-        if path.is_symlink() or path.parent.is_symlink():
+        if path.is_symlink() or any(part.is_symlink() for part in path.parents):
             raise ShadowLogError("symlink_refused")
+        try:
+            vault_identity = directory_identity(self.vault.expanduser().resolve())
+        except OSError as exc:
+            raise ShadowLogError("bad_shadow_log") from exc
+        try:
+            with open_directory_outside_vault(
+                path.parent, vault_identity, create_missing=False
+            ) as parent:
+                del parent
+        except PathInsideVaultError as exc:
+            raise ShadowLogError("bad_shadow_log") from exc
+        except OSError as exc:
+            if exc.errno in _LINK_ERRNOS or exc.errno == errno.ENOTDIR:
+                raise ShadowLogError("symlink_refused") from exc
+            raise ShadowLogError("bad_shadow_log") from exc
         return path
 
     def _write(self, path: Path, row: dict[str, Any], *, forbidden: Sequence[str]) -> None:
@@ -472,8 +490,11 @@ class SystemOneShadow:
         plain = json.dumps(row, ensure_ascii=False, sort_keys=True, allow_nan=False)
         escaped = json.dumps(row, ensure_ascii=True, sort_keys=True, allow_nan=False)
         for secret in forbidden:
-            if secret and (secret in plain or secret in escaped):
-                raise ShadowLogError("body_leak")
+            if len(secret) < _MIN_FORBIDDEN:
+                continue
+            for form in _secret_forms(secret):
+                if form in plain or form in escaped:
+                    raise ShadowLogError("body_leak")
         payload = (escaped + "\n").encode("ascii")
         nofollow = getattr(os, "O_NOFOLLOW", 0)
         if not nofollow:
@@ -546,6 +567,17 @@ def _row(
         "latency_ms": latency_ms,
         "reason_code": reason_code,
     }
+
+
+def _secret_forms(secret: str) -> tuple[str, ...]:
+    """Raw text plus the characters ``json.dumps`` would write inside a string."""
+
+    forms = {secret}
+    for ensure_ascii in (False, True):
+        encoded = json.dumps(secret, ensure_ascii=ensure_ascii)
+        if len(encoded) >= 2:
+            forms.add(encoded[1:-1])
+    return tuple(form for form in forms if form)
 
 
 def _forbidden(memory_text: str, evidence_text: str, vault: Path, endpoint: str) -> tuple[str, ...]:
