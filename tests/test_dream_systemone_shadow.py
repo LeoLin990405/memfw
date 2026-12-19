@@ -252,9 +252,9 @@ def test_timeout_malformed_nonfinite_and_abstain_fall_back(tmp_path: Path) -> No
     def non_finite(endpoint: str, payload: dict[str, Any], limit: float) -> bytes:
         del endpoint, payload, limit
         return (
-            '{"choice":"support","probabilities":'
-            '{"support":NaN,"contradict":0.0,"neutral":0.0}}'
-        ).encode()
+            b'{"choice":"support","probabilities":'
+            b'{"support":NaN,"contradict":0.0,"neutral":0.0}}'
+        )
 
     adapter = _adapter(tmp_path / "nan", root, non_finite)
     assert adapter.decide(MEMORY, EVIDENCE, memory_id="m-humidity", evidence_ref=REF) == rule
