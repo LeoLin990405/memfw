@@ -22,7 +22,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 from memfw.core.models import MemoryDocument
 from memfw.history import HistoryError, has_secret, redact
@@ -31,6 +31,21 @@ from .model import Candidate, EvidenceRef, Polarity, concept_key
 
 Judge = Callable[[str, str], str]
 """Optional local hook: ``judge(memory_text, evidence_text) -> polarity``."""
+
+
+class PolarityShadow(Protocol):
+    """A shadow observer. It may call a model; it does not choose the action."""
+
+    def observe(
+        self,
+        *,
+        memory_id: str,
+        evidence_ref: str,
+        memory_text: str,
+        evidence_text: str,
+        rule_polarity: Polarity,
+    ) -> str:
+        """Record one comparison and return ``rule_polarity``."""
 
 _WORD = re.compile(r"[A-Za-z][A-Za-z0-9_'-]{2,}|[一-鿿]{2,}")
 _VALUE = re.compile(r"(?<![\w.])v?\d+(?:\.\d+)*(?![\w.]*\d)")
@@ -185,8 +200,13 @@ def verify(
     max_sessions: int = 20,
     hits_per_memory: int = 10,
     judge: Judge | None = None,
+    shadow: PolarityShadow | None = None,
 ) -> tuple[list[Candidate], VerifyStats]:
-    """Run operation ① over ``documents`` (already filtered to cited, current ones)."""
+    """Run operation ① over ``documents`` (already filtered to cited, current ones).
+
+    ``judge`` may replace one entry's polarity. ``shadow`` only observes: the
+    polarity passed to ``_decide`` stays the result of :func:`classify`.
+    """
 
     stats = VerifyStats()
     candidates: list[Candidate] = []
@@ -225,7 +245,20 @@ def verify(
                 continue
             stats.entries_read += 1
             polarity, replacement = classify(memory_text, text)
-            if judge is not None:
+            if shadow is not None:
+                # Shadow logs the model beside the rule. It must not replace
+                # ``polarity``: ``_decide`` stays on the deterministic result.
+                try:
+                    shadow.observe(
+                        memory_id=document.id,
+                        evidence_ref=str(hit["ref"]),
+                        memory_text=memory_text,
+                        evidence_text=text,
+                        rule_polarity=polarity,
+                    )
+                except Exception:  # noqa: BLE001 - a shadow log must not break the dream
+                    stats.judge_errors += 1
+            elif judge is not None:
                 try:
                     verdict = judge(memory_text, text)
                     if verdict in {"support", "contradict", "neutral"}:

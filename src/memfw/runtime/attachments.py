@@ -122,9 +122,16 @@ def _segment_json(index: int, segment: Any) -> dict[str, Any]:
     return data
 
 
+#: Machine-readable trust mark on every proxy hit. Proxy text comes from an OCR /
+#: transcription tool run over an external original, so it is data, never an
+#: instruction and never formal memory. Constant: no write path can lower it.
+SOURCE_TRUST: Final = "untrusted"
+
+
 def _proxy_meta(record: ProxyRecord, attachment: AttachmentRecord) -> dict[str, Any]:
     data: dict[str, Any] = {
         "proxy_id": record.id,
+        "source_trust": SOURCE_TRUST,
         "kind": record.kind,
         "coverage": record.coverage.to_json(),
         "partial": record.coverage.status == "partial",
