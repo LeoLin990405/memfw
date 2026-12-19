@@ -9,7 +9,6 @@ verified embedding fingerprint.
 from __future__ import annotations
 
 import hashlib
-import importlib
 import json
 import os
 import re
@@ -172,17 +171,9 @@ def _memory_owner(repository: Repository, config: dict[str, Any]) -> VaultIdenti
 def _query_root(default: Path) -> Path:
     # Only the CLI can supply an independent --related-db. MCP always passes
     # root / ".memfw-related.sqlite". Never follow that file to infer a root.
-    get_ctx: Any = None
-    for module_name in ("typer._click.globals", "click"):
-        try:
-            module = importlib.import_module(module_name)
-        except ImportError:
-            continue
-        get_ctx = getattr(module, "get_current_context", None)
-        if callable(get_ctx):
-            break
+    from typer._click.globals import get_current_context
 
-    context = get_ctx(silent=True) if callable(get_ctx) else None
+    context = get_current_context(silent=True)
     if context is not None and context.command.name == "memory-related":
         return Path(context.params["root"])
     return default
