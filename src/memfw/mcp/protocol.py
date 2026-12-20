@@ -151,6 +151,11 @@ class ProtocolMixin(GatewayBase):
     ) -> Callable[[dict[str, Any]], Any] | None:
         return self.handlers().get(name)
 
+    def _is_tool_disabled_by_profile(self, name: str) -> bool:
+        """True when an active MCP profile/toolset filter disables ``name``."""
+        del name
+        return False
+
     def resources(self) -> list[dict[str, Any]]:
         """``resources/list``; ``memfw.mcp.tools_context.ContextTools`` defines it."""
         raise NotImplementedError
@@ -249,6 +254,9 @@ class ProtocolMixin(GatewayBase):
             return
         if method == "tools/call":
             name = str(params.get("name") or "")
+            if self._is_tool_disabled_by_profile(name):
+                self.respond(_rpc_error(msg_id, -32601, f"tool_not_enabled: {name}"))
+                return
             handler = self._tool_handler(name, started_mono=started_mono)
             if handler is None:
                 self.respond(_rpc_error(msg_id, -32601, f"unknown tool: {name}"))

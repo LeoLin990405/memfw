@@ -4584,6 +4584,8 @@ class Runtime:
         phase: Any = None,
         query: Any = None,
         session_ref: Any = None,
+        graded_detail: bool = False,
+        cache_friendly_order: bool = False,
         app: str = "",
         working_app_unpinned: bool = False,
         now: datetime | None = None,
@@ -4702,6 +4704,16 @@ class Runtime:
             payload["phase"] = checked.phase
         if checked.slot_budgets is not None:
             payload["slot_budgets"] = dict(checked.slot_budgets)
+        if graded_detail or cache_friendly_order:
+            from memfw.context.compiler import compile_context_pack_payload
+
+            payload["compiled_context"] = compile_context_pack_payload(
+                payload,
+                budget_tokens=int(limit_tokens),
+                query=str(query or ""),
+                graded_detail=bool(graded_detail),
+                cache_friendly_order=bool(cache_friendly_order),
+            )
         payload["retrieval_health"] = self.context_health(payload)
         return payload
 

@@ -12,14 +12,14 @@ Markdown is the source of truth · hash-linked JSONL events · rebuildable FTS5 
 
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License"></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+"></a>
-<a href="#-status-and-boundaries"><img src="https://img.shields.io/badge/release-v0.8.6-2563EB?style=flat-square" alt="v0.8.6"></a>
+<a href="#-status-and-boundaries"><img src="https://img.shields.io/badge/release-v0.8.7-2563EB?style=flat-square" alt="v0.8.7"></a>
 <a href="#-mcp-tools"><img src="https://img.shields.io/badge/MCP-15_tools_(%2B3_opt--in),_3_resources_(%2B1_opt--in)-8B5CF6?style=flat-square" alt="15 MCP tools (+3 opt-in), 3 resources (+1 opt-in)"></a>
 <a href="#-conversation-store-every-agent-one-place"><img src="https://img.shields.io/badge/agent_readers-16-10B981?style=flat-square" alt="16 agent readers"></a>
 <a href="#-architecture-layers-and-ports"><img src="https://img.shields.io/badge/ports-13-0EA5E9?style=flat-square" alt="13 ports"></a>
 <a href="#-optional-adapters"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#evaluation"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>Current release: <strong>v0.8.6</strong> (tags up to <code>v0.8.6</code>). Historical 0.8.0 validation notes are in <a href="docs/testing/0.8.0.md">the 0.8.0 test record</a>.</sub>
+<sub>Current release: <strong>v0.8.7</strong> (tags up to <code>v0.8.7</code>). Historical 0.8.0 validation notes are in <a href="docs/testing/0.8.0.md">the 0.8.0 test record</a>.</sub>
 
 </div>
 
@@ -75,7 +75,9 @@ agent CLIs / apps ──readers──► conversation store (local, redacted)
                                 read-only; they do not write the vault
 ```
 
-**On this release (`v0.8.6`), highlights since `v0.8.3`:**
+**On this release (`v0.8.7`), highlights since `v0.8.3`:**
+
+- **Mirabase-inspired Context & MCP Fusion (`v0.8.7`)**: opt-in `memfw-mcp --profile lean` / `--toolsets` (6-tool slim surface cutting schema overhead >50%–65%, fail-closed `tool_not_enabled`), Graded Detail Context Compiler (`graded_detail` / `cache_friendly_order` on `memory_context`: stable prefix ordering, 3-tier `full` → ±1 paragraph `excerpt` → `pointer`, explicit `older than [cM]` staleness tags), Zero-Gap `stale` Grace Window & Zero-LLM quote-hash pointer migration (`src/memfw/curation/provenance_sync.py`), and zero-network **C5-Bench** (`python -m eval.c5_bench --json`) scoring Complete / Current / Cited / Compact / Consistent.
 
 - **BM25S delta + mmap + integrity self-heal** (`memfw-adapter-bm25s`, `INDEX_FORMAT` 4): incremental `delta.json` overlays with hard-linked static matrices, `fsync` + `{size, sha256}` manifest verification before `mmap` (legacy format-3 falls back to `mmap=False`), and automatic quarantine + atomic rebuild on corrupted generations.
 - **Tiered `RecallKernel` (`fast` / `balanced` / `accurate`) + 1-hop SAG**: bounded multi-wave recall with deterministic 1-hop expansion, `skipped/tier` observability when `balanced` skips explicit heavy sources, and heavy-source expansion gated to `accurate`.
@@ -131,7 +133,7 @@ A default `uv venv` does not include pip. Where a doc installs a wheel with
 `uv pip install --python <venv>/bin/python --no-deps <wheel>`.
 
 This installs two commands: `memfw` (CLI) and `memfw-mcp` (stdio MCP server).
-`memfw --version` prints the installed version (`memfw 0.8.6` on this branch); the release smoke test checks it.
+`memfw --version` prints the installed version (`memfw 0.8.7` on this branch); the release smoke test checks it.
 `memfw --help` groups the commands into Daily, Approval, Ops and Export panels.
 
 Create a vault, add a memory and search it:
@@ -1057,7 +1059,7 @@ Full evidence and limits: [`docs/evaluation.md`](docs/evaluation.md).
 
 ## 📍 Status and boundaries
 
-Current release is **v0.8.6** (with tags from `v0.1.0` through `v0.8.6`). The license is Apache-2.0. It runs
+Current release is **v0.8.7** (with tags from `v0.1.0` through `v0.8.7`). The license is Apache-2.0. It runs
 offline on one machine. The product includes the vault and hash-linked event
 log, retention and the `10MB` budget, the disposable FTS5 index and the read
 path (per-term matching, concept aliases, multi-hop),

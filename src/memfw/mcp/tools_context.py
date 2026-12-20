@@ -45,6 +45,8 @@ class ContextTools(GatewayBase):
         phase: Any = None,
         query: Any = None,
         session_ref: Any = None,
+        graded_detail: bool = False,
+        cache_friendly_order: bool = False,
         vault_yaml: VaultYamlSnapshot | None = None,
     ) -> dict[str, Any]:
         """``memory_context``. v1 (default): the original payload, unchanged.
@@ -105,6 +107,8 @@ class ContextTools(GatewayBase):
             phase=phase,
             query=query,
             session_ref=session_ref,
+            graded_detail=graded_detail,
+            cache_friendly_order=cache_friendly_order,
             app=caller_app,
             working_app_unpinned=working_app_unpinned,
             vault_yaml=request_snapshot(),
