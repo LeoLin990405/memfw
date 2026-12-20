@@ -12,14 +12,14 @@ Markdown 即真相 · 哈希链 JSONL 事件 · 可重建 FTS5 索引 · 先核�
 
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License"></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+"></a>
-<a href="#-现状与边界"><img src="https://img.shields.io/badge/release-v0.8.6-2563EB?style=flat-square" alt="v0.8.6"></a>
+<a href="#-现状与边界"><img src="https://img.shields.io/badge/release-v0.8.7-2563EB?style=flat-square" alt="v0.8.7"></a>
 <a href="#-mcp-工具"><img src="https://img.shields.io/badge/MCP-15_tools_(%2B3_opt--in),_3_resources_(%2B1_opt--in)-8B5CF6?style=flat-square" alt="15 MCP tools (+3 opt-in), 3 resources (+1 opt-in)"></a>
 <a href="#-会话库所有-agent-汇到一处"><img src="https://img.shields.io/badge/agent_readers-16-10B981?style=flat-square" alt="16 agent readers"></a>
 <a href="#-架构分层与端口"><img src="https://img.shields.io/badge/ports-13-0EA5E9?style=flat-square" alt="13 ports"></a>
 <a href="#-可选适配器"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#评估"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>当前版本：<strong>v0.8.6</strong>。0.8.0 的历史验证记录见<a href="docs/testing/0.8.0.md">0.8.0 测试记录</a>。</sub>
+<sub>当前版本：<strong>v0.8.7</strong>。0.8.0 的历史验证记录见<a href="docs/testing/0.8.0.md">0.8.0 测试记录</a>。</sub>
 
 </div>
 
@@ -62,7 +62,9 @@ agent CLI / 应用 ──reader──► 会话库（本地、已脱敏）
                                 只读，不写 vault
 ```
 
-**当前版本（`v0.8.6`）自 `v0.8.3` 以来的核心演进：**
+**当前版本（`v0.8.7`）自 `v0.8.3` 以来的核心演进：**
+
+- **Mirabase 启发上下文与 MCP 融合（`v0.8.7`）**：可选 `memfw-mcp --profile lean` / `--toolsets`（6 工具精简面，降低 50%–65%+ schema 体积，未启用工具 fail-closed 返回 `tool_not_enabled`）、Graded Detail 上下文编译器（`memory_context` 可选 `graded_detail` / `cache_friendly_order`：Prompt Cache 稳定前缀排序、三级 `full` → ±1 段 `excerpt` → 单行 `pointer` 退化、显式 `older than [cM]` 过期标注）、源文件编辑零空窗 `stale` 宽限期与零 LLM 原文哈希指针迁移（`src/memfw/curation/provenance_sync.py`），以及零联网五维上下文质量评测 **C5-Bench**（`python -m eval.c5_bench --json`）。
 
 - **BM25S 增量叠加 + mmap + 完整性自愈**（`memfw-adapter-bm25s`，`INDEX_FORMAT` 4）：静态矩阵硬链接复用 + `delta.json` 增量叠加，发布前对矩阵文件与目录执行 `fsync` 并记录 `{size, sha256}` 清单，加载前校验完整性（旧格式 3 回退 `mmap=False`），损坏代自动隔离并原子重建。
 - **分档 `RecallKernel`（`fast` / `balanced` / `accurate`）+ 1-hop SAG**：有界多波次召回与确定性一跳扩展；`balanced` 档跳过显式重型来源时记录 `skipped/tier` 而不误标 `partial=True`，仅 `accurate` 自动展开重型来源。
@@ -92,7 +94,7 @@ uv venv .venv && uv sync --frozen --extra dev   # 或：python -m venv .venv && 
 . .venv/bin/activate
 ```
 
-装好后有两个命令：`memfw`（命令行）和 `memfw-mcp`（stdio MCP 服务）。`memfw --version` 打印已安装的版本（当前分支为 `memfw 0.8.6`），发版冒烟测试会用它核对。`memfw --help` 把命令分成 Daily、Approval、Ops、Export 四组显示。
+装好后有两个命令：`memfw`（命令行）和 `memfw-mcp`（stdio MCP 服务）。`memfw --version` 打印已安装的版本（当前分支为 `memfw 0.8.7`），发版冒烟测试会用它核对。`memfw --help` 把命令分成 Daily、Approval、Ops、Export 四组显示。
 
 建一个 vault，加一条记忆，再搜出来：
 
@@ -625,7 +627,7 @@ memfw 用小 PR 推进，每个 PR 只做一件事；截至 2026-11-20，已有 
 
 ## 📍 现状与边界
 
-当前版本为 **v0.8.6**，包含 16 个会话 reader、BM25S 增量与完整性校验、分档 RecallKernel + 1-hop SAG、以及严格只读 LLM Wiki；0.7.0 与 0.8.0 的历史测试记录见 [`docs/testing/0.7.0.md`](docs/testing/0.7.0.md) 与 [`docs/testing/0.8.0.md`](docs/testing/0.8.0.md)，逐条变更见 [`CHANGELOG.md`](CHANGELOG.md)。
+当前版本为 **v0.8.7**，包含 16 个会话 reader、BM25S 增量与完整性校验、分档 RecallKernel + 1-hop SAG、严格只读 LLM Wiki、MCP 精简 Profile、Graded Detail 上下文编译、零空窗溯源迁移与 C5-Bench；0.7.0 与 0.8.0 的历史测试记录见 [`docs/testing/0.7.0.md`](docs/testing/0.7.0.md) 与 [`docs/testing/0.8.0.md`](docs/testing/0.8.0.md)，逐条变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 各版本加了什么、`main` 上已有什么、接下来做什么，见[迭代](#-迭代)。
 

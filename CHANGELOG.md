@@ -15,6 +15,16 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
+## [0.8.7] — 2026-12-20
+
+Adds four opt-in Mirabase-inspired context compilation, MCP slimming, provenance sync, and evaluation capabilities while preserving byte-identical closed-state defaults (#141).
+
+### Added
+- **MCP Toolset Profiles (`--profile lean` / `--toolsets`)** (`src/memfw/mcp/profiles.py`, `src/memfw/mcp/server.py`, `src/memfw/mcp/protocol.py`): opt-in schema slimming via `--profile lean` (`MEMFW_MCP_PROFILE`) exposing 6 high-signal tools (>50% schema size reduction in native mode, >65% in Fleet compat mode) and composable `--toolsets` (`MEMFW_MCP_TOOLSETS`) groups; fails closed on unknown profile/toolset (exit 2) and returns `tool_not_enabled` when calling disabled tools. Default unfiltered mode stays byte-identical.
+- **Graded Detail Context Compiler & Prompt-Cache Ordering** (`src/memfw/context/compiler.py`, opt-in `graded_detail` / `cache_friendly_order` on `memory_context`): places slow-changing prefixes (`anchor` → `core` → `memory` → `wiki`) ahead of volatile tails (`notes` → `conversations` → `changes`) with `prefix_fingerprint`, allocates 3-tier detail (`full` → query-focused ±1 paragraph `excerpt` with CJK support → single-line `pointer`) under `limit_tokens`, and explicitly tags superseded items (`newer_source: "older than [cM]"`).
+- **Source-Edit Zero-Gap `stale` Grace Window & Zero-LLM Pointer Migration** (`src/memfw/curation/provenance_sync.py`): deterministically migrates unchanged whitespace-normalized quotes to `new_version` with zero LLM calls, moves altered quotes into a recallable 6-hour `stale` grace window until atomic replacement (`replace_stale_atomically`) or expiry sweep (`sweep_expired_stale`), and preserves multi-source contradictions with `conflict_sources` rather than silently overwriting.
+- **C5-Bench 5-Dimensional Context Evaluator** (`eval/c5_bench.py`, `python -m eval.c5_bench --json`): zero-network, zero-LLM evaluator measuring **Complete / Current / Cited / Compact / Consistent** on compiled context packs with deterministic end-to-end synthetic fixtures.
+
 ## [0.8.6] — 2026-12-20
 
 Hardens the v0.8.5 BM25S / tiered RecallKernel / LLM Wiki fusion stack (#139).
