@@ -86,9 +86,9 @@ jobs:
           retention-days: 90
   checks:
     # The status the main branch requires. It always runs and passes only when
-    # lint and every pytest shard passed and the shards' manifests show the whole
-    # collected suite ran exactly once (.github/scripts/check-shards.py).
-    needs: [lint, pytest]
+    # lint, standalone-wheels and every pytest shard passed and the shards'
+    # manifests show the collected suite ran exactly once (check-shards.py).
+    needs: [lint, pytest, standalone-wheels]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
@@ -103,8 +103,9 @@ jobs:
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
   standalone-wheels:
-    # memfw-ports, memfw-recall, memfw-pipeline and the adapters build as wheels and pass the
-    # contract kit in a fresh venv without memfw (docs/ports-and-recall.md
+    # Verify the acceptance manifests and build all declared workspace members.
+    # Import the wheels outside the contract kit in the same fresh venv without
+    # memfw. The kit exercises ports, recall, pipeline and adapters (docs/ports-and-recall.md
     # section 1.1); the DeepSeek and QMD adapters run against their loopback
     # fakes only, the bm25s adapter on a throwaway vault with its pinned
     # dependencies, the Qdrant adapter against its loopback FakeQdrant, the OCR
@@ -124,12 +125,14 @@ jobs:
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
           version: '0.13.3'
+      - run: python3 scripts/memfw-spec-trace --check-manifest --out "$RUNNER_TEMP/spec-trace.json"
       - run: uv build --wheel --package memfw-ports -o "$RUNNER_TEMP/dist"
       - run: uv build --wheel --package memfw-recall -o "$RUNNER_TEMP/dist"
       - run: uv build --wheel --package memfw-catalog-contract -o "$RUNNER_TEMP/dist"
       - run: uv build --wheel --package memfw-catalog -o "$RUNNER_TEMP/dist"
       - run: uv build --wheel --package memfw-pipeline -o "$RUNNER_TEMP/dist"
       - run: uv build --wheel --package memfw-wiki-gate -o "$RUNNER_TEMP/dist"
+      - run: uv build --wheel --package memfw-mcp-stdio -o "$RUNNER_TEMP/dist"
       - run: uv build --wheel --package memfw-adapter-deepseek -o "$RUNNER_TEMP/dist"
       - run: uv build --wheel --package memfw-adapter-bm25s -o "$RUNNER_TEMP/dist"
       - run: uv build --wheel --package memfw-adapter-qdrant -o "$RUNNER_TEMP/dist"
@@ -139,9 +142,14 @@ jobs:
       - run: uv build --wheel --package memfw-adapter-langextract -o "$RUNNER_TEMP/dist"
       - run: uv build --wheel --package memfw-adapter-lightrag -o "$RUNNER_TEMP/dist"
       - run: uv build --wheel --package memfw-adapter-graphrag -o "$RUNNER_TEMP/dist"
+      - run: uv build --wheel --package memfw-adapter-remote -o "$RUNNER_TEMP/dist"
+      - run: uv build --wheel --package memfw-adapter-ocr-ingest -o "$RUNNER_TEMP/dist"
       - run: uv build --wheel --package memfw-adapter-tailnet -o "$RUNNER_TEMP/dist"
       - run: uv build --wheel --package memfw-adapter-wikigen -o "$RUNNER_TEMP/dist"
       - run: uv venv --python 3.11 "$RUNNER_TEMP/wheel-venv"
       - run: uv pip install --python "$RUNNER_TEMP/wheel-venv/bin/python" bm25s==0.3.16 jieba==0.42.1 PyYAML==6.0.3 numpy==2.4.6
       - run: uv pip install --python "$RUNNER_TEMP/wheel-venv/bin/python" --no-index "$RUNNER_TEMP"/dist/*.whl
+      - run: |
+          "$RUNNER_TEMP/wheel-venv/bin/python" -I -c \
+            "import memfw_catalog, memfw_catalog_contract, memfw_mcp_stdio, memfw_adapter_remote, memfw_adapter_ocr_ingest"
       - run: '"$RUNNER_TEMP/wheel-venv/bin/python" -I tests/standalone/wheel_smoke.py --recall --deepseek --bm25s --qdrant --qmd --ocr --pageindex --langextract --lightrag --graphrag --pipeline --tailnet --wikigen --wiki-gate'

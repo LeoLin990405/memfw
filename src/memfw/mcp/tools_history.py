@@ -23,10 +23,13 @@ class HistoryTools(GatewayBase):
 
         The same visibility as the conversation tools (``Runtime.history_scoped``):
         a source named after an app in ``conversation_optout.agents`` or with
-        ``readable: false`` is never returned, and the caller's own rule applies
-        (opted out or ``can_read: false`` is refused; a ``can_read`` list narrows
-        the sources). The index keeps every configured source, so hidden ones are
-        filtered per query.
+        ``readable: false`` is never returned, an app not listed under
+        ``conversation_share.apps`` is not returned when ``default.readable`` is
+        false (default deny), and the caller's own rule applies (opted out or
+        ``can_read: false`` is refused; a ``can_read`` list narrows the sources).
+        Unlike the conversation tools, history is not gated by
+        ``conversation_share.enabled``. The index keeps every configured source,
+        so hidden ones are filtered per query.
         """
         return self.runtime.history_scoped(
             self._repo(),

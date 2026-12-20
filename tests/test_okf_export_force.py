@@ -147,13 +147,17 @@ def _case_insensitive(tmp_path: Path) -> bool:
         probe.rmdir()
 
 
-def test_scratch_dir_differing_only_in_case_from_vault_is_refused(tmp_path: Path) -> None:
+def test_vault_named_like_the_old_scratch_path_is_left_alone(tmp_path: Path) -> None:
+    # Before, ``<output>.tmp`` was the scratch path, so a vault called ``b.tmp``
+    # made ``export B`` refuse. Scratch is now a unique sibling the export
+    # creates itself, so the vault can never be it: the export proceeds and the
+    # vault stays byte-identical.
     if not _case_insensitive(tmp_path):
         pytest.skip("file system is case-sensitive")
     root = _vault(tmp_path, "b.tmp")
     before = _snapshot(root)
-    with pytest.raises(ValueError, match="vault"):
-        export_okf(root, tmp_path / "B", force=True)
+    result = export_okf(root, tmp_path / "B", force=True)
+    assert result.valid
     assert _snapshot(root) == before
 
 

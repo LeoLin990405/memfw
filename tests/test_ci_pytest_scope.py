@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import ModuleType
@@ -33,7 +34,8 @@ PLAIN_NODES = (
     "tests/sub/test_gamma.py::TestCase::test_one",
     "tests/sub/test_gamma.py::test_param[a]",
 )
-SUCCESS = {"lint": {"result": "success"}, "pytest": {"result": "success"}}
+REQUIRED_JOBS = ["lint", "pytest", "standalone-wheels"]
+SUCCESS = {job: {"result": "success"} for job in REQUIRED_JOBS}
 
 
 def _load(name: str) -> ModuleType:
@@ -378,7 +380,7 @@ def test_checks_passes_a_complete_run(
     assert "2 of 2 shard reports" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("job", ["lint", "pytest"])
+@pytest.mark.parametrize("job", REQUIRED_JOBS)
 @pytest.mark.parametrize("result", ["failure", "cancelled", "skipped"])
 def test_checks_fails_when_a_needed_job_did_not_succeed(
     runner: ModuleType,
@@ -540,9 +542,9 @@ def test_every_shard_uploads_its_report_and_shard_one_the_latency_record() -> No
     assert "matrix.shard == 1" in record["if"]
 
 
-def test_checks_always_runs_after_lint_and_every_shard() -> None:
+def test_checks_always_runs_after_all_required_jobs() -> None:
     checks = _workflow()["jobs"]["checks"]
-    assert checks["needs"] == ["lint", "pytest"]
+    assert checks["needs"] == REQUIRED_JOBS
     assert checks["if"].replace(" ", "") == "${{always()}}"
     run = [step for step in checks["steps"] if "run" in step]
     assert run[-1]["run"].startswith("python3 .github/scripts/check-shards.py")
@@ -551,6 +553,23 @@ def test_checks_always_runs_after_lint_and_every_shard() -> None:
         step for step in checks["steps"] if "download-artifact" in str(step.get("uses", ""))
     )
     assert download["with"]["pattern"] == "pytest-report-*"
+
+
+def test_standalone_wheels_checks_manifests_and_builds_every_workspace_member() -> None:
+    job = _workflow()["jobs"]["standalone-wheels"]
+    runs = [
+        step["run"]
+        for step in job["steps"]
+        if "run" in step and "if" not in step and not step.get("continue-on-error")
+    ]
+    assert (
+        'python3 scripts/memfw-spec-trace --check-manifest --out "$RUNNER_TEMP/spec-trace.json"'
+        in runs
+    )
+    workspace = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["uv"]["workspace"]
+    for member in workspace["members"]:
+        project = tomllib.loads((ROOT / member / "pyproject.toml").read_text())["project"]
+        assert f'uv build --wheel --package {project["name"]} -o "$RUNNER_TEMP/dist"' in runs
 
 
 def test_lint_runs_ruff_and_mypy_and_the_shards_do_not() -> None:

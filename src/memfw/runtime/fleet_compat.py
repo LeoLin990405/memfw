@@ -4390,23 +4390,64 @@ class FleetCompatEngine:
             )
         except (RecallAdapterError, MemfwError, OSError, ValueError):
             return None
-        if wiring.notes is None:
+        notes = wiring.notes
+        if notes is None or notes.tenant != self._tenant:
             return None
+        tenant = notes.tenant
+        live_tenant_matches = self._live_note_matches_tenant
         try:
-            notes_root = wiring.notes.root.expanduser().resolve()
-            notes_db = wiring.notes.index.expanduser()
+            notes_root = notes.root.expanduser().resolve()
+            notes_db = notes.index.expanduser()
             if not notes_root.is_dir() or not notes_db.is_file():
                 return None
             allow_remote = self._runtime.embedding_allow_remote(repository, vault_yaml=vault_yaml)
-            index = NotesIndex(
+
+            class TenantNotesIndex(NotesIndex):
+                def _filters(
+                    self,
+                    connection: sqlite3.Connection,
+                    **kwargs: Any,
+                ) -> tuple[list[str], list[object]]:
+                    # FTS treats join errors as no matches. Verify the tenant join
+                    # separately so a damaged index still reports a backend error.
+                    connection.execute(
+                        "SELECT n.frontmatter FROM sections s "
+                        "JOIN notes n ON n.id=s.note_id LIMIT 0"
+                    )
+                    clauses, params = super()._filters(connection, **kwargs)
+                    # Scope candidates before ranking/limits, including local recall.
+                    clauses.append(
+                        "(json_type(n.frontmatter, '$.tenant') IS NULL OR "
+                        "(json_type(n.frontmatter, '$.tenant') = 'text' AND "
+                        "json_extract(n.frontmatter, '$.tenant') = ?))"
+                    )
+                    params.append(tenant)
+                    return clauses, params
+
+                def search(self, query: str, **kwargs: Any) -> list[NoteHit]:
+                    hits = super().search(query, **kwargs)
+                    return [hit for hit in hits if live_tenant_matches(notes_root, hit.path)]
+
+            index = TenantNotesIndex(
                 notes_db,
                 embedder=None,
                 allow_remote=allow_remote,
-                legacy_privacy_default=wiring.notes.legacy_privacy,
+                legacy_privacy_default=notes.legacy_privacy,
             )
         except (OSError, ValueError, RuntimeError, MemfwError):
             return None
-        return notes_root, index, wiring.notes.legacy_privacy, None
+        return notes_root, index, notes.legacy_privacy, None
+
+    def _live_note_matches_tenant(self, root: Path, path: str) -> bool:
+        """A note may have moved to another tenant since indexing."""
+        rel = _clean_safe_note_rel(path)
+        if rel is None:
+            return False
+        try:
+            raw = _open_regular_under_root(root / rel, root, max_bytes=_MAX_MEMORY_FILE_BYTES)
+        except (OSError, ValueError):
+            return False
+        return bool(self._runtime._note_matches_tenant(raw.decode("utf-8", errors="replace")))
 
     def _notes_request_config(self) -> tuple[Path, VaultYamlSnapshot]:
         root = self._root
@@ -4964,6 +5005,23 @@ class FleetCompatEngine:
             else self._runtime.embedding_allow_remote(vault_yaml=snapshot)
         )
 
+        # Request fields may narrow the bound tenant, never select another one.
+        tenant = self._tenant
+        if (args.get("tenant") is not None and tenant_arg != tenant) or (
+            meta_arg and meta_arg.get("tenant", tenant) != tenant
+        ):
+            return {"ok": False, "error": "tenant does not match the local notes scope"}
+
+        if is_local_gw:
+            notes = self._runtime.recall_wiring(vault_yaml=snapshot).notes
+            if (notes.tenant if notes is not None else "") != tenant:
+                return {"ok": False, "error": "tenant does not match the local notes scope"}
+
+        def admit_scoped_note(hit: NoteHit) -> bool:
+            if is_local_gw and not self._live_note_matches_tenant(notes_root, hit.path):
+                return False
+            return admit_note(hit)
+
         retriever = NotesRetriever(
             notes_index,
             config=RetrievalConfig(
@@ -4977,14 +5035,14 @@ class FleetCompatEngine:
             reranker=reranker,
             trace_store=trace_store,
             allow_remote=allow_remote,
-            admit=admit_note,
+            admit=admit_scoped_note,
         )
         note_scope: dict[str, Any] = {"path_admit": admit_path} if readonly.has_cjk(query) else {}
         result = retriever.search(
             query,
             limit=limit,
             task_id=task_id,
-            tenant=tenant_arg,
+            tenant=tenant,
             source=str(args.get("source") or ""),
             path_prefix=path_prefix,
             tags=tags_arg,

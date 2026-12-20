@@ -18,7 +18,7 @@ from typing import Any, Concatenate, ParamSpec, TypeVar, cast
 
 from ..core.context import RepositoryHost
 from ..core.errors import IntegrityError
-from ..core.models import EventKind, Tier
+from ..core.models import MEMORY_EVENT_KINDS, EventKind, Tier
 from ..core.ops_config import attachment_projection_cache_root
 from ..core.vault_yaml import MAX_VAULT_YAML_BYTES, VaultYamlReadError, read_vault_yaml_bytes
 
@@ -61,6 +61,34 @@ class VaultUnreadableError(OSError):
 
     def __init__(self, message: str = "vault_unreadable") -> None:
         super().__init__(message)
+
+
+_KNOWLEDGE_CARD_OPERATIONS = frozenset(
+    {"create_knowledge_card", "validate_knowledge_cards", "repoint_knowledge_sources"}
+)
+
+
+def _claim_creation(host: RepositoryHost, identifier: str, digest: str) -> None:
+    """Bind a checked-absent path to its intended bytes before the first write."""
+    manifest = getattr(host._mutation_local, "manifest", None)
+    if manifest is None:
+        return
+    manifest["claims"].append(identifier)
+    manifest["claim_hashes"][identifier] = digest
+    host._atomic_write(host.pending_path, json.dumps(manifest, sort_keys=True).encode("utf-8"))
+
+
+def _matches_version(path: Path, hashes: set[str]) -> bool:
+    """A target or an id alone never proves ownership of the current bytes."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        if hashes and hashlib.sha256(path.read_bytes()).hexdigest() in hashes:
+            return True
+    except FileNotFoundError:
+        return False
+    _LOG.warning("recovery kept %s: no matching transaction or deleted version", path.name)
+    return False
 
 
 P = ParamSpec("P")
@@ -113,6 +141,8 @@ def _serialized(
                 "before_ids": before_ids,
                 "before_log_hash": hashlib.sha256(before_events).hexdigest(),
                 "archive_id": str(args[0]) if operation == "cold_archive" and args else None,
+                "claims": [],
+                "claim_hashes": {},
             }
             if operation == "configure":
                 before_config = read_vault_yaml_bytes(self.root) or b""
@@ -123,6 +153,7 @@ def _serialized(
                 json.dumps(manifest, sort_keys=True).encode("utf-8"),
             )
             self._mutation_local.depth = 1
+            self._mutation_local.manifest = manifest
             try:
                 self._mutation_local.event_cache = self.events()
                 event_cache_start = len(self._mutation_local.event_cache)
@@ -154,6 +185,8 @@ def _serialized(
                 return result
             finally:
                 self._mutation_local.depth = 0
+                if hasattr(self._mutation_local, "manifest"):
+                    del self._mutation_local.manifest
                 if hasattr(self._mutation_local, "event_cache"):
                     del self._mutation_local.event_cache
                 if hasattr(self._mutation_local, "event_memory_ids"):
@@ -252,7 +285,10 @@ class TransactionMixin:
             memory_id = target_event.memory_id if target_event else None
         if operation in {"create_knowledge_card", "repoint_knowledge_sources"} and args:
             memory_id = str(args[0])
-        if operation == "decide_proposal" and kwargs.get("payload"):
+        if operation in {"decide_proposal", "apply_proposal"} and kwargs.get("payload"):
+            # An approved proposal may carry a DELETE (or an update). Without the
+            # target here an interrupted run leaves recovery nothing to reconcile
+            # or to replay the derived-store cascade for.
             memory_id = kwargs["payload"].get("memory_id")
         if operation == "create_knowledge_card":
             memory_ids = [str(args[0])] if args else []
@@ -368,15 +404,30 @@ class TransactionMixin:
             return cleaned
         try:
             manifest = json.loads(self.pending_path.read_text(encoding="utf-8"))
-            targets = [self._check_id(item) for item in manifest.get("targets", [])]
-            if manifest.get("operation") in {"add", "add_many"} and self.memories_dir.exists():
-                prior = set(manifest.get("before_ids", []))
-                targets.extend(
-                    self._check_id(p.stem)
-                    for p in self.memories_dir.glob("*.md")
-                    if p.stem not in prior
-                )
+            targets = []
+            for item in manifest.get("targets", []):
+                try:
+                    targets.append(self._check_id(item))
+                except IntegrityError:
+                    # fsck inventories even invalid filenames for quarantine.
+                    # They can never be valid recovery or history targets.
+                    if manifest.get("operation") != "fsck":
+                        raise
+            # A file that merely appeared since ``before_ids`` is NOT evidence: an
+            # external tool can drop one at any time. Only ids the transaction
+            # claimed before writing are added as ownable targets.
+            raw_claims = manifest.get("claims", [])
+            if not isinstance(raw_claims, list) or not all(
+                isinstance(item, str) for item in raw_claims
+            ):
+                raise ValueError("Invalid claims")
+            claims = {self._check_id(item) for item in raw_claims}
+            targets.extend(claims)
             targets = sorted(set(targets))
+            hashes = manifest.get("claim_hashes", {})
+            if not isinstance(hashes, dict):
+                raise ValueError("Invalid claim hashes")
+            claim_hashes = {key: hashes[key] for key in claims if isinstance(hashes.get(key), str)}
         except (OSError, ValueError, TypeError) as exc:
             raise IntegrityError("Pending transaction manifest is invalid") from exc
         self._recovering = True
@@ -387,11 +438,9 @@ class TransactionMixin:
             if event_list:
                 self._seed_event_cursor(len(event_list), event_list[-1].event_hash)
             changed: list[str] = []
+            proposal_deleted: list[str] = []
             for memory_id in targets:
-                if manifest.get("operation") in {
-                    "create_knowledge_card",
-                    "validate_knowledge_cards",
-                }:
+                if manifest.get("operation") in _KNOWLEDGE_CARD_OPERATIONS:
                     card_path = self.root / "knowledge" / "cards" / f"{memory_id}.md"
                     knowledge_events = [
                         event
@@ -405,8 +454,10 @@ class TransactionMixin:
                         }
                     ]
                     if not knowledge_events:
-                        if card_path.exists():
-                            card_path.unlink()
+                        if memory_id in claim_hashes and _matches_version(
+                            card_path, {claim_hashes[memory_id]}
+                        ):
+                            card_path.unlink(missing_ok=True)
                             changed.append(memory_id)
                         continue
                     expected_card_hash = knowledge_events[-1].after_hash
@@ -422,16 +473,42 @@ class TransactionMixin:
                 path = self._current_path(memory_id)
                 digest = state.get(memory_id)
                 if digest is None:
-                    if manifest.get("operation") == "delete" and path.exists():
-                        self._preserve_shared_body_before_erasure(memory_id)
-                    if path.exists():
-                        path.unlink()
+                    # Only a hard DELETE authorizes erasure of logged versions.
+                    # A missing key or an external deletion is not a hard DELETE.
+                    deleted = any(
+                        event.kind == EventKind.DELETE and event.memory_id == memory_id
+                        for event in event_list
+                    )
+                    owned_hashes = {
+                        digest
+                        for event in event_list
+                        if deleted
+                        and event.memory_id == memory_id
+                        and event.kind in MEMORY_EVENT_KINDS
+                        for digest in (event.before_hash, event.after_hash)
+                        if digest is not None
+                    }
+                    claimed = memory_id in claim_hashes and memory_id not in state
+                    if claimed:
+                        owned_hashes.add(claim_hashes[memory_id])
+                    if _matches_version(path, owned_hashes):
+                        if deleted:
+                            self._preserve_shared_body_before_erasure(memory_id)
+                        path.unlink(missing_ok=True)
                         changed.append(memory_id)
-                    if manifest.get("operation") == "add":
+                    if claimed:
+                        # Initial versions only create an empty history directory.
+                        # Never recursively remove unrelated files it now contains.
+                        history = self.history_dir / memory_id
+                        if (
+                            history.is_dir()
+                            and not history.is_symlink()
+                            and not any(history.iterdir())
+                        ):
+                            history.rmdir()
+                    if deleted:
                         shutil.rmtree(self.history_dir / memory_id, ignore_errors=True)
-                    if manifest.get("operation") == "delete":
-                        shutil.rmtree(self.history_dir / memory_id, ignore_errors=True)
-                        for quarantined in (self.root / ".quarantine").glob(f"{memory_id}-*.md"):
+                        for quarantined in self._quarantined_files(memory_id):
                             quarantined.unlink(missing_ok=True)
                         from ..storage import remove_memory_from_archives
 
@@ -439,11 +516,7 @@ class TransactionMixin:
                         self.index_path.unlink(missing_ok=True)
                         Path(f"{self.index_path}-wal").unlink(missing_ok=True)
                         Path(f"{self.index_path}-shm").unlink(missing_ok=True)
-                    if manifest.get("operation") == "delete" or any(
-                        event.kind == EventKind.DELETE and event.memory_id == memory_id
-                        for event in event_list
-                    ):
-                        # A DELETE is committed (directly, or inside an approved
+                        # The DELETE is committed (directly, or inside an approved
                         # proposal or another operation) but the interrupted run
                         # may not have reached the derived-store cascade; replay
                         # it (idempotent; each step fails on its own, never here).
@@ -454,6 +527,16 @@ class TransactionMixin:
                         except Exception:
                             _LOG.debug("delete cascade replay for %s failed", memory_id)
                             note_failure("cascade")
+                        if manifest.get("operation") == "apply_proposal":
+                            # ``apply_proposal`` deletes as ``human`` and preserves no
+                            # proposal, so erasing every proposal that targets the
+                            # memory is exactly what the interrupted run would have
+                            # done. Other operations choose what to preserve; those
+                            # are not guessed at here. The remaining steps of a real
+                            # delete (clearing ``superseded_by`` references, card
+                            # validation) are replayed after the manifest is removed.
+                            self._erase_target_proposals(memory_id, actor="human")
+                            proposal_deleted.append(memory_id)
                     continue
                 if self._has_version(memory_id, digest):
                     raw = self._read_version(memory_id, digest)
@@ -551,6 +634,28 @@ class TransactionMixin:
             # Keep the manifest until every reconcile above has returned.
             # Unlinking it first drops the attachment retry when a later step crashes.
             self.pending_path.unlink(missing_ok=True)
+            self._recovering = False
+            if proposal_deleted:
+                # The last two steps of a real ``delete``: they write (an update
+                # per dangling ``superseded_by``, card repairs), so they run as
+                # ordinary transactions once the manifest is gone and normal
+                # pending-manifest protection is back in force. If a cleanup
+                # transaction fails mid-write and leaves ``.pending.json``, stop
+                # immediately so subsequent work never overwrites recovery state.
+                from .operations import _clear_superseded_by_refs
+
+                for memory_id in proposal_deleted:
+                    _clear_superseded_by_refs(self, memory_id, actor="human")
+                    if self.pending_path.exists():
+                        raise IntegrityError(
+                            "Post-recovery cleanup left a pending transaction; run fsck"
+                        )
+                try:
+                    self.validate_knowledge_cards()
+                except Exception:
+                    if self.pending_path.exists():
+                        raise
+                    _LOG.warning("card validation after recovery failed; run fsck", exc_info=True)
             return changed
         finally:
             self._recovering = False

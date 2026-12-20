@@ -338,6 +338,119 @@ def test_kh_notes_in_another_tenant_are_dropped(tmp_path: Path) -> None:
     assert [row["path"] for row in alpha["notes"]] == ["ops/restore.md"]
 
 
+@pytest.mark.parametrize("entry", ["native", "notes_search", "notes_explore", "recall"])
+def test_scoped_notes_shared_index(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    entry: str,
+) -> None:
+    from memfw.mcp.server import Gateway
+    from tests.test_wire_fleet_notes_gateway import _call_tool
+
+    root, db = _notes(tmp_path)
+    paths = {"alpha": "ops/restore.md", "beta": "ops/secret.md"}
+    for owner, heading in (("alpha", "Restore drills"), ("beta", "Keys")):
+        (root / paths[owner]).write_text(
+            f"---\nprivacy: public\ntenant: {owner}\n---\n# {heading}\ncalibration {owner}only\n",
+            encoding="utf-8",
+        )
+    NotesIndex(db).index(root)
+
+    for owner, other in (("alpha", "beta"), ("beta", "alpha")):
+        repository = _kh_vault(
+            tmp_path / owner,
+            {"root": str(root), "index": str(db), "tenant": owner},
+        )
+        with repository.config_path.open("a", encoding="utf-8") as config:
+            config.write("mcp: {fleet_compat: true, notes_allow_local: true}\n")
+        for caller in (owner, other, ""):
+            if entry == "native":
+                payload = build_runtime(repository.root, tenant=caller).search(
+                    "calibration",
+                    limit=10,
+                    mode="two_stage",
+                )
+                rows = payload.get("notes", [])
+            else:
+                gw = Gateway(repository.root, tenant=caller, app="codex", fleet_compat=True)
+                args = {"query": "calibration"}
+                if entry != "recall":
+                    args.update(source="local", mode="fts")
+                payload, failed = _call_tool(gw, entry, args, capsys=capsys)
+                assert not failed, payload
+                rows = payload["results"]
+            assert [row["path"] for row in rows] == ([paths[owner]] if caller == owner else [])
+            assert other + "only" not in json.dumps(payload)
+            if caller != owner:
+                assert owner + "only" not in json.dumps(payload)
+
+
+def test_scoped_notes_rejects_tenant_override(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from memfw.mcp.server import Gateway
+    from tests.test_wire_fleet_notes_gateway import _call_tool
+
+    root, db = _notes(tmp_path)
+    repository = _kh_vault(tmp_path, {"root": str(root), "index": str(db), "tenant": "alpha"})
+    with repository.config_path.open("a", encoding="utf-8") as config:
+        config.write("mcp: {fleet_compat: true, notes_allow_local: true}\n")
+    gw = Gateway(repository.root, tenant="alpha", app="codex", fleet_compat=True)
+    args = {"query": "restore", "source": "local", "mode": "fts"}
+    for extra in ({"tenant": "beta"}, {"tenant": ""}, {"metadata": {"tenant": "beta"}}):
+        payload, _ = _call_tool(gw, "notes_search", {**args, **extra}, capsys=capsys)
+        assert payload["ok"] is False
+        assert not payload.get("results")
+        assert "monthly" not in json.dumps(payload)
+    payload, failed = _call_tool(gw, "notes_search", {**args, "tenant": "alpha"}, capsys=capsys)
+    assert not failed
+    assert [row["path"] for row in payload["results"]] == ["ops/restore.md"]
+
+
+def test_scoped_notes_rechecks_live_tenant_and_binds_trace(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from unittest.mock import Mock
+
+    from memfw.mcp.server import Gateway
+    from memfw.notes.mcp import NotesGateway
+    from tests.test_wire_fleet_notes_gateway import _call_tool
+
+    root, db = _notes(tmp_path)
+    repository = _kh_vault(tmp_path, {"root": str(root), "index": str(db), "tenant": "alpha"})
+    with repository.config_path.open("a", encoding="utf-8") as config:
+        config.write("mcp: {fleet_compat: true, notes_allow_local: true}\n")
+    injected = NotesGateway(root, db)
+    traces = Mock()
+    injected.feedback_store = traces
+    args = {"query": "restore", "source": "local", "mode": "fts", "task_id": "check"}
+    gateways = [
+        Gateway(repository.root, tenant="alpha", app="codex", fleet_compat=True, notes_gateway=g)
+        for g in (None, injected)
+    ]
+    for gw in gateways:
+        payload, failed = _call_tool(gw, "notes_search", args, capsys=capsys)
+        assert not failed
+        assert [row["path"] for row in payload["results"]] == ["ops/restore.md"]
+    trace = traces.record_trace.call_args.args[0]
+    assert trace.tenant == "alpha"
+    assert [hit.path for hit in trace.candidates] == ["ops/restore.md"]
+
+    # The index still contains the previous tenant's public section.
+    note = root / "ops/restore.md"
+    note.write_text(
+        "---\nprivacy: public\ntenant: beta\n---\n# Restore drills\nnew body\n",
+        "utf-8",
+    )
+    for gw in gateways:
+        payload, failed = _call_tool(gw, "notes_search", args, capsys=capsys)
+        assert not failed
+        assert payload["results"] == []
+    assert traces.record_trace.call_args.args[0].candidates == ()
+
+
 # --- defaults stay byte-identical --------------------------------------------------------
 
 
@@ -391,8 +504,14 @@ def test_a_vault_yaml_that_cannot_be_read_fails_closed(tmp_path: Path, damage: s
         assert context.value.diagnostic == "config_unreadable"
         with pytest.raises(RecallConfigError) as recall:
             runtime.recall(
-                repository, "backup target", limit=10, policy_name="strict", source="auto",
-                include_history=False, as_of=None, scope="memories",
+                repository,
+                "backup target",
+                limit=10,
+                policy_name="strict",
+                source="auto",
+                include_history=False,
+                as_of=None,
+                scope="memories",
             )
         assert recall.value.code == "bad_config"
         assert recall.value.diagnostic == "config_unreadable"
