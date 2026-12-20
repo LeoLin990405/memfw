@@ -15,7 +15,8 @@ Every answer is fail closed:
   ``visible`` rule (tenant, allowed sources, clearance);
 * an entry that fails any check reads as missing: ``wiki_get`` raises the same
   ``NotFoundError`` for an unknown id and a withheld one, and ``wiki_list`` /
-  ``wiki_search`` never count or name what was withheld.
+  ``wiki_search`` never count or name what was withheld. Their ``truncated``
+  flag reports only whether the approved-file scan exceeded ``MAX_SCANNED``.
 
 ``text`` is the verbatim extract of the source memory; ``source_id`` names the
 authoritative Markdown memory. A wiki page is derived data, never authority.
@@ -117,12 +118,16 @@ def _served(
 
 def _servable_entries(
     runtime: Runtime, repository: Repository, store: WikiStore, snapshot: VaultYamlSnapshot
-) -> list[WikiEntry]:
+) -> tuple[list[WikiEntry], bool]:
     clearance = clearance_for(runtime)
     legacy = repository.legacy_privacy_default()
     unified = repository.privacy_missing_unified()
+    approved = store.list("approved")
+    # Report only whether the approved-file scan was cut off. In particular, do
+    # not derive this flag from (or expose a count of) policy-withheld entries.
+    truncated = len(approved) > MAX_SCANNED
     found: list[WikiEntry] = []
-    for entry in store.list("approved")[:MAX_SCANNED]:
+    for entry in approved[:MAX_SCANNED]:
         document = _served(
             runtime,
             repository,
@@ -134,7 +139,7 @@ def _servable_entries(
         )
         if document is not None:
             found.append(entry)
-    return found
+    return found, truncated
 
 
 def _row(entry: WikiEntry) -> dict[str, Any]:
@@ -159,12 +164,13 @@ def wiki_list(
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
         raise ValueError("offset must be >= 0")
     repository, store, snapshot = _open(runtime, vault_yaml)
-    entries = _servable_entries(runtime, repository, store, snapshot)
+    entries, truncated = _servable_entries(runtime, repository, store, snapshot)
     page = entries[offset : offset + limit]
     return {
         "entries": [_row(entry) for entry in page],
         "next_offset": offset + limit if offset + limit < len(entries) else None,
         "authority": False,
+        "truncated": truncated,
     }
 
 
@@ -185,8 +191,9 @@ def wiki_search(
     repository, store, snapshot = _open(runtime, vault_yaml)
     wanted = tokens(query)
     scored: list[tuple[float, WikiEntry]] = []
+    entries, truncated = _servable_entries(runtime, repository, store, snapshot)
     if wanted:
-        for entry in _servable_entries(runtime, repository, store, snapshot):
+        for entry in entries:
             value = score(wanted, entry.title, entry.text)
             if value > 0:
                 scored.append((value, entry))
@@ -197,7 +204,7 @@ def wiki_search(
         row["score"] = value
         row["text"] = entry.text
         rows.append(row)
-    return {"entries": rows, "authority": False}
+    return {"entries": rows, "authority": False, "truncated": truncated}
 
 
 def wiki_get(

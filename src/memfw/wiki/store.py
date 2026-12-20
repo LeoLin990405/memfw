@@ -1,7 +1,9 @@
 """Wiki entries as Markdown files under ``<vault>/wiki/``, plus a derived index.
 
-The ``.md`` files are the authority. ``.derived/index.sqlite3`` is rebuilt from
-the approved ones whenever it is missing or its fingerprint no longer matches.
+The ``.md`` files are the authority. Writable readers rebuild
+``.derived/index.sqlite3`` whenever it is missing or its fingerprint no longer
+matches. Read-only readers use a matching index when available and otherwise
+fall back to the Markdown files without writing anything.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ import os
 import re
 import sqlite3
 import tempfile
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -190,7 +193,45 @@ class WikiStore:
             pass
         self.rebuild_index()
 
-    def index_rows(self) -> builtins.list[tuple[str, str, str, str, str, str, str]]:
+    def _approved_rows(self) -> builtins.list[tuple[str, str, str, str, str, str, str]]:
+        return [
+            (entry.id, entry.source_id, entry.tenant, entry.privacy, entry.source_hash,
+             entry.title, entry.text)
+            for entry in self.list("approved")
+        ]
+
+    def index_rows(
+        self, *, readonly: bool = False
+    ) -> builtins.list[tuple[str, str, str, str, str, str, str]]:
+        """Index rows, optionally without creating or updating derived state."""
+
+        if readonly:
+            try:
+                if (
+                    self.dir.is_symlink()
+                    or self.index_path.parent.is_symlink()
+                    or self.index_path.is_symlink()
+                    or not self.index_path.is_file()
+                ):
+                    return self._approved_rows()
+                uri = f"{self.index_path.absolute().as_uri()}?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True)) as db:
+                    row = db.execute(
+                        "select value from meta where key='fingerprint'"
+                    ).fetchone()
+                    if row is None or row[0] != self._fingerprint():
+                        return self._approved_rows()
+                    rows = db.execute(
+                        "select id, source_id, tenant, privacy, source_hash, title, text"
+                        " from entries order by id"
+                    ).fetchall()
+            except (OSError, sqlite3.Error, ValueError):
+                return self._approved_rows()
+            return [
+                (str(r[0]), str(r[1]), str(r[2]), str(r[3]), str(r[4]), str(r[5]), str(r[6]))
+                for r in rows
+            ]
+
         self.ensure_index()
         with sqlite3.connect(self.index_path) as db:
             rows = db.execute(

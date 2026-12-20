@@ -47,7 +47,7 @@ class WikiRecallProvider:
         if not wanted or limit <= 0:
             return []
         scored: list[tuple[float, str, str, str, str]] = []
-        for row in self.store.index_rows():
+        for row in self.store.index_rows(readonly=True):
             entry_id, source_id, row_tenant, privacy, digest, title, text = row
             if row_tenant != tenant or not admits(self.clearance, privacy):
                 continue
