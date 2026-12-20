@@ -61,6 +61,9 @@ from .vault_yaml import (
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+#: Names under ``.history/`` that belong to the store itself, not to a memory.
+#: Kept lowercase; ``_check_id`` compares case-folded.
+RESERVED_MEMORY_IDS = frozenset({"bodies"})
 
 if TYPE_CHECKING:
     from ..agents.models import Proposal, ProposalStatus
@@ -704,6 +707,12 @@ class Repository(
     def _check_id(self, memory_id: str) -> str:
         if not _ID_RE.fullmatch(memory_id):
             raise IntegrityError(f"Invalid memory id: {memory_id!r}")
+        if memory_id.casefold() in RESERVED_MEMORY_IDS:
+            # ``.history/<id>/`` is a memory's history; ``.history/bodies/`` is the
+            # shared body store. The same name would let a history prune or a
+            # recovery rollback of one erase the other. Case-folded because the
+            # default macOS/Windows file systems treat ``Bodies`` as ``bodies``.
+            raise IntegrityError(f"Memory id is reserved for internal storage: {memory_id!r}")
         path = (self.memories_dir / f"{memory_id}.md").resolve()
         if path.parent != self.memories_dir.resolve():
             raise IntegrityError("Memory path escapes the vault")

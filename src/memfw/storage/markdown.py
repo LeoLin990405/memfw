@@ -56,6 +56,20 @@ class MarkdownStorageMixin:
             raise IntegrityError("Invalid content hash")
         return self.history_dir / memory_id / f"{content_hash}.md"
 
+    def _quarantined_files(self: RepositoryHost, memory_id: str) -> list[Path]:
+        """Quarantine copies of exactly this memory (``<id>-<sha256>.md``).
+
+        A ``<id>-*.md`` glob would also match ``<id>-other-<sha256>.md``, a different
+        memory whose id starts with ``<id>-``; erasing one must not erase the other.
+        """
+
+        self._check_id(memory_id)
+        quarantine = self.root / ".quarantine"
+        if not quarantine.is_dir():
+            return []
+        pattern = re.compile(rf"{re.escape(memory_id)}-[0-9a-f]{{64}}\.md")
+        return sorted(path for path in quarantine.iterdir() if pattern.fullmatch(path.name))
+
     def _history_metadata_path(self: RepositoryHost, memory_id: str, content_hash: str) -> Path:
         return self._history_path(memory_id, content_hash).with_suffix(".meta.json")
 

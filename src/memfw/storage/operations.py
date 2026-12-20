@@ -46,7 +46,7 @@ from ..ports.privacy import (
 from ..storage import with_archived_body
 from ..storage.evidence import evidence_fsck_issues, gate_evidence_classes
 from ..storage.markdown import MarkdownStorageMixin
-from ..storage.transactions import _serialized
+from ..storage.transactions import _claim_creation, _serialized
 
 _LOG = logging.getLogger(__name__)
 
@@ -200,6 +200,11 @@ class MemoryOperationsMixin:
         # Only ``supersede`` passes one: the replacement keeps a hand-added key.
         document._sensitivity_key = _sensitivity_key
         markdown = self.render(document)
+        # Ownership evidence for recovery: ``path`` did not exist and the id has no
+        # event, checked above under the vault lock. Record that in the pending
+        # manifest BEFORE the first byte lands, so an interrupted add can remove
+        # exactly what it created and nothing it did not.
+        _claim_creation(self, identifier, sha256_text(markdown))
         digest = self._write_version(identifier, markdown)
         self._atomic_write(path, markdown.encode("utf-8"))
         event_details = {"agent_id": agent_id, "signature": signature} if agent_id else {}
@@ -1133,7 +1138,7 @@ class MemoryOperationsMixin:
             _LOG.warning(
                 "body-object prune after deleting %s failed; run fsck", memory_id, exc_info=True
             )
-        for quarantined in (self.root / ".quarantine").glob(f"{memory_id}-*.md"):
+        for quarantined in self._quarantined_files(memory_id):
             quarantined.unlink(missing_ok=True)
         if self.archives_dir.exists():
             from ..storage import remove_memory_from_archives
@@ -1322,8 +1327,16 @@ class MemoryOperationsMixin:
         issues: list[dict[str, str | None]] = []
         registered_deletions = False
         quarantine = self.root / ".quarantine"
-        for memory_id, expected_hash in expected.items():
-            path = self._current_path(memory_id)
+        for memory_id, expected_hash in list(expected.items()):
+            try:
+                path = self._current_path(memory_id)
+            except IntegrityError:
+                if expected_hash is not None:
+                    raise
+                # A quarantined invalid filename has a log entry but cannot
+                # become a managed path. Recheck new bytes below as untracked.
+                del expected[memory_id]
+                continue
             if expected_hash is None:
                 if path.exists():
                     raw = path.read_bytes()

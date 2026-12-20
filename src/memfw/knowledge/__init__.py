@@ -13,7 +13,7 @@ import yaml
 from memfw.core.errors import IntegrityError, NotFoundError
 from memfw.core.models import EventKind
 from memfw.ports.refs import normalize_object_ref, parse_object_ref
-from memfw.storage.transactions import _serialized
+from memfw.storage.transactions import _claim_creation, _serialized
 
 if TYPE_CHECKING:
     from memfw.core.context import RepositoryHost
@@ -185,6 +185,7 @@ class KnowledgeStoreMixin:
         )
         raw = KnowledgeStoreMixin._render_knowledge_card(card)
         digest = hashlib.sha256(raw).hexdigest()
+        _claim_creation(self, identifier, digest)
         self._atomic_write(path, raw)
         self._append_event(
             EventKind.KNOWLEDGE_CARD_CREATE,
