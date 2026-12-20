@@ -13,7 +13,7 @@ vault with an `attach` event cannot go back to 0.3.0) and moves two derived
 projections out of the vault; see the 0.4.0
 [Upgrade notes](#upgrade-notes), the 0.3.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
-`0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
+`0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade). Unreleased changes are listed under [`[Unreleased]`](#unreleased) at the end of this file; that section is kept at the end so the line numbers of earlier entries stay stable for `tests/docs_leak_allowlist.json`.
 
 ## [0.8.7] — 2026-12-20
 
@@ -22,31 +22,31 @@ Adds four opt-in Mirabase-inspired context compilation, MCP slimming, provenance
 ### Added
 - **MCP Toolset Profiles (`--profile lean` / `--toolsets`)** (`src/memfw/mcp/profiles.py`, `src/memfw/mcp/server.py`, `src/memfw/mcp/protocol.py`): opt-in schema slimming via `--profile lean` (`MEMFW_MCP_PROFILE`) exposing 6 high-signal tools (>50% schema size reduction in native mode, >65% in Fleet compat mode) and composable `--toolsets` (`MEMFW_MCP_TOOLSETS`) groups; fails closed on unknown profile/toolset (exit 2) and returns `tool_not_enabled` when calling disabled tools. Default unfiltered mode stays byte-identical.
 - **Graded Detail Context Compiler & Prompt-Cache Ordering** (`src/memfw/context/compiler.py`, opt-in `graded_detail` / `cache_friendly_order` on `memory_context`): places slow-changing prefixes (`anchor` → `core` → `memory` → `wiki`) ahead of volatile tails (`notes` → `conversations` → `changes`) with `prefix_fingerprint`, allocates 3-tier detail (`full` → query-focused ±1 paragraph `excerpt` with CJK support → single-line `pointer`) under `limit_tokens`, and explicitly tags superseded items (`newer_source: "older than [cM]"`).
-- **Source-Edit Zero-Gap `stale` Grace Window & Zero-LLM Pointer Migration** (`src/memfw/curation/provenance_sync.py`): deterministically migrates unchanged whitespace-normalized quotes to `new_version` with zero LLM calls, moves altered quotes into a recallable 6-hour `stale` grace window until atomic replacement (`replace_stale_atomically`) or expiry sweep (`sweep_expired_stale`), and preserves multi-source contradictions with `conflict_sources` rather than silently overwriting.
+- **In-memory provenance helpers** (`src/memfw/curation/provenance_sync.py`): the library has no runtime caller or persistent state in this release. It deterministically migrates unchanged whitespace-normalized quotes to `new_version` with zero LLM calls, moves altered quotes into a recallable 6-hour `stale` grace window until atomic replacement (`replace_stale_atomically`) or expiry sweep (`sweep_expired_stale`), and preserves multi-source contradictions with `conflict_sources` rather than silently overwriting.
 - **C5-Bench 5-Dimensional Context Evaluator** (`eval/c5_bench.py`, `python -m eval.c5_bench --json`): zero-network, zero-LLM evaluator measuring **Complete / Current / Cited / Compact / Consistent** on compiled context packs with deterministic end-to-end synthetic fixtures.
 
 ## [0.8.6] — 2026-12-20
 
-Hardens the v0.8.5 BM25S / tiered RecallKernel / LLM Wiki fusion stack (#139).
+Hardens the v0.8.5 BM25S / tiered RecallKernel / extractive wiki fusion stack (#139).
 
 ### Added
 - **BM25S model file integrity & fsync (`INDEX_FORMAT` 3 → 4)** (`packages/adapters/memfw-adapter-bm25s`): `fsync`s every `*.index.*` matrix file and directory before atomic publish, writes a `{size, sha256}` inventory to `manifest.json` while keeping `docs.json` schema unchanged for closed-state forget-residue parity, verifies files before `bm25s.BM25.load(mmap=True)`, and selects the newest matching base generation by `mtime_ns` descending.
 - **BM25S automatic corruption quarantine & rebuild**: `Bm25sProvider.refresh()` catches `ModelIntegrityError` from `store.load()` and falls through to `store.update()` + `store.save()`, quarantining truncated or tampered generations before atomically publishing a clean rebuild; legacy format-3 generations without `model_files` fail closed to eager `mmap=False`.
-- **LLM Wiki strict read-only recall & truncation observability** (`src/memfw/wiki/`, `src/memfw/runtime/wiki.py`): `WikiStore.index_rows(readonly=True)` uses SQLite `mode=ro` and falls back to in-memory Markdown scanning on missing, stale, or read-only (`0o555`) vaults without writing; runtime wiki tools surface `truncated: bool` without leaking withheld page counts.
+- **Extractive wiki strict read-only recall & truncation observability** (`src/memfw/wiki/`, `src/memfw/runtime/wiki.py`): `WikiStore.index_rows(readonly=True)` uses SQLite `mode=ro` and falls back to in-memory Markdown scanning on missing, stale, or read-only (`0o555`) vaults without writing; runtime wiki tools surface `truncated: bool` without leaking withheld page counts.
 - **Recall `balanced` tier observability & parameter parity** (`src/memfw/recall/`, `src/memfw/runtime/`): records `SourceScope(name, "skipped", "tier", 0, 0)` (registered in `SKIP_REASONS`) without flipping `partial=True` when `tier="balanced"` receives explicit heavy sources; expands `HEAVY_SOURCES` exclusively on `tier="accurate"`; fixed-wave tiers reject invalid `rounds` with `ValueError` and cleanly ignore `shadow_*` hooks.
 
 ## [0.8.5] — 2026-12-19
 
-Fuses BM25S delta+mmap indexing, tiered `RecallKernel` with 1-hop SAG escalation, and LLM Wiki (W1–3) with OKF/MCP integration (#138).
+Fuses BM25S delta+mmap indexing, tiered `RecallKernel` with 1-hop SAG escalation, and the extractive wiki (W1–3) with OKF/MCP integration (#138). The date above records the work (#138 `130dbe32`). It first shipped with `v0.8.6` (`2daf910b`, 2026-12-20). There was no separate `v0.8.5` tag.
 
 ### Added
 - **BM25S delta overlay & mmap loading** (`packages/adapters/memfw-adapter-bm25s`): reuses static matrix hard links across incremental updates via `delta.json` tombstones and token overlays, compacts automatically above `delta_threshold`, and supports optional `include_cards` / `include_wiki` with source revocation checks.
 - **Tiered `RecallKernel` (`fast` / `balanced` / `accurate`) + 1-hop SAG** (`src/memfw/recall/sag.py`, `src/memfw/recall/escalate.py`, `packages/memfw-recall`): bounded multi-wave recall with deterministic 1-hop entity/edge expansion, accurate-tier heavy-source gating (`pageindex`, `lightrag`, `graphrag`), and caller clearance preservation across native and Fleet-compatible search paths.
-- **LLM Wiki (W1–3) + OKF/MCP** (`src/memfw/wiki/`, `src/memfw/runtime/wiki.py`): curated Markdown wiki pages under `wiki/` with symlink guards, approval/clearance enforcement, optional OKF export (`--include-wiki` intersecting `--clearance`), and MCP recall/read tools.
+- **Extractive wiki (W1–3) + OKF/MCP** (`src/memfw/wiki/`, `src/memfw/runtime/wiki.py`): curated Markdown wiki pages under `wiki/` with symlink guards, approval/clearance enforcement, optional OKF export (`--include-wiki` intersecting `--clearance`), and MCP recall/read tools.
 
 ## [0.8.4] — 2026-12-19
 
-P0 security, transaction, privacy, and CI release-readiness hardening plus Dream `SystemOneShadow` MVP (#136, #137).
+P0 security, transaction, privacy, and CI release-readiness hardening plus Dream `SystemOneShadow` MVP (#136, #137). The date above records the work (#136 `930dae83`, #137 `5cbd58b0`). It first shipped with `v0.8.6` (`2daf910b`, 2026-12-20). There was no separate `v0.8.4` tag.
 
 ### Added & Fixed
 - **P0 release-blocker closures**: enforced transaction ownership on candidate/write operations, default-deny privacy gates on attachment proxies (`source_trust: "untrusted"` closing risk gap G4), OKF scratch-directory safety, Fleet busy-lock isolation, and CI gate portability.
@@ -483,7 +483,7 @@ details are under Fixed and Upgrade notes.
   `fix-fleet-recall-concurrency` (D3/D4), `fix-recall-access-readonly`,
   `add-conversation-sort-key-and-bigram-index`, `add-activity-feed` (phase A
   r3), `add-risk-matrix-runtime-arm` and the optional
-  `wire-candidates-invocation-clock`.
+  `wire-candidates-invocation-clock`. Their status is tracked in [`docs/ROADMAP.md`](docs/ROADMAP.md).
 - `add-experience-store` r12 and the router and projection work that merges
   onto it follow the release plan's schedule for the experience store (a
   later 0.8.x or 0.9.0). `decouple-kb-from-core` P0 belongs to the 0.9.0
@@ -2101,7 +2101,7 @@ The cascade never changes a store under another key that it cannot prove is this
    delete `~/.local/share/memfw/adapters/bm25s/<key>/.tmp-<...>/`; nothing reads it.
 4. Run `memfw forget residue <id> -r <vault>` again until it is clean.
 
-## [0.8.1] — 2026-12-03
+## [0.8.1] — 2026-12-08
 
 ### Fixed
 
@@ -2331,11 +2331,11 @@ Published from `main` at `9f8ecc93` under the signed `v0.8.0` tag.
   included in this record.
 - The [0.8.0 test record](docs/testing/0.8.0.md) documents the preview candidate.
 
-## [0.7.0] — 未发布
+## [0.7.0] — 2026-12-01
 
-Candidate on `release/0.7.0-merge` (tested at `1d0875f8`). Not merged to
-`main`, not tagged, and not published. The date is left blank until the
-release is cut.
+Released: the `v0.7.0` tag points at `8051577c` on `main`, tag date
+2026-12-01. The text below was written for the candidate on
+`release/0.7.0-merge` (tested at `1d0875f8`, absent from this history).
 
 ### Added
 
@@ -2483,14 +2483,14 @@ release is cut.
 
 Test results are in `docs/testing/0.7.0.md`.
 
-## [0.6.0] — 未发布
+## [0.6.0] — 2026-12-01
 
-Candidate on `release/0.6.0-r3` at `b7f1ee5f`, after four review rounds
-(Codex round 4: MERGE). Not merged to
-`main`, not tagged, and not published. The date is left blank until the
-release is cut. The package version is `0.6.0` (`pyproject.toml`,
-`memfw.__version__`, and the `memfw` and `memfw-notes` MCP `serverInfo`
-versions). The vault format is unchanged.
+Released: the candidate on `release/0.6.0-r3` at `b7f1ee5f`, after four review
+rounds (Codex round 4: MERGE), was merged; the `v0.6.0` tag points at
+`ced29f6f` on `main`, tag date 2026-12-01. The package version is `0.6.0`
+(`pyproject.toml`, `memfw.__version__`, and the `memfw` and `memfw-notes`
+MCP `serverInfo` versions). The vault format is unchanged, and the
+candidate text below is kept as written.
 
 Default `memory_search` mode is still `hybrid`. It does not call the recall
 kernel. `Runtime.build_recall_kernel()` builds the kernel, and
@@ -5415,3 +5415,25 @@ still said `0.1.0`, so this was never published as a numbered package.
 First standalone `memfw` core: the Markdown vault and hash-linked event log,
 retention, the disposable FTS5 index, the CLI and the local MCP server, with
 the repository extracted from the earlier Conductor tree.
+
+## [Unreleased]
+
+These documentation updates leave runtime defaults and the vault format unchanged.
+
+### Added
+
+- [`docs/ROADMAP.md`](docs/ROADMAP.md): the single live roadmap — phases, the
+  changes deferred from 0.8.3 and later, non-goals and the decisions still
+  open.
+
+### Changed
+
+- `README.md` and `README.zh-CN.md`: the release table lists every release
+  through `v0.8.7` (`0.6.0` and `0.7.0` are tagged and released; `0.8.4` and
+  `0.8.5` are untagged and shipped inside `v0.8.6`), the reader tables list
+  all 16 registered readers (`typeless` was missing), and the stale
+  "0.6.0 candidate" and "not yet released" passages now point at this file
+  and at `docs/ROADMAP.md`.
+- `CHANGELOG.md`: `0.8.4` and `0.8.5` record that they carry no tag and
+  shipped with `v0.8.6`; the `0.6.0` and `0.7.0` headings carry their tag
+  dates instead of 未发布.

@@ -13,9 +13,9 @@ Markdown is the source of truth · hash-linked JSONL events · rebuildable FTS5 
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License"></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+"></a>
 <a href="#-status-and-boundaries"><img src="https://img.shields.io/badge/release-v0.8.7-2563EB?style=flat-square" alt="v0.8.7"></a>
-<a href="#-mcp-tools"><img src="https://img.shields.io/badge/MCP-15_tools_(%2B3_opt--in),_3_resources_(%2B1_opt--in)-8B5CF6?style=flat-square" alt="15 MCP tools (+3 opt-in), 3 resources (+1 opt-in)"></a>
+<a href="#-mcp-tools"><img src="https://img.shields.io/badge/MCP-15_tools_(%2B10_opt--in),_3_resources_(%2B1_opt--in)-8B5CF6?style=flat-square" alt="15 MCP tools (+10 opt-in), 3 resources (+1 opt-in)"></a>
 <a href="#-conversation-store-every-agent-one-place"><img src="https://img.shields.io/badge/agent_readers-16-10B981?style=flat-square" alt="16 agent readers"></a>
-<a href="#-architecture-layers-and-ports"><img src="https://img.shields.io/badge/ports-13-0EA5E9?style=flat-square" alt="13 ports"></a>
+<a href="#-architecture-layers-and-ports"><img src="https://img.shields.io/badge/ports-14-0EA5E9?style=flat-square" alt="14 ports"></a>
 <a href="#-optional-adapters"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#evaluation"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
@@ -38,7 +38,7 @@ memfw is a local memory engine for AI agents. It does three jobs:
 1. **Keeps memories as files.** Every memory is a plain Markdown file in a vault folder, every
    change is appended to a hash-linked event log, and search runs on an index you can rebuild at
    any time.
-2. **Collects what agents said.** It reads the session stores of 15 agent CLIs and apps into one
+2. **Collects what agents said.** It reads the session stores of 16 agent CLIs and apps into one
    local, redacted conversation store, so any agent can search, read and continue another
    agent's work.
 3. **Turns that into better memory, carefully.** "Dream" passes check memories against the
@@ -77,11 +77,11 @@ agent CLIs / apps ──readers──► conversation store (local, redacted)
 
 **On this release (`v0.8.7`), highlights since `v0.8.3`:**
 
-- **Mirabase-inspired Context & MCP Fusion (`v0.8.7`)**: opt-in `memfw-mcp --profile lean` / `--toolsets` (6-tool slim surface cutting schema overhead >50%–65%, fail-closed `tool_not_enabled`), Graded Detail Context Compiler (`graded_detail` / `cache_friendly_order` on `memory_context`: stable prefix ordering, 3-tier `full` → ±1 paragraph `excerpt` → `pointer`, explicit `older than [cM]` staleness tags), Zero-Gap `stale` Grace Window & Zero-LLM quote-hash pointer migration (`src/memfw/curation/provenance_sync.py`), and zero-network **C5-Bench** (`python -m eval.c5_bench --json`) scoring Complete / Current / Cited / Compact / Consistent.
+- **Mirabase-inspired Context & MCP Fusion (`v0.8.7`)**: opt-in `memfw-mcp --profile lean` / `--toolsets` (6-tool slim surface cutting schema overhead >50%–65%, fail-closed `tool_not_enabled`), Graded Detail Context Compiler (`graded_detail` / `cache_friendly_order` on `memory_context`: stable prefix ordering, 3-tier `full` → ±1 paragraph `excerpt` → `pointer`, explicit `older than [cM]` staleness tags), in-memory provenance helpers awaiting runtime integration (`src/memfw/curation/provenance_sync.py`), and zero-network **C5-Bench** (`python -m eval.c5_bench --json`) scoring Complete / Current / Cited / Compact / Consistent.
 
 - **BM25S delta + mmap + integrity self-heal** (`memfw-adapter-bm25s`, `INDEX_FORMAT` 4): incremental `delta.json` overlays with hard-linked static matrices, `fsync` + `{size, sha256}` manifest verification before `mmap` (legacy format-3 falls back to `mmap=False`), and automatic quarantine + atomic rebuild on corrupted generations.
 - **Tiered `RecallKernel` (`fast` / `balanced` / `accurate`) + 1-hop SAG**: bounded multi-wave recall with deterministic 1-hop expansion, `skipped/tier` observability when `balanced` skips explicit heavy sources, and heavy-source expansion gated to `accurate`.
-- **LLM Wiki (W1–3) with strict read-only recall + OKF/MCP**: curated Markdown wiki pages with `mode=ro` SQLite + zero-write Markdown fallback on `0o555` vaults, `truncated: bool` observability without leaking withheld counts, and clearance-intersected OKF export (`--include-wiki`).
+- **Extractive wiki (W1–3) with strict read-only recall + OKF/MCP**: verbatim, cited extracts of memory sections under `wiki/` (no model is involved), staged, checked and approved from the CLI, with `mode=ro` SQLite + zero-write Markdown fallback on `0o555` vaults, `truncated: bool` observability without leaking withheld counts, and clearance-intersected OKF export (`--include-wiki`).
 - **P0 security hardening & Dream `SystemOneShadow` MVP**: transaction ownership, default-deny attachment proxy `source_trust: "untrusted"`, OKF scratch safety, Fleet busy-lock isolation, and opt-in shadow scoring for dream candidates.
 - **Core foundation (`v0.8.0`–`v0.8.3`)**: bounded recall kernel with pluggable `RecallProvider` adapters (FTS, conversations, QMD, bm25s, Qdrant, remote), unified note chunking, conversations v3, dream v0, searchable memory with separate change-event scopes, and privacy audit.
 
@@ -211,6 +211,7 @@ rebuild: it detects the missing tables and degrades instead (no temporal filteri
 | Epistemic and experience | `add` / `update --epistemic --causal --causal-record` (one write gate; `causal: verified` needs a human), `experience draft` / `from-github` / `invalidate` (reviewed experience points, staged as candidates), `eval causal [--multimodal]` |
 | Attachments | `attach add FILE [--embed \| --reference]`, `attach list` / `show` / `verify`, `attach detach` / `relink` / `purge` / `reown` / `scan`; `attach proxy import` / `list` / `show` / `budget` (see [Attachments](#-attachments-evidence-beyond-text)) |
 | Typed-edge graph | `graph rebuild`, `graph match --from X --path "about>broader*1..2><about" [--acyclic]` |
+| Wiki | `wiki stage` / `check` / `approve` / `list` / `reindex`: an extractive wiki (verbatim extracts of memory sections, no model); off by default for agents: the MCP tools need `mcp.wiki: true` |
 | Privacy | `add --privacy LEVEL`, `update --privacy LEVEL`, `privacy legacy-default [LEVEL]`, `privacy new-default [LEVEL]` (levels `public`, `shared`, `local-private`) |
 | Review gate | `candidates`, `candidate-apply [--apply]`, `candidates-expire` (30-day TTL, never deletes), `record-proposal`, `approve-proposal`, `review` |
 | Retention | `budget`, `forget` (`fifo`, `lru`, `decay`, `salience`, `consolidate_then_forget`), `forget requests` (deletion requests staged over HTTP), `forget residue ID` (read-only: is a forgotten memory gone from every projection?), `tiers` / `tiers plan` / `tier` (hot and cold), `cold-archive`, `cold-restore`, `layer` / `layer-set`, `consolidate` |
@@ -366,6 +367,7 @@ machine, including the isolated homes of orchestrated workers):
 | `minimax` | MiniMax Agent CLI | `~/.minimax/v2/sessions` |
 | `stepfun` | StepFun `stepcode` | `~/.stepcode/agent/sessions` |
 | `qwen` | Qwen Code CLI | `~/.qwen/projects` |
+| `typeless` | Typeless dictation app (local `history_v2` SQLite) | `~/Library/Application Support/Typeless`, `~/.config/Typeless`; `local-private` by default |
 
 Not readable: TRAE SOLO keeps its agent conversations in a database file that is not plain SQLite (it appears encrypted), so it has no reader.
 
@@ -560,8 +562,9 @@ evidence. See [`docs/dream.md`](docs/dream.md).
 ## 🤖 MCP tools
 
 `memfw-mcp --root VAULT --app NAME` serves one vault over stdio. It has no write tool for the
-vault itself. It lists 15 tools; three more appear only when switched on: `memory_used`, and
-`attachment_search` / `attachment_get`.
+vault itself. It lists 15 tools; ten more appear only when switched on: `memory_used`,
+`attachment_search` / `attachment_get`, `wiki_list` / `wiki_search` / `wiki_get`, `memory_cited_by`,
+`card_read`, and `working_update` / `working_read`.
 
 | Tool | Purpose |
 |---|---|
@@ -578,6 +581,7 @@ vault itself. It lists 15 tools; three more appear only when switched on: `memor
 | `dream_list` | this tenant's staged dreams, newest first |
 | `memory_used` (opt-in) | record which memories a session used; listed only with `runtime: {usage: {enabled: true}}` or `MEMFW_USAGE_SIGNAL=1`; writes a store outside the vault, never the vault |
 | `attachment_search`, `attachment_get` (opt-in) | search attachment text proxies; read one attachment's metadata and proxy segments (optionally within a locator); listed only with `mcp.attachments: true`; originals only with `mcp.local_originals: true` |
+| `wiki_list`, `wiki_search`, `wiki_get` (opt-in) | list, search and read approved wiki pages (verbatim extracts of memory sections, no model); read-only, filtered by tenant and clearance; listed only with `mcp.wiki: true` |
 
 It also serves three **MCP resources**, `memfw://context/core`, `memfw://context/handoff` and
 `memfw://context/topics` (`?policy=` and `?if_version=` accepted): each is that slot's v=2
@@ -798,21 +802,22 @@ and imports the kernel.
   build on an upward import, an unlisted same-layer import, a cycle, a library reference to
   `scripts/` or an unclassified module. Violations that existed when the guard landed sit in a
   shrink-only allowlist: it went from 25 entries to 1.
-- **Ports with swap drills.** `memfw.ports.PORT_VERSIONS` lists thirteen ports
-  (`PORTS_API_VERSION` 0.4.0). Eleven (`RecallProvider`, `Projector`, `Ingestor`, `Deriver`,
+- **Ports with swap drills.** `memfw.ports.PORT_VERSIONS` lists fourteen ports
+  (`PORTS_API_VERSION` 0.5.0). Eleven (`RecallProvider`, `Projector`, `Ingestor`, `Deriver`,
   `Clock`, `IdGen`, `ClaimVerifier`, `ClaimStager`, `ContextSlotProvider`, `UsageSink`,
   `ProjectionStore`) each have at least two implementations that pass the same
   `memfw.ports.testing` check (`tests/test_swap_drills.py`); the twelfth, `ModelBackend`, is
   checked against the extractive and DeepSeek backends (`tests/test_adapter_deepseek.py`); the
   thirteenth, `EntailmentChecker` (ports 0.4.0), has the contract check
-  `check_entailment_checker` and no implementation in memfw yet.
+  `check_entailment_checker` and no implementation in memfw yet; the fourteenth,
+  `WorkingGraphStore` (ports 0.5.0), is behind the SQLite store of the opt-in working graph.
   Stdlib-only reference implementations live in `memfw.ports.reference`; the Obsidian
   projection implements `Projector`, and the edge projection implements `ProjectionStore`
   (SQLite, with an in-memory reference). `memfw.ports.proxies` defines the attachment proxy
   format and its locators, with `check_proxy_import` for adapters. Ports 0.4.0 adds the LLM
   Wiki contracts: `Citation.ref` (`mem:`, `kh:`, `att:` and `wiki:` refs, `memfw.ports.refs`),
   the `memfw-wiki-page/1` and `memfw-wiki-job/1` formats (`memfw.ports.wiki`) and
-  `check_wiki_page`; nothing in memfw uses them yet
+  `check_wiki_page`; the built-in extractive wiki runs without the optional generator
   ([`docs/ports-and-recall.md`](docs/ports-and-recall.md) §2.9).
 - **Recall coordinator.** `memory_search mode=two_stage` (opt-in) routes a query to recall
   providers, resolves every hit against the vault, filters it through a policy (`compat_fts`,
@@ -834,7 +839,7 @@ and imports the kernel.
   `memfw_ports` and `memfw_recall` from memfw's own sources, so an adapter author can run the
   contract kit without installing memfw. CI builds them and smoke-tests them in a clean venv.
   They are **not published to PyPI**; build them locally with
-  `uv build --wheel --package memfw-ports` (and `memfw-recall`). Both are version 0.4.0; the
+  `uv build --wheel --package memfw-ports` (and `memfw-recall`). Both are version 0.5.0; the
   adapter wheels are listed under [Optional adapters](#-optional-adapters).
 - **Pipeline runner.** `packages/memfw-pipeline` (0.1.0, standard library plus `memfw-ports`)
   is the Stage contract and runner for derived artifacts: a single-writer lock, build beside
@@ -888,9 +893,7 @@ adapter that is down or slow is reported degraded and FTS still answers. Per-ada
 
 ## 🗓️ Iterations
 
-memfw moves in small pull requests (119 merged into `main` as of 2026-11-20), each with one purpose, and
-cuts a numbered release when a set of them belongs together. Every release entry in
-[`CHANGELOG.md`](CHANGELOG.md) starts with a summary and upgrade notes.
+Dates follow the [changelog](CHANGELOG.md). Untagged entries show the work date and identify the first release that included it. See the [roadmap](docs/ROADMAP.md) for planned work.
 
 | Version | Date | What it brought |
 |---|---|---|
@@ -899,9 +902,18 @@ cuts a numbered release when a set of them belongs together. Every release entry
 | 0.2.0 | 2026-11-15 | Notes, concepts, the transcript index, the conversation store, handoff packs, dream and OKF export, plus the fixes found by running the branch against a copy of a real vault. |
 | 0.3.0 | 2026-11-17 | A layered core behind swappable ports, recall and context packs v2, epistemic types and reviewed experience points, uncertainty as a record, a concept taxonomy, per-memory privacy levels with opt-in clearance, and a settled conversation store. |
 | 0.4.0 | 2026-11-18 | Attachments and their text proxies, a typed-edge knowledge graph, `memfw-http/3` (`/context`, reviewed `/forget`), and recall and deriver adapters, all off by default. |
-| **0.5.0** | **2026-11-20** | The Stage pipeline and LLM Wiki contracts and their first packages, a Tailscale host-inventory ingestor, a Qdrant sync that survives a slow embedder, and `retrieval_health` on every search and context reply. |
-| 0.5.1 | 2026-11-22, not tagged | Session cards, fixed handoff continuation keys, and `conversations get --around`. On `main` (#122). |
-| 0.6.0 candidate | not released | Bounded recall kernel, note chunking, conversations v3, dream v0, searchable memory, Qdrant recall, and the remote adapter. On `release/0.6.0-r3`, not on `main`. |
+| 0.5.0 | 2026-11-20 | The Stage pipeline and LLM Wiki contracts and their first packages, a Tailscale host-inventory ingestor, a Qdrant sync that survives a slow embedder, and `retrieval_health` on every search and context reply. |
+| 0.5.1 | 2026-11-22, not tagged | Session cards, fixed handoff continuation keys, and `conversations get --around`. Shipped with v0.6.0 (#122). |
+| 0.6.0 | 2026-12-01 | Bounded recall kernel, note chunking, conversations v3, dream v0, searchable memory, Qdrant recall, and the remote adapter. Tagged `v0.6.0` (#124). |
+| 0.7.0 | 2026-12-01 | The shadow catalogue (`memfw-catalog-contract`, `memfw-catalog`) and the `typeless` reader, the 16th. Tagged `v0.7.0` (#125). |
+| 0.8.0 | 2026-12-01 | Optional all-term FTS fallback with bounded query expansion, reranking backends, embedder fingerprint checks, source-split and placement reports, and the `eval.tool` commands. Tagged `v0.8.0` (#126). |
+| 0.8.1 | 2026-12-08 | Fix release. Tagged `v0.8.1` (#129). |
+| 0.8.2 | 2026-12-11 | An integration release on top of `v0.8.1` (`memfw hook`, `memfw working`, `memfw graph health`); new features off by default. Tagged `v0.8.2` (#130). |
+| 0.8.3 | 2026-12-16 | Read-only and opt-in additions (`memfw privacy audit`, `candidate-apply --override-tombstone`, `eval.risk_matrix`, the `zero_flip` gate). Tagged `v0.8.3` (#131). |
+| 0.8.4 | 2026-12-19 | P0 release-blocker closures and the Dream `SystemOneShadow` MVP (#136, #137). Not tagged; shipped inside 0.8.6. |
+| 0.8.5 | 2026-12-19 | BM25S delta and mmap, the tiered `RecallKernel` with 1-hop SAG, and the extractive wiki (#138). Not tagged; shipped inside 0.8.6. |
+| 0.8.6 | 2026-12-20 | BM25S integrity and rebuild, read-only wiki recall, `balanced` tier observability (#139, #140). Tagged `v0.8.6`. |
+| **0.8.7** | **2026-12-20** | MCP tool profiles, the graded context compiler, in-memory provenance helpers and C5-Bench (#141). Tagged `v0.8.7`. |
 
 **New in v0.5.0:** the LLM Wiki contracts in ports 0.4.0 (`Citation.ref`, the
 `memfw-wiki-page/1` and `memfw-wiki-job/1` formats, the `EntailmentChecker` port and their
@@ -924,40 +936,12 @@ and eight new adapters beside the DeepSeek one (bm25s, Qdrant, QMD, PageIndex, O
 LightRAG, GraphRAG), all off by default. Known limitations of v0.4.0 recall are listed in
 [`docs/ports-and-recall.md`](docs/ports-and-recall.md) §4.1c-bis.
 
-### On `main`, not yet released
+### Released since v0.5.0
 
-- **Redaction gaps closed** (#118): IPv4 addresses inside host names, `sslip.io`-style names,
-  tailnet labels and phone numbers are masked, and masking repeats until the text is stable.
-- **`memfw conversations reredact`** (#119) applies the current rules to text already stored in
-  the conversation store. It is a dry run by default; `--apply` takes the store lock and the worker lock (exit 3 if either is held), writes a
-  verified backup, rewrites in guarded batches, then rescans (zero further changes) and checks
-  integrity. Rows that would need a key change are reported, never rewritten.
-
-### 0.5.1, on `main`, not tagged
-
-Landed in #122 (`6a70e62d`, 2026-11-22):
-
-- Conversation search hits carry a **session card** (summary, tags, where to start reading). On the 0.6.0 candidate it is opt-in: `--with-session-card`.
-- **Handoff packs** always include the continuation keys.
-- **`conversations get --around`** reads a window around a store offset.
-- Search, get, and handoff name **`redaction_policy`** and list **`omitted_fields`**
-  (names only, never values).
-
-### 0.6.0 candidate
-
-On `release/0.6.0-r3`. Not on `main`, not tagged, not published. The one-line
-list is under [What is memfw](#what-is-memfw). Counts for this candidate are in
-[Testing](#-testing).
-
-### Not in this candidate
-
-Still only a direction:
-
-- **Metacognition.** Each agent's working rules live in the vault as reviewed memory and are
-  delivered to the agent from there, plus write norms for small task-level facts.
-- **An editable memory view.** A guarded, editable Obsidian view of the vault. Every edit still
-  becomes an event and goes through review.
-- **More ingest sources**, such as a dictation tool's custom vocabulary.
+The redaction gap fixes (#118), `memfw conversations reredact` (#119) and the 0.5.1 changes
+(#122: session cards, fixed handoff continuation keys, `conversations get --around`) all shipped
+with v0.6.0, and v0.6.0 and v0.7.0 were tagged on 2026-12-01; each release's own notes are in
+[`CHANGELOG.md`](CHANGELOG.md).
 
 ## 🧪 Testing
 
@@ -965,13 +949,15 @@ By convention, every change passes these gates before it is merged.
 
 | Gate | What it checks | Where |
 |---|---|---|
-| Test suite | This candidate (`b7f1ee5f`): 8,846 passed, 46 skipped, 6 xfailed, 3 xpassed, 0 failed, exit 0 on Python 3.11.16 and 3.14.8. Codex round 4: MERGE. Detail in [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md) | [`tests/`](tests), `pytest -q` |
+| Test suite | Historical: for the 0.6.0 candidate (`b7f1ee5f`) serial pytest gave 8,846 passed, 46 skipped, 6 xfailed, 3 xpassed, 0 failed, exit 0 on Python 3.11.16 and 3.14.8 (Codex round 4: MERGE). Detail in [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md) | [`tests/`](tests), `pytest -q` |
 | Architecture guards | the package layer map, the shrinking import allowlist, the swap drills and the byte-identical harness | [`tests/architecture/`](tests/architecture), [`tests/harness/`](tests/harness), `tests/test_architecture_layers.py`, `tests/test_swap_drills.py` |
 | Static checks | `ruff`, and `mypy` on `src` and the typed packages | the `checks` job in CI |
 | Standalone wheels | builds every package as its own wheel, then installs and smoke-tests them in a clean environment without the memfw source tree | the `standalone-wheels` job, [`tests/standalone/wheel_smoke.py`](tests/standalone/wheel_smoke.py) |
 | CI | GitHub Actions runs `lint`, eight parallel `pytest` shards, `checks` (passes only when lint and every shard passed and the shards together ran the whole suite once) and `standalone-wheels` on every pull request, on each push to main or a release tag, and nightly; the nightly, manual and tag runs also take the record-only latency measurement | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
 
-**This candidate** (`b7f1ee5f`, `release/0.6.0-r3`). Serial pytest, no xdist, proxy variables cleared, isolated `HOME`. Codex round 4: MERGE @ `b7f1ee5f`. Detail is in [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md).
+**The 0.6.0 candidate** (`b7f1ee5f`, `release/0.6.0-r3`) ran the suite with serial pytest, no xdist,
+proxy variables cleared, isolated `HOME` (Codex round 4: MERGE @ `b7f1ee5f`). The numbers below are
+that run's, kept as the historical record; detail is in [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md).
 
 | Check | Result |
 |---|---|
@@ -980,6 +966,10 @@ By convention, every change passes these gates before it is merged.
 | `tests/acceptance`, Python 3.14.8 and 3.11.16 | each: 573 passed, 18 skipped, 6 xfailed, 3 xpassed, exit 0 |
 | Public-bank kernel comparison (measured on r2) | public-v1 dev, 105 questions, kernel arm, evaluation-tool query shape `or_tokens`: hit@10 0.848, MRR@10 0.419. The fleet backend is HOLD (no number) |
 | Private-bank paired comparison | not published in this public repository |
+
+Each release's own test record is under [`docs/testing/`](docs/testing/). The current total for
+`main` is in the latest CI run on `main` (the eight `pytest` shards of
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 **How changes are tested**
 
@@ -1049,7 +1039,7 @@ Full evidence and limits: [`docs/evaluation.md`](docs/evaluation.md).
 | [`docs/v1-integration.md`](docs/v1-integration.md), [`docs/READONLY-SERVICE-UPGRADE.md`](docs/READONLY-SERVICE-UPGRADE.md) | federation surface (`memfw-http/2` and `/3`, `/context`, `/forget`) and service upgrades |
 | [`docs/evaluation.md`](docs/evaluation.md), [`reports/`](reports), [`results/`](results) | evaluation evidence, the multimodal causal corpus and the C4 context pack evaluation |
 | [`docs/RELEASE-READINESS.md`](docs/RELEASE-READINESS.md) | measured checks and known limitations |
-| [`docs/recall-kernel.md`](docs/recall-kernel.md) | recall-kernel contract. Its opening line still says the kernel is not implemented; `memfw.recall.kernel` is on this branch |
+| [`docs/recall-kernel.md`](docs/recall-kernel.md) | recall-kernel contract: the boundary, `RecallKernel.search`, the three tiers with 1-hop SAG, and the `scope` rows of every reply |
 | [`docs/note-chunking.md`](docs/note-chunking.md) | the one note chunker shared by QMD, bm25s, and Qdrant |
 | [`docs/fallback.md`](docs/fallback.md) | the shared fallback switch |
 | [`docs/qmd-query.md`](docs/qmd-query.md) | QMD query keywords |
@@ -1059,11 +1049,11 @@ Full evidence and limits: [`docs/evaluation.md`](docs/evaluation.md).
 
 ## 📍 Status and boundaries
 
-Current release is **v0.8.7** (with tags from `v0.1.0` through `v0.8.7`). The license is Apache-2.0. It runs
+Current release is **v0.8.7**. The license is Apache-2.0. It runs
 offline on one machine. The product includes the vault and hash-linked event
 log, retention and the `10MB` budget, the disposable FTS5 index and the read
 path (per-term matching, concept aliases, multi-hop),
-epistemic types, causal grades and reviewed experience points, the layered core with thirteen
+epistemic types, causal grades and reviewed experience points, the layered core with fourteen
 ports and the `memfw.runtime` composition root, `two_stage` recall, context packs v2 with
 slots, resources and `if_version`, open questions, recall labels and corroboration, the concept
 taxonomy and relation-type table, privacy levels with opt-in clearance, the MCP servers, the
@@ -1071,11 +1061,11 @@ notes index and code retrieval, the read-only transcript index, the conversation
 readers, settled ingest, sharing and the worker (with an optional, off-by-default DeepSeek
 tagging adapter), handoff packs, dream (verify, curate, distill, budget, skills, open-question
 candidates), OKF v0.2 export and import, the Obsidian projection and the read-only HTTP service
-(`memfw-http/2`). This candidate also has the opt-in recall kernel, unified note
+(`memfw-http/3`). This release also has the opt-in recall kernel, unified note
 chunking, conversations v3, dream v0, searchable memory, the Qdrant recall
 path, and the remote adapter. Changes are listed in [`CHANGELOG.md`](CHANGELOG.md).
 
-What each release added, what is on `main` and what comes next: [Iterations](#-iterations).
+What each release added and what comes next: [Iterations](#-iterations).
 
 **Upgrade boundary.** `vault.yaml` stays at `schema_version: 1`, and a file without the new
 keys keeps its bytes through parse → render. New frontmatter (`epistemic`, `causal`,
