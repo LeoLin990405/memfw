@@ -900,11 +900,12 @@ def save(
             for written in temporary.iterdir():
                 os.chmod(written, 0o600)
         # Cascade/residue read ids without loading the model. Include masked physical rows.
+        # base.ids is the exact prefix ids[:manifest["base_documents"]], so each memory_id
+        # appears once in docs.json (preserving closed-state forget-residue parity).
         _write_private(
             temporary / DOCS,
             {
                 "ids": list(dict.fromkeys((*base.ids, *built.row_ids))),
-                "base_ids": base.ids,
                 "tenants": base.tenants,
                 "signatures": base.signatures,
             },
@@ -973,12 +974,22 @@ def load(
             return None
         if manifest.get("fingerprint") != fingerprint_value:
             return None
-        ids = tuple(docs["base_ids"])
+        all_ids = docs.get("ids")
+        base_documents = manifest.get("base_documents")
+        if (
+            not isinstance(all_ids, list)
+            or not isinstance(base_documents, int)
+            or isinstance(base_documents, bool)
+            or base_documents < 0
+            or base_documents > len(all_ids)
+        ):
+            return None
+        ids = tuple(all_ids[:base_documents])
         signatures = docs["signatures"]
         if manifest["scope"] and set(signatures) != set(ids):
             return None
         tenants = tuple(str(item) for item in docs["tenants"])
-        if len(ids) != len(tenants) or len(ids) != manifest.get("base_documents"):
+        if len(ids) != len(tenants):
             return None
         counts = verify_searchable_accounting(
             memory_documents=manifest["memory_documents"],
