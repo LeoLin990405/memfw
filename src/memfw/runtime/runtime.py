@@ -2195,10 +2195,17 @@ class Runtime:
 
         wiring = wiring if wiring is not None else self.recall_wiring(repository)
         notes = wiring.notes
-        if notes is None:
+        if notes is None or notes.tenant != self.tenant:
             return None
         from memfw.ports.privacy import REMOTE_CLEARANCE
         from memfw.recall.builtin import NotesSegmentResolver
+
+        matches_tenant = self._note_matches_tenant
+
+        class TenantNotesResolver(NotesSegmentResolver):
+            def _level(self, text: str) -> str | None:
+                # Check the very same text the resolver verifies against the index hash.
+                return super()._level(text) if matches_tenant(text) else None
 
         clearance = REMOTE_CLEARANCE if self.clearance is None else self.clearance
         resolver_kwargs: dict[str, Any] = {
@@ -2211,12 +2218,22 @@ class Runtime:
         if self.diagnostic_recall:
             resolver_kwargs["diagnostic"] = True
         return {
-            "kh": NotesSegmentResolver(
+            "kh": TenantNotesResolver(
                 notes.root,
                 notes.index,
                 **resolver_kwargs,
             )
         }
+
+    def _note_matches_tenant(self, text: str) -> bool:
+        """Only an absent tenant inherits the already verified tree binding."""
+        from memfw.notes.index import NoteParseError, split_frontmatter
+
+        try:
+            frontmatter, _, _ = split_frontmatter(text)
+        except (NoteParseError, ValueError, RecursionError):
+            return False
+        return frontmatter.get("tenant", self.tenant) == self.tenant
 
     def _access_keep(
         self,

@@ -590,6 +590,21 @@ def test_oversized_job_fails_instead_of_blocking(tmp_path: Path) -> None:
     assert jobs["episode:small"] == "done"
 
 
+def test_default_deny_skips_unnamed_apps_in_worker(tmp_path: Path) -> None:
+    config = {
+        "conversation_share": {
+            "default": {"readable": False},
+            "apps": {"codex": {"readable": True}},
+        }
+    }
+    backend = FakeBackend()
+    _worker(tmp_path, backend, config=config).run()
+    jobs = _jobs(tmp_path)
+    assert jobs["episode:s-alpha"] == "done"
+    assert not any(key.endswith(("s-beta", "s-gamma")) for key in jobs)
+    assert "cursor" not in json.dumps(backend.inputs)
+
+
 def test_hidden_apps_are_not_processed(tmp_path: Path) -> None:
     config = {"conversation_share": {"apps": {"cursor": {"readable": False}}}}
     backend = FakeBackend()

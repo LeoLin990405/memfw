@@ -96,6 +96,35 @@ def test_policy_rules_and_scope() -> None:
         SharePolicy.from_config({"conversation_share": {"apps": {"x": {"can_read": "yes"}}}})
 
 
+@pytest.mark.parametrize("caller", ["operator", "claude", "kimi"])
+def test_default_deny_excludes_unnamed_apps(tmp_path: Path, caller: str) -> None:
+    share = _share(
+        tmp_path,
+        caller=caller,
+        default={"readable": False},
+        apps={"codex": {"readable": True}, "kimi": {"can_read": ["codex", "cursor"]}},
+    )
+    assert not share.policy.allowed(caller, "cursor")
+    assert not share.policy.processable("cursor")
+    assert share.policy.scope(caller)[0] == ("codex",)
+    assert {s["app"] for s in share.list_sessions()["sessions"]} == {"codex"}
+    assert {s["app"] for s in share.search("uploader")["results"]} == {"codex"}
+    cards = share.search("uploader", mode="two_stage")["sessions"]
+    assert {s["app"] for s in cards} == {"codex"}
+    assert share.search("uploader", app="cursor")["results"] == []
+    with pytest.raises(ConversationError, match="session not found"):
+        share.get("s-gamma")
+    with pytest.raises(ConversationError, match="session not found"):
+        share.handoff("s-gamma", app="cursor")
+
+
+def test_default_deny_without_exceptions_has_empty_scope(tmp_path: Path) -> None:
+    share = _share(tmp_path, default={"readable": False})
+    assert share.policy.scope("claude") == ((), ())
+    assert share.list_sessions()["sessions"] == []
+    assert share.search("uploader", mode="two_stage")["sessions"] == []
+
+
 def test_hidden_app_is_never_returned(tmp_path: Path) -> None:
     share = _share(tmp_path, apps={"cursor": {"readable": False}})
     found = share.search("uploader", limit=50)
