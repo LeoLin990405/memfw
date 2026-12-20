@@ -4404,7 +4404,9 @@ class FleetCompatEngine:
 
             class TenantNotesIndex(NotesIndex):
                 def _filters(
-                    self, connection: sqlite3.Connection, **kwargs: Any,
+                    self,
+                    connection: sqlite3.Connection,
+                    **kwargs: Any,
                 ) -> tuple[list[str], list[object]]:
                     # FTS treats join errors as no matches. Verify the tenant join
                     # separately so a damaged index still reports a backend error.

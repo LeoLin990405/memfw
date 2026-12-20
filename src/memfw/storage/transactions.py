@@ -482,7 +482,8 @@ class TransactionMixin:
                     owned_hashes = {
                         digest
                         for event in event_list
-                        if deleted and event.memory_id == memory_id
+                        if deleted
+                        and event.memory_id == memory_id
                         and event.kind in MEMORY_EVENT_KINDS
                         for digest in (event.before_hash, event.after_hash)
                         if digest is not None

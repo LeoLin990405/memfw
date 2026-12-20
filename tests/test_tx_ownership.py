@@ -83,9 +83,7 @@ def _sha(data: bytes) -> str:
 
 
 @pytest.mark.parametrize("name", ["bodies", "Bodies", "BODIES"])
-def test_ids_that_collide_with_internal_directories_are_rejected(
-    tmp_path: Path, name: str
-) -> None:
+def test_ids_that_collide_with_internal_directories_are_rejected(tmp_path: Path, name: str) -> None:
     repository = _vault(tmp_path)
     repository.add("Keeper", "keeper body", memory_id="keeper")
     body_store = repository.history_dir / "bodies"

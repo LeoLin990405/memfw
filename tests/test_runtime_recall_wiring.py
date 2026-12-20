@@ -340,7 +340,9 @@ def test_kh_notes_in_another_tenant_are_dropped(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("entry", ["native", "notes_search", "notes_explore", "recall"])
 def test_scoped_notes_shared_index(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], entry: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    entry: str,
 ) -> None:
     from memfw.mcp.server import Gateway
     from tests.test_wire_fleet_notes_gateway import _call_tool
@@ -356,14 +358,17 @@ def test_scoped_notes_shared_index(
 
     for owner, other in (("alpha", "beta"), ("beta", "alpha")):
         repository = _kh_vault(
-            tmp_path / owner, {"root": str(root), "index": str(db), "tenant": owner},
+            tmp_path / owner,
+            {"root": str(root), "index": str(db), "tenant": owner},
         )
         with repository.config_path.open("a", encoding="utf-8") as config:
             config.write("mcp: {fleet_compat: true, notes_allow_local: true}\n")
         for caller in (owner, other, ""):
             if entry == "native":
                 payload = build_runtime(repository.root, tenant=caller).search(
-                    "calibration", limit=10, mode="two_stage",
+                    "calibration",
+                    limit=10,
+                    mode="two_stage",
                 )
                 rows = payload.get("notes", [])
             else:
@@ -381,7 +386,8 @@ def test_scoped_notes_shared_index(
 
 
 def test_scoped_notes_rejects_tenant_override(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     from memfw.mcp.server import Gateway
     from tests.test_wire_fleet_notes_gateway import _call_tool
@@ -403,7 +409,8 @@ def test_scoped_notes_rejects_tenant_override(
 
 
 def test_scoped_notes_rechecks_live_tenant_and_binds_trace(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     from unittest.mock import Mock
 
@@ -434,7 +441,8 @@ def test_scoped_notes_rechecks_live_tenant_and_binds_trace(
     # The index still contains the previous tenant's public section.
     note = root / "ops/restore.md"
     note.write_text(
-        "---\nprivacy: public\ntenant: beta\n---\n# Restore drills\nnew body\n", "utf-8",
+        "---\nprivacy: public\ntenant: beta\n---\n# Restore drills\nnew body\n",
+        "utf-8",
     )
     for gw in gateways:
         payload, failed = _call_tool(gw, "notes_search", args, capsys=capsys)
@@ -496,8 +504,14 @@ def test_a_vault_yaml_that_cannot_be_read_fails_closed(tmp_path: Path, damage: s
         assert context.value.diagnostic == "config_unreadable"
         with pytest.raises(RecallConfigError) as recall:
             runtime.recall(
-                repository, "backup target", limit=10, policy_name="strict", source="auto",
-                include_history=False, as_of=None, scope="memories",
+                repository,
+                "backup target",
+                limit=10,
+                policy_name="strict",
+                source="auto",
+                include_history=False,
+                as_of=None,
+                scope="memories",
             )
         assert recall.value.code == "bad_config"
         assert recall.value.diagnostic == "config_unreadable"

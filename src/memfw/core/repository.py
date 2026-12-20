@@ -208,7 +208,9 @@ class Repository(
             # absent journal must never be recreated over a surviving anchor.
             self.events()
             anchors = (
-                self.event_state_path, self.root / "events.head", self.root / "events.cursor.json",
+                self.event_state_path,
+                self.root / "events.head",
+                self.root / "events.cursor.json",
                 self.log_catalog_path,
             )
             if any(path.exists() or path.is_symlink() for path in anchors) or (

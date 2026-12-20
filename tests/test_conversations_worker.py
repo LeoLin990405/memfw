@@ -147,7 +147,8 @@ def _jobs(tmp_path: Path) -> dict[str, str]:
 
 @pytest.mark.parametrize("observe_running", [False, True])
 def test_overview_attributes_jobs_to_the_active_backend(
-    tmp_path: Path, observe_running: bool,
+    tmp_path: Path,
+    observe_running: bool,
 ) -> None:
     class FirstBackend(FakeBackend):
         name = "first-model"
@@ -177,7 +178,8 @@ def test_overview_attributes_jobs_to_the_active_backend(
         backends = first.state.status(overview=True)["backends"]
         failures = {entry["id"]: entry["queue"]["failed"] for entry in backends}
         assert failures == {
-            "first-model": 0, "second-model": report.jobs["chunk_summary:failed"],
+            "first-model": 0,
+            "second-model": report.jobs["chunk_summary:failed"],
         }
 
 
@@ -710,11 +712,7 @@ def _page_summaries(chunks_each: int, sessions: int, budget: int) -> int:
     summarised = 0
     calls = 0
     while calls < budget and pending:
-        runnable = [
-            item
-            for item in pending
-            if item[1] == "chunk" or done[item[0]] == chunks_each
-        ]
+        runnable = [item for item in pending if item[1] == "chunk" or done[item[0]] == chunks_each]
         if not runnable:
             break
         for item in runnable:
@@ -867,6 +865,10 @@ def test_a_running_row_names_the_configured_backend_spec(tmp_path: Path) -> None
     worker.backend_spec = "fake_module:factory"
     worker.run()
     # status ties a run still in progress to the configured spec.
-    assert seen == [{
-        "backend": "fake", "backend_spec": "fake_module:factory", "prompt_version": "conv-v1",
-    }]
+    assert seen == [
+        {
+            "backend": "fake",
+            "backend_spec": "fake_module:factory",
+            "prompt_version": "conv-v1",
+        }
+    ]
