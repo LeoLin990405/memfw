@@ -2233,7 +2233,8 @@ class Runtime:
             frontmatter, _, _ = split_frontmatter(text)
         except (NoteParseError, ValueError, RecursionError):
             return False
-        return frontmatter.get("tenant", self.tenant) == self.tenant
+        tenant_value = frontmatter.get("tenant", self.tenant)
+        return isinstance(tenant_value, str) and tenant_value == self.tenant
 
     def _access_keep(
         self,
