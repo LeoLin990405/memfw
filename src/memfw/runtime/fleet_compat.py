@@ -6056,8 +6056,10 @@ class FleetCompatEngine:
                     change_event_mode="exclude",
                 ),
                 limit=min(50, max(limit * 3, 20)),
-                sources=tuple(kernel.providers) if tier == "fast" else tuple(
-                    dict.fromkeys((*kernel.providers, *HEAVY_SOURCES))
+                sources=(
+                    tuple(dict.fromkeys((*kernel.providers, *HEAVY_SOURCES)))
+                    if tier == "accurate"
+                    else tuple(kernel.providers)
                 ),
                 scope="memories",
                 intent=intent,

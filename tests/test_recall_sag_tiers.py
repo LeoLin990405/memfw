@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 
 from memfw.core.repository import Repository
-from memfw.recall.boundary import RecallBoundary
-from memfw.recall.kernel import RecallKernel
+from memfw.recall.boundary import HEAVY_SOURCES, RecallBoundary
+from memfw.recall.kernel import RecallKernel, SourceScope
 from memfw.recall.policy import FilterPolicy, MemoryMeta
 from memfw.recall.sag import StructureEdge
 from memfw.runtime import build_runtime
@@ -47,6 +47,32 @@ def test_sag_filters_before_and_after_expansion() -> None:
     )
     assert set(result.ids) == {"seed", "one", "wiki"}
     assert [row.source for row in result.scope] == ["fts", "sag"]
+
+
+def test_balanced_reports_explicit_heavy_sources_without_running_them() -> None:
+    class Resolver(MetaResolver):
+        def structure_edges(self, seeds, policy, expired):
+            return ()
+
+    heavy = FakeProvider("pageindex", ["hidden"])
+    kernel = RecallKernel(
+        [FakeProvider("fts", ["seed"]), heavy],
+        resolvers={"memory_id": Resolver({"seed": MemoryMeta("seed", "")})},
+    )
+    default = kernel.search("needle", RecallBoundary(tier="balanced"))
+    assert [row.source for row in default.scope] == ["fts", "sag"]
+    sources = ("fts", *HEAVY_SOURCES, "pageindex")
+    result = kernel.search("needle", RecallBoundary(tier="balanced", sources=sources))
+    assert result.ids == default.ids and not result.partial
+    assert [row for row in result.scope if row.source in HEAVY_SOURCES] == [
+        SourceScope(name, "skipped", "tier", 0, 0) for name in HEAVY_SOURCES
+    ]
+    failed = kernel.search(
+        "needle", RecallBoundary(tier="balanced", sources=("missing", "pageindex"), scope="events")
+    )
+    assert failed.partial
+    assert SourceScope("pageindex", "skipped", "tier", 0, 0) in failed.scope
+    assert heavy.calls == 0
 
 
 def test_accurate_has_one_ordered_bounded_wave() -> None:
@@ -113,6 +139,27 @@ def test_runtime_markdown_edges_and_unconfigured_views(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize("tier", ["balanced", "accurate"])
+def test_fixed_waves_reject_rounds_and_ignore_shadow_hooks(tmp_path: Path, tier: str) -> None:
+    from unittest.mock import Mock
+
+    repo = Repository(tmp_path / "vault")
+    repo.init()
+    repo.add("Seed", "uniqueneedle", memory_id="seed")
+    runtime = build_runtime(repo.root)
+    with pytest.raises(ValueError, match=f"rounds is not supported for tier={tier}"):
+        runtime.search("uniqueneedle", tier=tier, rounds=1)
+
+    keep, event_keep, runner = Mock(), Mock(), Mock()
+    payload = runtime.search(
+        "uniqueneedle", tier=tier, search_scope="all",
+        shadow_keep=keep, shadow_event_keep=event_keep, shadow_log_runner=runner,
+    )
+    assert [row["id"] for row in payload["results"]] == ["seed"]
+    assert "events" in payload
+    assert not keep.mock_calls and not event_keep.mock_calls and not runner.mock_calls
+
+
 def test_fleet_dispatch_and_tombstones(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import sqlite3
 
@@ -142,6 +189,8 @@ def test_fleet_dispatch_and_tombstones(tmp_path: Path, monkeypatch: pytest.Monke
     assert result["tier"] == "balanced"
     recall = engine._compat_recall(args)
     assert recall["tier"] == "balanced"
+    for payload in (result, recall):
+        assert not any(row["source"] in HEAVY_SOURCES for row in payload["scopes"])
     assert any(row["source"] == "sag" and row["status"] == "ok" for row in recall["scopes"])
     assert "blocked" not in str(recall["results"])
     assert engine._compat_recall(dict(args, tier="wrong"))["ok"] is False
