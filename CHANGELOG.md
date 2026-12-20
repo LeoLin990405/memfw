@@ -15,6 +15,33 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
+## [0.8.6] — 2026-12-20
+
+Hardens the v0.8.5 BM25S / tiered RecallKernel / LLM Wiki fusion stack (#139).
+
+### Added
+- **BM25S model file integrity & fsync (`INDEX_FORMAT` 3 → 4)** (`packages/adapters/memfw-adapter-bm25s`): `fsync`s every `*.index.*` matrix file and directory before atomic publish, writes a `{size, sha256}` inventory to `manifest.json` while keeping `docs.json` schema unchanged for closed-state forget-residue parity, verifies files before `bm25s.BM25.load(mmap=True)`, and selects the newest matching base generation by `mtime_ns` descending.
+- **BM25S automatic corruption quarantine & rebuild**: `Bm25sProvider.refresh()` catches `ModelIntegrityError` from `store.load()` and falls through to `store.update()` + `store.save()`, quarantining truncated or tampered generations before atomically publishing a clean rebuild; legacy format-3 generations without `model_files` fail closed to eager `mmap=False`.
+- **LLM Wiki strict read-only recall & truncation observability** (`src/memfw/wiki/`, `src/memfw/runtime/wiki.py`): `WikiStore.index_rows(readonly=True)` uses SQLite `mode=ro` and falls back to in-memory Markdown scanning on missing, stale, or read-only (`0o555`) vaults without writing; runtime wiki tools surface `truncated: bool` without leaking withheld page counts.
+- **Recall `balanced` tier observability & parameter parity** (`src/memfw/recall/`, `src/memfw/runtime/`): records `SourceScope(name, "skipped", "tier", 0, 0)` (registered in `SKIP_REASONS`) without flipping `partial=True` when `tier="balanced"` receives explicit heavy sources; expands `HEAVY_SOURCES` exclusively on `tier="accurate"`; fixed-wave tiers reject invalid `rounds` with `ValueError` and cleanly ignore `shadow_*` hooks.
+
+## [0.8.5] — 2026-12-19
+
+Fuses BM25S delta+mmap indexing, tiered `RecallKernel` with 1-hop SAG escalation, and LLM Wiki (W1–3) with OKF/MCP integration (#138).
+
+### Added
+- **BM25S delta overlay & mmap loading** (`packages/adapters/memfw-adapter-bm25s`): reuses static matrix hard links across incremental updates via `delta.json` tombstones and token overlays, compacts automatically above `delta_threshold`, and supports optional `include_cards` / `include_wiki` with source revocation checks.
+- **Tiered `RecallKernel` (`fast` / `balanced` / `accurate`) + 1-hop SAG** (`src/memfw/recall/sag.py`, `src/memfw/recall/escalate.py`, `packages/memfw-recall`): bounded multi-wave recall with deterministic 1-hop entity/edge expansion, accurate-tier heavy-source gating (`pageindex`, `lightrag`, `graphrag`), and caller clearance preservation across native and Fleet-compatible search paths.
+- **LLM Wiki (W1–3) + OKF/MCP** (`src/memfw/wiki/`, `src/memfw/runtime/wiki.py`): curated Markdown wiki pages under `wiki/` with symlink guards, approval/clearance enforcement, optional OKF export (`--include-wiki` intersecting `--clearance`), and MCP recall/read tools.
+
+## [0.8.4] — 2026-12-19
+
+P0 security, transaction, privacy, and CI release-readiness hardening plus Dream `SystemOneShadow` MVP (#136, #137).
+
+### Added & Fixed
+- **P0 release-blocker closures**: enforced transaction ownership on candidate/write operations, default-deny privacy gates on attachment proxies (`source_trust: "untrusted"` closing risk gap G4), OKF scratch-directory safety, Fleet busy-lock isolation, and CI gate portability.
+- **Dream `SystemOneShadow` MVP**: opt-in shadow-mode decision scoring for dream candidates without mutating authoritative vault state.
+
 ## [0.8.3] — 2026-12-16
 
 Integration branch on top of `v0.8.2`. What this release adds is read-only or
