@@ -633,18 +633,27 @@ class TransactionMixin:
             # Keep the manifest until every reconcile above has returned.
             # Unlinking it first drops the attachment retry when a later step crashes.
             self.pending_path.unlink(missing_ok=True)
+            self._recovering = False
             if proposal_deleted:
                 # The last two steps of a real ``delete``: they write (an update
                 # per dangling ``superseded_by``, card repairs), so they run as
-                # ordinary transactions once the manifest is gone, never over it.
-                # Each is contained on its own; ``fsck`` heals what they miss.
+                # ordinary transactions once the manifest is gone and normal
+                # pending-manifest protection is back in force. If a cleanup
+                # transaction fails mid-write and leaves ``.pending.json``, stop
+                # immediately so subsequent work never overwrites recovery state.
                 from .operations import _clear_superseded_by_refs
 
                 for memory_id in proposal_deleted:
                     _clear_superseded_by_refs(self, memory_id, actor="human")
+                    if self.pending_path.exists():
+                        raise IntegrityError(
+                            "Post-recovery cleanup left a pending transaction; run fsck"
+                        )
                 try:
                     self.validate_knowledge_cards()
                 except Exception:
+                    if self.pending_path.exists():
+                        raise
                     _LOG.warning("card validation after recovery failed; run fsck", exc_info=True)
             return changed
         finally:

@@ -536,3 +536,56 @@ def test_card_rollback_only_removes_the_claimed_bytes(
         assert path.read_bytes() == b"external card"
     else:
         assert not path.exists()
+
+
+def test_post_recovery_cleanup_failure_preserves_pending_manifest(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If post-recovery ``_clear_superseded_by_refs`` fails mid-transaction,
+    ``_recovering`` is already False so ``validate_knowledge_cards`` must not
+    clobber the new ``.pending.json`` and recovery must raise loudly."""
+
+    repository = _vault(tmp_path)
+    repository.add("Old", "old body", memory_id="old-mem")
+    repository.add("New", "new body", memory_id="new-mem")
+    repository.update("old-mem", superseded_by="new-mem")
+    proposal = repository.record_proposal(
+        memory_id="new-mem",
+        operation="delete",
+        changes={},
+        rationale="obsolete",
+        agent_id="writer",
+        signature="opaque",
+    )
+    payload = {"memory_id": "new-mem", "operation": "delete", "changes": {}}
+    digest = _sha(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    )
+    repository.capture_event(
+        EventKind.HUMAN_DECISION,
+        actor="human",
+        details={
+            "memory_id": "new-mem",
+            "proposal_id": proposal.event_id,
+            "decision": "approve",
+            "target_hash": digest,
+        },
+    )
+    _crash(home, _PROPOSAL_DELETE_THEN_DIE, str(repository.root), proposal.event_id, "new-mem")
+
+    real_append = repository._append_event
+
+    def fail_on_update(kind: object, *args: object, **kwargs: object) -> object:
+        if getattr(kind, "value", str(kind)) == "update":
+            raise RuntimeError("injected mid-cleanup failure")
+        return real_append(kind, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(repository, "_append_event", fail_on_update)
+
+    with pytest.raises(IntegrityError, match="pending transaction"):
+        repository.recover_pending()
+    assert repository.pending_path.exists()
+    # Recovering the preserved pending manifest restores consistency cleanly.
+    monkeypatch.setattr(repository, "_append_event", real_append)
+    repository.recover_pending()
+    assert not repository.pending_path.exists()
