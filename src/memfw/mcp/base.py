@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from memfw.mcp.profiles import ToolsetSelection, resolve_toolset_selection
 from memfw.ports.privacy import REMOTE_CLEARANCE
 from memfw.ports.working import WorkingRequestError
 from memfw.runtime import build_runtime, history_refresh_seconds, resolve_settings
@@ -39,8 +40,14 @@ class GatewayBase:
         fleet_compat: bool | None = None,
         notes_gateway: Any = None,
         vault_yaml: VaultYamlSnapshot | None = None,
+        tool_profile: str | None = None,
+        toolsets: str | Sequence[str] | None = None,
     ) -> None:
         self.root = Path(root).expanduser()
+        self._toolset_selection: ToolsetSelection = resolve_toolset_selection(
+            profile=tool_profile,
+            toolsets=toolsets,
+        )
         from memfw.runtime.fleet_compat import (
             fleet_compat_override,
             load_compat_app_aliases,

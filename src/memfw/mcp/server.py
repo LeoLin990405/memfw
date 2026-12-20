@@ -31,7 +31,7 @@ import argparse
 import json
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -41,6 +41,7 @@ from typing import Any
 import yaml  # noqa: F401
 
 from memfw.mcp.fleet_schema import compat_tools
+from memfw.mcp.profiles import resolve_toolset_selection
 from memfw.mcp.protocol import ProtocolMixin, _flag, _rpc_error, client_endpoint_fields
 from memfw.mcp.schema import (
     CARD_READ_TOOL,
@@ -205,7 +206,18 @@ class Gateway(
                 for tool in listed
             ]
             listed = [*listed, WORKING_UPDATE_TOOL, WORKING_READ_TOOL]
+        if not self._toolset_selection.is_unfiltered:
+            return self._toolset_selection.filter_tools(
+                listed, fleet_compat=self.fleet_compat_enabled(),
+            )
         return listed
+
+    def _is_tool_disabled_by_profile(self, name: str) -> bool:
+        if self._toolset_selection.is_unfiltered:
+            return False
+        return not self._toolset_selection.allows(
+            name, fleet_compat=self.fleet_compat_enabled(),
+        )
 
     @staticmethod
     def _wrap_compat_arg_guard(
@@ -275,13 +287,20 @@ class Gateway(
             table.update(self._optional_handlers())
         if self.fleet_compat_enabled():
             table.update(self.compat_handlers())
-            return {
+            table = {
                 name: (
                     fn
                     if name in ("recall", "working_update", "working_read")
                     else self._wrap_compat_arg_guard(fn)
                 )
                 for name, fn in table.items()
+            }
+        if not self._toolset_selection.is_unfiltered:
+            fleet = self.fleet_compat_enabled()
+            return {
+                name: fn
+                for name, fn in table.items()
+                if self._toolset_selection.allows(name, fleet_compat=fleet)
             }
         return table
 
@@ -291,6 +310,8 @@ class Gateway(
         *,
         started_mono: float,
     ) -> Callable[[dict[str, Any]], Any] | None:
+        if self._is_tool_disabled_by_profile(name):
+            return None
         if self._fleet_startup_config_error and name in {"notes_search", "notes_explore"}:
             return _unreadable_fleet_config
         if name == "recall" and self.fleet_compat_enabled():
@@ -383,6 +404,8 @@ class Gateway(
                 phase=args.get("phase"),
                 query=args.get("query"),
                 session_ref=args.get("session_ref"),
+                graded_detail=_flag(args, "graded_detail", False),
+                cache_friendly_order=_flag(args, "cache_friendly_order", False),
             ),
             "memory_status": lambda _args: self.status(),
             "dream_run": lambda args: self.dream_run(
@@ -431,6 +454,8 @@ def serve(
     fleet_compat: bool | None = None,
     notes_gateway: Any = None,
     vault_yaml: VaultYamlSnapshot | None = None,
+    tool_profile: str | None = None,
+    toolsets: str | Sequence[str] | None = None,
 ) -> int:
     gateway = Gateway(
         root,
@@ -438,6 +463,8 @@ def serve(
         fleet_compat=fleet_compat,
         notes_gateway=notes_gateway,
         vault_yaml=vault_yaml,
+        tool_profile=tool_profile,
+        toolsets=toolsets,
     )
     try:
         if gateway._fleet_startup_config_error:
@@ -483,7 +510,23 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="enable Fleet MCP compatibility layer (16 Fleet tools alongside memfw tools)",
     )
+    parser.add_argument(
+        "--profile",
+        default=None,
+        help="MCP toolset profile: full (default, unfiltered) or lean (6 core tools); "
+        "or set MEMFW_MCP_PROFILE",
+    )
+    parser.add_argument(
+        "--toolsets",
+        default=None,
+        help="comma-separated MCP toolset groups (e.g. core,wiki,notes); "
+        "or set MEMFW_MCP_TOOLSETS",
+    )
     args = parser.parse_args(argv)
+    try:
+        resolve_toolset_selection(profile=args.profile, toolsets=args.toolsets)
+    except ValueError as exc:
+        parser.error(str(exc))
     root = args.root if args.root is not None else os.environ.get("MEMFW_ROOT")
     if root is None or not str(root).strip():
         parser.error("memfw vault root is required: pass --root or set MEMFW_ROOT")
@@ -503,7 +546,14 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("MEMFW_MCP_CLEARANCE must list only public, shared, fleet, local-private")
     elif not vault_yaml.error_code and not clearance_is_valid(raw_clearance):
         parser.error("MEMFW_MCP_CLEARANCE must list only public, shared, local-private")
-    return serve(root_path, app=args.app, fleet_compat=compat_explicit, vault_yaml=vault_yaml)
+    return serve(
+        root_path,
+        app=args.app,
+        fleet_compat=compat_explicit,
+        vault_yaml=vault_yaml,
+        tool_profile=args.profile,
+        toolsets=args.toolsets,
+    )
 
 
 if __name__ == "__main__":
