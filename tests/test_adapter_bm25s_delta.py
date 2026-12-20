@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import shutil
+import stat
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -176,3 +181,168 @@ def test_empty_baseline_and_broken_delta(vault: Path) -> None:
     with patch.object(store, "build", wraps=store.build) as build:
         assert hits(factory({"vault": vault}), "secondword") == ["two"]
         assert build.call_count == 0
+
+
+def test_sync_and_inventory_full_and_delta(vault: Path) -> None:
+    provider = factory({"vault": vault})
+    real_sync = os.fsync
+    synced = set()
+
+    def track(fd: int) -> None:
+        info = os.fstat(fd)
+        synced.add(info.st_ino)
+        if stat.S_ISDIR(info.st_mode):
+            raise OSError("directory sync unsupported")
+        real_sync(fd)
+
+    for delta in (False, True):
+        if delta:
+            write(vault, "one", "replacement")
+        synced.clear()
+        with patch.object(os, "fsync", track):
+            built = provider.refresh()
+        generation = provider.index_dir() / f"idx-{built.fingerprint}"
+        assert (generation / "delta.json").exists() == delta
+        files = list(generation.glob("*.index.*"))
+        assert files and all(p.stat().st_ino in synced for p in files)
+        assert generation.stat().st_ino in synced
+        assert generation.parent.stat().st_ino in synced
+        manifest = json.loads((generation / store.MANIFEST).read_text())
+        assert manifest["model_files"] == {
+            p.name: {"size": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+            for p in files
+        }
+        docs = json.loads((generation / store.DOCS).read_text())
+        assert set(docs) == {"ids", "tenants", "signatures"}
+        assert docs["ids"] == ["one"]
+
+
+@pytest.mark.parametrize("damage", ["missing", "size", "sha256", "model_files", "omitted"])
+def test_integrity_before_loader(vault: Path, damage: str) -> None:
+    provider = factory({"vault": vault})
+    built = provider.refresh()
+    directory = provider.index_dir()
+    generation = directory / f"idx-{built.fingerprint}"
+    path = generation / "data.csc.index.npy"
+    if damage == "missing":
+        path.unlink()
+    elif damage == "size":
+        path.write_bytes(path.read_bytes()[:-1])
+    elif damage == "sha256":
+        data = path.read_bytes()
+        path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    else:
+        manifest = generation / store.MANIFEST
+        payload = json.loads(manifest.read_text())
+        if damage == "omitted":
+            del payload["model_files"][path.name]
+        else:
+            del payload["model_files"]
+        manifest.write_text(json.dumps(payload))
+    with patch.object(bm25s.BM25, "load") as loader:
+        for mmap in (True, False):
+            reason = "missing" if damage == "omitted" else damage
+            with pytest.raises(store.ModelIntegrityError, match=reason):
+                store.load(directory, built.fingerprint, mmap=mmap)
+        loader.assert_not_called()
+    store.save(built, directory, bm25s_version=bm25s.__version__)
+    assert store.load(directory, built.fingerprint) is not None
+
+
+def test_legacy_without_inventory_uses_eager_load(vault: Path) -> None:
+    provider = factory({"vault": vault})
+    fingerprint = provider.refresh().fingerprint
+    directory = provider.index_dir()
+    path = directory / f"idx-{fingerprint}" / store.MANIFEST
+    manifest = json.loads(path.read_text())
+    del manifest["model_files"]
+    manifest["format"] = 3
+    path.write_text(json.dumps(manifest))
+    with patch.object(bm25s.BM25, "load", wraps=bm25s.BM25.load) as loader:
+        assert store.load(directory, fingerprint, mmap=True) is not None
+        assert loader.call_args.kwargs["mmap"] is False
+
+
+def test_legacy_truncated_file_returns_none_without_mmap(vault: Path) -> None:
+    provider = factory({"vault": vault})
+    fingerprint = provider.refresh().fingerprint
+    directory = provider.index_dir()
+    generation = directory / f"idx-{fingerprint}"
+    manifest_path = generation / store.MANIFEST
+    manifest = json.loads(manifest_path.read_text())
+    del manifest["model_files"]
+    manifest["format"] = 3
+    manifest_path.write_text(json.dumps(manifest))
+    matrix = generation / "data.csc.index.npy"
+    matrix.write_bytes(matrix.read_bytes()[:8])
+    with patch.object(bm25s.BM25, "load", wraps=bm25s.BM25.load) as loader:
+        assert store.load(directory, fingerprint, mmap=True) is None
+        assert loader.call_count == 1
+        assert loader.call_args.kwargs["mmap"] is False
+    # Provider search recovers cleanly and republishes a verified format-4 generation.
+    recovered = factory({"vault": vault})
+    assert hits(recovered, "firstword") == ["one"]
+    rebuilt_manifest = json.loads((generation / store.MANIFEST).read_text())
+    assert rebuilt_manifest["format"] == store.INDEX_FORMAT
+    assert "model_files" in rebuilt_manifest
+
+
+def test_provider_quarantines_and_rebuilds_corrupted_generation(vault: Path) -> None:
+    provider = factory({"vault": vault})
+    fingerprint = provider.refresh().fingerprint
+    directory = provider.index_dir()
+    generation = directory / f"idx-{fingerprint}"
+    matrix = generation / "data.csc.index.npy"
+    matrix.write_bytes(matrix.read_bytes()[:-1])
+    with patch.object(bm25s.BM25, "load", wraps=bm25s.BM25.load) as loader:
+        fresh = factory({"vault": vault})
+        assert hits(fresh, "firstword") == ["one"]
+        # Integrity check rejected the truncated generation before bm25s.BM25.load could mmap it.
+        loader.assert_not_called()
+    assert fresh.status()["documents"] == 1
+    assert store.load(directory, fingerprint, mmap=True) is not None
+
+
+def test_newest_matching_base(vault: Path) -> None:
+    provider = factory({"vault": vault})
+    original = provider.index_dir() / f"idx-{provider.refresh().fingerprint}"
+    candidates = []
+    for i, name in enumerate(("old", "new", "other", "broken")):
+        candidate = shutil.copytree(original, original.with_name(f"idx-{name}"))
+        manifest = candidate / store.MANIFEST
+        payload = json.loads(manifest.read_text())
+        payload["fingerprint"] = name
+        if name == "other":
+            payload["scope"] = "different"
+        if name == "broken":
+            (candidate / "data.csc.index.npy").unlink()
+        manifest.write_text(json.dumps(payload))
+        os.utime(candidate, ns=(0, 1_700_000_000_000_000_000 + i * 100_000_000))
+        candidates.append(candidate)
+    shutil.rmtree(original)
+    write(vault, "two", "secondword")
+    glob = Path.glob
+
+    def ordered(path: Path, pattern: str):
+        if path == provider.index_dir() and pattern == "idx-*":
+            return iter(candidates)
+        return glob(path, pattern)
+
+    with patch.object(Path, "glob", ordered):
+        assert provider.refresh().source == candidates[1]
+
+
+def test_model_sync_failure_aborts_publication(vault: Path) -> None:
+    provider = factory({"vault": vault})
+    real_sync = os.fsync
+
+    def fail_matrix_sync(fd: int) -> None:
+        inode = os.fstat(fd).st_ino
+        if any(p.stat().st_ino == inode for p in provider.index_dir().glob(".tmp-*/*.index.*")):
+            raise OSError("matrix sync failed")
+        real_sync(fd)
+
+    with patch.object(os, "fsync", fail_matrix_sync), pytest.raises(OSError, match="matrix sync"):
+        provider.refresh()
+    assert not list(provider.index_dir().glob("idx-*"))
+    assert not list(provider.index_dir().glob(".tmp-*"))

@@ -374,6 +374,15 @@ def tiered_search(kernel: RecallKernel, query: str, boundary: RecallBoundary) ->
         skip=boundary.skip.intersection(primary),
     )
     outcome = work._search_once(query, base)
+    if boundary.tier == "balanced" and boundary.sources is not None:
+        # A tier exclusion is informational. Preserve any real provider failure.
+        excluded = tuple(
+            SourceScope(name, "skipped", "tier", 0, 0)
+            for name in HEAVY_SOURCES
+            if name in sources
+        )
+        if excluded:
+            outcome = replace(outcome, scope=(*outcome.scope, *excluded))
     if validate_searchable_scope(boundary.scope, allow_empty=False) == "events":
         return outcome
     limit = bounded_limit(boundary)
