@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -317,6 +318,59 @@ def test_wiki_chain_recall_okf_and_mcp(vault: Path, tmp_path: Path, capsys: Any)
     assert call(other, capsys, "wiki_list", {})["entries"] == []
     assert call(other, capsys, "wiki_search", {"query": NEEDLE})["entries"] == []
     assert call(other, capsys, "wiki_get", {"id": entry_id})["isError"] is True
+
+
+@pytest.mark.parametrize(
+    ("cap", "expected_truncated", "expected_ids"),
+    [
+        (3, True, ["w-0000000000000001", "w-0000000000000003"]),
+        (5, False, ["w-0000000000000001", "w-0000000000000003", "w-0000000000000005"]),
+    ],
+)
+def test_wiki_tools_report_scan_truncation_without_withheld_counts(
+    vault: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cap: int,
+    expected_truncated: bool,
+    expected_ids: list[str],
+) -> None:
+    ids = approve_seed_entries(vault)
+    store = WikiStore(vault)
+    template = store.get(ids[0])
+    assert template is not None
+    (store.dir / f"{template.id}.md").unlink()
+    for suffix, privacy, tenant in (
+        (1, "public", ""),
+        (2, "local-private", ""),
+        (3, "public", ""),
+        (4, "public", "b"),
+        (5, "public", ""),
+    ):
+        store.put(
+            replace(
+                template,
+                id=f"w-{suffix:016x}",
+                privacy=privacy,
+                tenant=tenant,
+            )
+        )
+    assert len(store.list("approved")) == 5
+    monkeypatch.setattr("memfw.runtime.wiki.MAX_SCANNED", cap)
+    runtime = build_runtime(vault)
+
+    listed = runtime.wiki_list()
+    searched = runtime.wiki_search(NEEDLE)
+    unmatched = runtime.wiki_search("no-such-token")
+    assert listed["truncated"] is expected_truncated
+    assert searched["truncated"] is expected_truncated
+    assert unmatched["truncated"] is expected_truncated
+    assert [row["id"] for row in listed["entries"]] == expected_ids
+    assert [row["id"] for row in searched["entries"]] == expected_ids
+    assert unmatched["entries"] == []
+    assert set(listed) == {"entries", "next_offset", "authority", "truncated"}
+    assert set(searched) == {"entries", "authority", "truncated"}
+    assert listed["next_offset"] is None
+    assert listed["authority"] is False and searched["authority"] is False
 
 
 # --- 6. Fail closed: a revoked source withdraws the page everywhere ---------------

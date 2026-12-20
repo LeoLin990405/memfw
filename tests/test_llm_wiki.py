@@ -6,7 +6,9 @@ All fixtures are synthetic. Nothing here reads a real transcript or vault.
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -120,6 +122,73 @@ def test_provider_returns_source_refs_and_respects_tenant(vault: Path) -> None:
     assert not provider.search("locksmith", limit=5, budget=_budget(), tenant="", as_of=None)
 
 
+def test_provider_reads_matching_index_without_rebuilding_or_scanning(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = _approved(vault)
+    store = WikiStore(vault)
+    assert store.index_path.is_file()
+    before = store.index_path.read_bytes()
+    before_files = {path.relative_to(store.dir) for path in store.dir.rglob("*")}
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("read-only provider must not scan Markdown or rebuild the index")
+
+    monkeypatch.setattr(WikiStore, "list", forbidden)
+    monkeypatch.setattr(WikiStore, "ensure_index", forbidden)
+    monkeypatch.setattr(WikiStore, "rebuild_index", forbidden)
+    hits = WikiRecallProvider(vault).search(
+        "orchid humidity", limit=5, budget=_budget(), tenant="", as_of=None
+    )
+    assert [(hit.ref, hit.extra["locator"]) for hit in hits] == [("pub-1", ids[0])]
+    assert store.index_path.read_bytes() == before
+    assert {path.relative_to(store.dir) for path in store.dir.rglob("*")} == before_files
+
+
+def test_readonly_index_fingerprint_mismatch_falls_back_without_writing(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = _approved(vault)
+    store = WikiStore(vault)
+    entry = store.get(ids[0])
+    assert entry is not None
+    store.put(replace(entry, title="Changed orchid title"))
+    before = store.index_path.read_bytes()
+    before_files = {path.relative_to(store.dir) for path in store.dir.rglob("*")}
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("read-only fallback must not rebuild the index")
+
+    monkeypatch.setattr(store, "ensure_index", forbidden)
+    monkeypatch.setattr(store, "rebuild_index", forbidden)
+    rows = store.index_rows(readonly=True)
+    assert len(rows) == 1 and rows[0][0] == ids[0]
+    assert rows[0][5] == "Changed orchid title"
+    assert store.index_path.read_bytes() == before
+    assert {path.relative_to(store.dir) for path in store.dir.rglob("*")} == before_files
+
+
+def test_provider_search_on_readonly_wiki_dir_never_writes(vault: Path) -> None:
+    ids = _approved(vault)
+    store = WikiStore(vault)
+    shutil.rmtree(store.index_path.parent)
+    wiki_dir = store.dir
+    before = {path.relative_to(wiki_dir) for path in wiki_dir.rglob("*")}
+    original_mode = wiki_dir.stat().st_mode & 0o7777
+    wiki_dir.chmod(0o555)
+    try:
+        provider = WikiRecallProvider(vault)
+        hits = provider.search("orchid humidity", limit=5, budget=_budget(), tenant="", as_of=None)
+        assert [(hit.ref, hit.extra["locator"]) for hit in hits] == [("pub-1", ids[0])]
+        assert not provider.search(
+            "locksmith", limit=5, budget=_budget(), tenant="", as_of=None
+        )
+        assert not (wiki_dir / ".derived").exists()
+        assert {path.relative_to(wiki_dir) for path in wiki_dir.rglob("*")} == before
+    finally:
+        wiki_dir.chmod(original_mode)
+
+
 def test_provider_drops_hit_when_source_tightens(vault: Path) -> None:
     _approved(vault)
     path = Repository(vault).memories_dir / "pub-1.md"
@@ -137,6 +206,8 @@ def test_derived_index_can_be_deleted_and_rebuilt(vault: Path) -> None:
     store.index_path.unlink()
     provider = factory({"vault": str(vault)})
     assert provider.search("orchid", limit=5, budget=_budget(), tenant="", as_of=None)
+    assert not store.index_path.exists()  # the read-only provider fell back to Markdown
+    assert store.index_rows()  # the default writable path still rebuilds on demand
     with sqlite3.connect(store.index_path) as db:
         assert db.execute("select count(*) from entries").fetchone() == (1,)
 
@@ -170,8 +241,6 @@ def test_okf_include_wiki_never_exports_non_releasable_entries(vault: Path, tmp_
     store = WikiStore(vault)
     entry = store.get(ids[0])
     assert entry is not None
-    from dataclasses import replace
-
     store.put(replace(entry, privacy="local-private"))
     result = export_okf(vault, tmp_path / "out", include_wiki=True)
     exported = "".join(p.read_text() for p in (tmp_path / "out").rglob("*.md"))
