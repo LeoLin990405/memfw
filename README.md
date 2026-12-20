@@ -12,14 +12,14 @@ Markdown is the source of truth · hash-linked JSONL events · rebuildable FTS5 
 
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License"></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+"></a>
-<a href="#-status-and-boundaries"><img src="https://img.shields.io/badge/candidate-v0.8.1-2563EB?style=flat-square" alt="0.8.1 candidate"></a>
+<a href="#-status-and-boundaries"><img src="https://img.shields.io/badge/candidate-v0.8.3-2563EB?style=flat-square" alt="0.8.3 candidate"></a>
 <a href="#-mcp-tools"><img src="https://img.shields.io/badge/MCP-15_tools_(%2B3_opt--in),_3_resources_(%2B1_opt--in)-8B5CF6?style=flat-square" alt="15 MCP tools (+3 opt-in), 3 resources (+1 opt-in)"></a>
 <a href="#-conversation-store-every-agent-one-place"><img src="https://img.shields.io/badge/agent_readers-16-10B981?style=flat-square" alt="16 agent readers"></a>
 <a href="#-architecture-layers-and-ports"><img src="https://img.shields.io/badge/ports-13-0EA5E9?style=flat-square" alt="13 ports"></a>
 <a href="#-optional-adapters"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#evaluation"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>This branch is the 0.8.1 candidate. Local tags include v0.8.0 and v0.5.0. Publication is decided at release time, not by this file. Historical 0.8.0 validation notes are in <a href="docs/testing/0.8.0.md">the 0.8.0 test record</a>.</sub>
+<sub>This branch is the 0.8.3 candidate. Local tags include v0.8.0 and v0.5.0. Publication is decided at release time, not by this file. Historical 0.8.0 validation notes are in <a href="docs/testing/0.8.0.md">the 0.8.0 test record</a>.</sub>
 
 </div>
 
@@ -75,7 +75,7 @@ agent CLIs / apps ──readers──► conversation store (local, redacted)
                                 read-only; they do not write the vault
 ```
 
-**On this branch (0.8.1 candidate), one line each:**
+**On this branch (0.8.3 candidate), one line each:**
 
 - The bounded recall kernel calls only the providers the boundary names. `Runtime.build_recall_kernel()` builds it. Default search stays `hybrid`.
 - `RecallProvider` adapters sit on that kernel. FTS and the conversation store are built in; QMD, bm25s, Qdrant, and remote run only when configured.
@@ -134,7 +134,7 @@ A default `uv venv` does not include pip. Where a doc installs a wheel with
 `uv pip install --python <venv>/bin/python --no-deps <wheel>`.
 
 This installs two commands: `memfw` (CLI) and `memfw-mcp` (stdio MCP server).
-`memfw --version` prints the installed version (`memfw 0.8.1` on this branch); the release smoke test checks it.
+`memfw --version` prints the installed version (`memfw 0.8.3` on this branch); the release smoke test checks it.
 `memfw --help` groups the commands into Daily, Approval, Ops and Export panels.
 
 Create a vault, add a memory and search it:
@@ -1060,7 +1060,7 @@ Full evidence and limits: [`docs/evaluation.md`](docs/evaluation.md).
 
 ## 📍 Status and boundaries
 
-This branch is the 0.8.1 candidate. Locally known tags include **v0.8.0** and
+This branch is the 0.8.3 candidate. Locally known tags include **v0.8.0** and
 **v0.5.0**. Whether it is merged, tagged, or published is a release decision
 and is not fixed here. The license is Apache-2.0. It runs
 offline on one machine. The product includes the vault and hash-linked event

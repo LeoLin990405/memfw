@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -20,10 +21,14 @@ from filelock import FileLock
 from memfw.core.repository import Repository
 from memfw.index import MemoryIndex
 from memfw.mcp.server import Gateway
+from memfw.recall.kernel import RecallKernel
+from memfw.runtime.runtime import Runtime
 from memfw.storage.transactions import bounded_lock_wait
 from tests.test_wire_fleet_notes_gateway import _call_tool
 
-MEMORY_DEADLINE = 0.30
+# The same budget covers both lock contention and the first unlocked cold rebuild.
+# Allow for cold I/O on CI. An event keeps the slow build pending until return.
+MEMORY_DEADLINE = 0.60
 #: Generous bound for "returned at its own deadline" on a loaded CI machine.
 RETURN_BOUND = 1.5
 
@@ -42,9 +47,7 @@ def _vault(root: Path) -> Path:
         "legacy_privacy_default": "public",
         "mcp": {"fleet_compat": True},
         # One slot in total: a leaked slot starves the very next request.
-        "runtime": {
-            "recall": {"source_timeouts": {"memory": MEMORY_DEADLINE}, "max_inflight": 1}
-        },
+        "runtime": {"recall": {"source_timeouts": {"memory": MEMORY_DEADLINE}, "max_inflight": 1}},
     }
     (root / "vault.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     # The vault starts with no search index, so the first recall must rebuild it.
@@ -59,11 +62,46 @@ def _gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Gateway, 
     return Gateway(vault), vault
 
 
+def _timed(
+    timings: list[tuple[str, float]], label: str, function: Callable[..., Any]
+) -> Callable[..., Any]:
+    def timed(*args: Any, **kwargs: Any) -> Any:
+        began = time.monotonic()
+        try:
+            return function(*args, **kwargs)
+        finally:
+            timings.append((label, time.monotonic() - began))
+
+    return timed
+
+
 def _recall(gateway: Gateway, capsys: pytest.CaptureFixture[str]) -> tuple[dict[str, Any], float]:
     began = time.monotonic()
     payload, failed = _call_tool(gateway, "recall", {"query": "calibration"}, capsys=capsys)
     assert not failed
     return payload, time.monotonic() - began
+
+
+def _assert_recovered(gateway: Gateway, capsys: pytest.CaptureFixture[str]) -> None:
+    # Trace only the recovery request. A worker can finish after the response,
+    # so keep the probes active until it releases its slot. Timings are inclusive.
+    timings: list[tuple[str, float]] = []
+    with pytest.MonkeyPatch.context() as probes:
+        for target, name in (
+            (Runtime, "fleet_recall_config"),
+            (Runtime, "ensure_index"),
+            (MemoryIndex, "rebuild"),
+            (Runtime, "build_recall_kernel"),
+            (RecallKernel, "search"),
+        ):
+            probes.setattr(target, name, _timed(timings, name, getattr(target, name)))
+        recovered, elapsed = _recall(gateway, capsys)
+        free = _wait_for_free_slots(gateway)
+    phases = ", ".join(f"{name}={duration * 1000:.1f}ms" for name, duration in timings)
+    report = f"elapsed={elapsed * 1000:.1f}ms degraded={recovered['degraded']} phases=[{phases}]"
+    assert free, (gateway.runtime.recall_inflight.counts, report)
+    assert recovered["degraded"] == {}, report
+    assert _memory_ids(recovered) == ["mem-cal-01"], report
 
 
 def _wait_for_free_slots(gateway: Gateway, within: float = 2.0) -> bool:
@@ -90,7 +128,7 @@ def test_externally_locked_index_times_out_cleanly_and_next_request_recovers(
     try:
         # 1) The first request ends at its deadline with a clear status.
         payload, elapsed = _recall(gateway, capsys)
-        assert elapsed < RETURN_BOUND
+        assert MEMORY_DEADLINE - 0.05 <= elapsed < RETURN_BOUND
         assert payload["degraded"]["memory"] == "source_timeout:memory"
         assert _memory_ids(payload) == []
 
@@ -99,16 +137,16 @@ def test_externally_locked_index_times_out_cleanly_and_next_request_recovers(
 
         # 3) So a further request is judged on its own deadline, not "busy".
         again, elapsed = _recall(gateway, capsys)
-        assert elapsed < RETURN_BOUND
+        assert MEMORY_DEADLINE - 0.05 <= elapsed < RETURN_BOUND
         assert again["degraded"]["memory"] == "source_timeout:memory"
+        assert _memory_ids(again) == []
         assert _wait_for_free_slots(gateway)
+        assert not (vault / "index.sqlite3").exists()
     finally:
         outside.release()
 
     # 4) Lock released: the very next request rebuilds the index and returns rows.
-    recovered, _ = _recall(gateway, capsys)
-    assert recovered["degraded"] == {}
-    assert _memory_ids(recovered) == ["mem-cal-01"]
+    _assert_recovered(gateway, capsys)
     assert (vault / "index.sqlite3").is_file()
 
 
@@ -118,22 +156,30 @@ def test_slow_index_build_times_out_then_next_request_returns_memory(
     gateway, _vault_root = _gateway(tmp_path, monkeypatch)
     original = MemoryIndex.rebuild
     calls: list[int] = []
+    resume = threading.Event()
 
     def slow_rebuild(self: MemoryIndex, repository: Repository, *a: Any, **k: Any) -> int:
         calls.append(1)
-        time.sleep(0.8)  # one record that takes far longer than the memory deadline
+        if not resume.wait(timeout=5.0):
+            raise AssertionError("recall did not return while the rebuild was blocked")
         return original(self, repository, *a, **k)
 
     monkeypatch.setattr(MemoryIndex, "rebuild", slow_rebuild)
-    payload, elapsed = _recall(gateway, capsys)
-    assert elapsed < RETURN_BOUND  # the caller did not wait for the slow build
-    assert payload["degraded"]["memory"] == "source_timeout:memory"
+    try:
+        payload, elapsed = _recall(gateway, capsys)
+        assert MEMORY_DEADLINE - 0.05 <= elapsed < RETURN_BOUND
+        assert payload["degraded"]["memory"] == "source_timeout:memory"
+        assert _memory_ids(payload) == []
+        assert len(calls) == 1  # the rebuild really started before the timeout
+        registry = gateway.runtime.recall_inflight
+        with registry.lock:
+            assert registry.counts.get("source:memory_setup") == 1
+    finally:
+        resume.set()
 
     # The build is finite work: once it ends, its slot is released on its own.
     assert _wait_for_free_slots(gateway, within=5.0)
-    recovered, _ = _recall(gateway, capsys)
-    assert recovered["degraded"] == {}
-    assert _memory_ids(recovered) == ["mem-cal-01"]
+    _assert_recovered(gateway, capsys)
     assert len(calls) == 1  # the second request reused the finished index
 
 
