@@ -1476,7 +1476,11 @@ def _tier_search(
         filters=policy,
         scope=doc_scope,
         intent=intent,
-        sources=tuple(dict.fromkeys((*kernel.providers, *HEAVY_SOURCES))),
+        sources=(
+            tuple(dict.fromkeys((*kernel.providers, *HEAVY_SOURCES)))
+            if tier == "accurate"
+            else tuple(kernel.providers)
+        ),
         limit=_clamped_page(limit, mode="two_stage"),
         timeout_seconds=runtime.provider_timeout,
         total_timeout_seconds=runtime.total_timeout,
@@ -1563,6 +1567,10 @@ def memory_search(
     ``policy``, only with ``two_stage``; ``scope`` cleaned; ``source``
     allowed) and opened ``repository``. ``labels`` adds the U5
     ``corroboration`` field to every row, in every mode, as ``app`` sees it.
+
+    Balanced and accurate use fixed waves and reject explicit rounds.
+    They run no shadow search, so shadow_keep, shadow_event_keep and
+    shadow_log_runner are ignored. Live admission uses tier_admit.
     """
 
     from memfw.recall.boundary import TIERS
@@ -1579,6 +1587,10 @@ def memory_search(
     runtime.cjk_short_scoring(repository, vault_yaml=vault_yaml, strict=False)
     runtime.cjk_short_scoring_max_sections(repository, vault_yaml=vault_yaml, strict=False)
     if tier != "fast":
+        if rounds is not None:
+            raise ValueError(f"rounds is not supported for tier={tier}")
+        # Fleet supplies these hooks even when no shadow search runs.
+        del shadow_keep, shadow_event_keep, shadow_log_runner
         payload = _tier_search(
             runtime, repository, query, limit, tier=tier, source=source, tier_admit=tier_admit,
             include_history=include_history, as_of=as_of, scope=ontology_scope,
