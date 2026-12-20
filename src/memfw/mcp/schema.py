@@ -753,22 +753,6 @@ def memory_context_tool_extended(
             "type": "string",
             "pattern": SESSION_REF_RULE.pattern,
         }
-        properties["graded_detail"] = {
-            "type": "boolean",
-            "default": False,
-            "description": (
-                "Opt-in: attach a 3-tier graded-detail compiled_context view "
-                "(full -> focused excerpt -> single-line pointer) under limit_tokens."
-            ),
-        }
-        properties["cache_friendly_order"] = {
-            "type": "boolean",
-            "default": False,
-            "description": (
-                "Opt-in: order compiled_context items with stable sources first "
-                "(anchor/core/memory/wiki before conversations/changes) for prompt-cache hits."
-            ),
-        }
     return {
         **tool,
         "inputSchema": {
