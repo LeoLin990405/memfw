@@ -44,6 +44,7 @@ import stat
 import tempfile
 import unicodedata
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from importlib import import_module
 from pathlib import Path
@@ -68,8 +69,9 @@ from .extras import extra_paths, read_extra
 if TYPE_CHECKING:
     from .provider import Settings
 
-#: Bump when the files or their meaning change: older builds are then ignored.
-INDEX_FORMAT: Final = 3
+#: Part of the fingerprint and scope. Only format 3 supports unverified eager reads.
+INDEX_FORMAT: Final = 4
+_LEGACY_FORMAT: Final = 3
 #: The tokenizer the stored hashes came from (see ``tokenize``).
 TOKENIZER: Final = "jieba-lcut-nfkc-casefold-v1"
 #: Under the home directory: memfw's local data directory (as the usage store).
@@ -82,6 +84,10 @@ _WORD = re.compile(r"\w", re.UNICODE)
 
 class StoreError(OSError):
     """The data directory is not a private directory this adapter can use."""
+
+
+class ModelIntegrityError(StoreError):
+    """The current generation cannot safely be passed to bm25s."""
 
 
 # --- tokens -------------------------------------------------------------------
@@ -695,6 +701,18 @@ def _ranker(rows: tuple[list[str], ...], k1: float, b: float) -> Any:
     return model
 
 
+def _newest_first(directory: Path) -> list[Path]:
+    candidates = []
+    for path in directory.glob("idx-*"):
+        try:
+            info = path.lstat()
+        except OSError:
+            continue  # A concurrent publisher may have pruned this generation.
+        if stat.S_ISDIR(info.st_mode):
+            candidates.append((info.st_mtime_ns, path))
+    return [path for _, path in sorted(candidates, reverse=True)]
+
+
 def update(
     vault: Path,
     directory: Path,
@@ -745,12 +763,15 @@ def update(
     head = registration_authority_head(vault)
     params = (settings.k1, settings.b)
     if not directory.is_symlink():
-        for previous in directory.glob("idx-*"):
+        for previous in _newest_first(directory):
             # Exact load failed. The damaged generation will be quarantined
             # during save, so it cannot also supply the static matrix.
             if previous.name == f"idx-{fingerprint_value}":
                 continue
-            prior = load(directory, previous.name[4:], mmap=settings.mmap, base_only=True)
+            try:
+                prior = load(directory, previous.name[4:], mmap=settings.mmap, base_only=True)
+            except ModelIntegrityError:
+                continue
             if prior is None or prior.scope != scope:
                 continue
             base = prior
@@ -855,7 +876,11 @@ def save(
     final = directory / f"idx-{built.fingerprint}"
     if final.is_symlink():
         raise StoreError("symlink in index directory")
-    if final.exists() and load(directory, built.fingerprint) is None:
+    try:
+        damaged = final.exists() and load(directory, built.fingerprint) is None
+    except ModelIntegrityError:
+        damaged = True
+    if damaged:
         # A truncated generation cannot be served. Quarantine it under the
         # existing residue survey prefix before retrying atomic publication.
         quarantine = Path(tempfile.mkdtemp(prefix=".tmp-", dir=directory))
@@ -920,6 +945,7 @@ def save(
                 "documents": len(built.ids),
                 "base_documents": len(base.ids),
                 "has_model": base.model is not None,
+                "model_files": _sync_model_files(temporary, base.model is not None),
                 "scope": built.scope,
                 "params": built.params,
                 "docs_digest": _digest(temporary / DOCS),
@@ -932,8 +958,10 @@ def save(
         )
         if can_publish is not None and not can_publish():
             return None
+        _sync_directory(temporary)
         try:
             os.rename(temporary, final)
+            _sync_directory(directory)
         except OSError:
             if not (final / MANIFEST).is_file():
                 raise
@@ -949,30 +977,102 @@ def save(
     return final
 
 
+def _sync_directory(directory: Path) -> None:
+    # Some platforms do not support opening or syncing directories.
+    with suppress(OSError):
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def _digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+# Required by the pinned bm25s loader. A disappearing base must not be
+# republished with a self-consistent but incomplete inventory.
+_REQUIRED_MODEL_FILES = {
+    "data.csc.index.npy",
+    "indices.csc.index.npy",
+    "indptr.csc.index.npy",
+    "params.index.json",
+    "vocab.index.json",
+}
+
+
+def _sync_model_files(directory: Path, has_model: bool) -> dict[str, dict[str, int | str]]:
+    files: dict[str, dict[str, int | str]] = {}
+    for path in directory.glob("*.index.*"):
+        with path.open("rb") as stream:
+            os.fsync(stream.fileno())
+            files[path.name] = {
+                "size": os.fstat(stream.fileno()).st_size,
+                "sha256": hashlib.file_digest(stream, "sha256").hexdigest(),
+            }
+    if bool(files) != has_model or (has_model and not _REQUIRED_MODEL_FILES <= files.keys()):
+        raise ModelIntegrityError("unexpected or missing bm25s model files")
+    return files
+
+
+def _verify_model_files(directory: Path, files: object, has_model: bool) -> None:
+    if not isinstance(files, dict) or bool(files) != has_model:
+        raise ModelIntegrityError("missing or invalid model_files manifest")
+    try:
+        paths = {p.name: p for p in directory.iterdir() if p.match("*.index.*")}
+        if paths.keys() != files.keys():
+            mismatch = sorted(paths.keys() ^ files.keys())
+            raise ModelIntegrityError(f"missing or unexpected model files: {mismatch}")
+        if has_model and not _REQUIRED_MODEL_FILES <= paths.keys():
+            raise ModelIntegrityError("missing required model files")
+        for name, path in paths.items():
+            entry = files[name]
+            if not isinstance(entry, dict) or type(entry.get("size")) is not int:
+                raise ModelIntegrityError(f"invalid model_files entry: {name}")
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size != entry["size"]:
+                raise ModelIntegrityError(f"model file size or type mismatch: {name}")
+            if _digest(path) != entry.get("sha256"):
+                raise ModelIntegrityError(f"model file sha256 mismatch: {name}")
+    except ModelIntegrityError:
+        raise
+    except OSError as exc:
+        raise ModelIntegrityError(f"cannot read model files: {exc}") from exc
 
 
 def load(
     directory: Path, fingerprint_value: str, *, mmap: bool = True, base_only: bool = False
 ) -> Built | None:
-    """The saved build for ``fingerprint_value``, or None (missing, other format, unreadable)."""
+    """Return a cached build or None. Unsafe model files raise ModelIntegrityError."""
 
     final = directory / f"idx-{fingerprint_value}"
     if directory.is_symlink() or final.is_symlink() or not (final / MANIFEST).is_file():
         return None
     try:
+        if (final / MANIFEST).is_symlink():
+            return None
         manifest = json.loads((final / MANIFEST).read_text(encoding="utf-8"))
-        if not isinstance(manifest, dict) or any(p.is_symlink() for p in final.iterdir()):
+        if not isinstance(manifest, dict) or (final / DOCS).is_symlink():
             return None
         if _digest(final / DOCS) != manifest.get("docs_digest"):
             return None
         docs = json.loads((final / DOCS).read_text(encoding="utf-8"))
         if not isinstance(docs, dict):
             return None
-        if manifest.get("format") != INDEX_FORMAT or manifest.get("tokenizer") != TOKENIZER:
+        if manifest.get("format") not in (_LEGACY_FORMAT, INDEX_FORMAT):
+            return None
+        if manifest.get("tokenizer") != TOKENIZER:
             return None
         if manifest.get("fingerprint") != fingerprint_value:
+            return None
+        if manifest["format"] == _LEGACY_FORMAT and "model_files" not in manifest:
+            # Legacy matrices lack integrity metadata. Never mmap these files.
+            mmap = False
+        else:
+            _verify_model_files(final, manifest.get("model_files"), manifest["has_model"])
+        if any(p.is_symlink() for p in final.iterdir()):
             return None
         all_ids = docs.get("ids")
         base_documents = manifest.get("base_documents")
@@ -1051,6 +1151,8 @@ def load(
             masks={},
             signatures={},
         )
+    except ModelIntegrityError:
+        raise
     except (OSError, ValueError, KeyError, TypeError, EOFError, IndexError):
         return None
 
