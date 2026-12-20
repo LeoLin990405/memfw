@@ -1,9 +1,7 @@
 """Caller boundary for one bounded recall. No network and no filesystem.
 
 The rules here are the ones in ``docs/recall-kernel.md``. A skipped source is
-not an ok empty result. ``tier`` other than ``fast`` is rejected by
-``RecallKernel.search`` before any provider runs; this module only describes
-the value.
+not an ok empty result. Unknown tiers are rejected before provider dispatch.
 """
 
 from __future__ import annotations
@@ -15,8 +13,13 @@ from .coordinator import MAX_WAIT_SECONDS
 from .policy import FilterPolicy
 
 FAST_TIER = "fast"
+TIERS = ("fast", "balanced", "accurate")
+PRIMARY_SOURCES = ("fts", "bm25s", "dense", "hybrid", "notes", "wiki")
+HEAVY_SOURCES = ("pageindex", "lightrag", "graphrag")
 FAST_SOURCES: tuple[str, ...] = ("fts", "conversations")
-SKIP_REASONS: frozenset[str] = frozenset({"caller_skip", "not_configured", "deadline"})
+SKIP_REASONS: frozenset[str] = frozenset(
+    {"caller_skip", "not_configured", "deadline", "no_seeds", "step_limit"}
+)
 MAX_LIMIT = 200
 
 
@@ -36,16 +39,19 @@ class RecallBoundary:
     deadline_monotonic: float | None = None
     source_deadlines: tuple[tuple[str, float], ...] = ()
 
-    def requested(self) -> tuple[str, ...]:
-        if self.sources is None:
+    def requested(self, configured: tuple[str, ...] = ()) -> tuple[str, ...]:
+        if self.sources is not None:
+            return tuple(self.sources)
+        if self.tier == FAST_TIER:
             return FAST_SOURCES
-        return tuple(self.sources)
+        primary = tuple(name for name in PRIMARY_SOURCES if name == "fts" or name in configured)
+        return primary + (HEAVY_SOURCES if self.tier == "accurate" else ())
 
 
 def reject_before_search(boundary: RecallBoundary) -> None:
     """Raise before a provider is touched. ``tier`` is checked first."""
 
-    if boundary.tier != FAST_TIER:
+    if not isinstance(boundary.tier, str) or boundary.tier not in TIERS:
         raise ValueError("tier")
     if (
         isinstance(boundary.total_timeout_seconds, bool)

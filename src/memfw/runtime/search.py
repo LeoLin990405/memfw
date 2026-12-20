@@ -1392,12 +1392,151 @@ def _is_fatal_embedder_mismatch(payload: Mapping[str, Any]) -> bool:
     )
 
 
+def tier_metadata(tier: str, scopes: Sequence[Any]) -> dict[str, Any]:
+    """Only public source status. Pre-admission counts can disclose hidden matches."""
+    return {
+        "tier": tier,
+        "scopes": [
+            {"source": row.source, "status": row.status, "reason": row.reason} for row in scopes
+        ],
+    }
+
+
+def _tier_search(
+    runtime: Runtime,
+    repository: Repository,
+    query: str,
+    limit: int,
+    *,
+    tier: str,
+    source: str,
+    include_history: bool,
+    as_of: str | None,
+    scope: str,
+    doc_scope: str,
+    intent: str | None,
+    include_change_events: bool,
+    vault_yaml: VaultYamlSnapshot,
+    cjk_short_admission: readonly.CjkShortAdmission | None,
+    read_only: bool,
+    tier_admit: Callable[[str], bool | str] | None,
+) -> dict[str, Any]:
+    from memfw.recall.boundary import HEAVY_SOURCES, RecallBoundary
+    from memfw.recall.builtin import meta_from_document
+    from memfw.recall.policy import FilterPolicy, evaluate
+
+    readonly.check_query_text(query.strip())
+    parsed = datetime.fromisoformat(readonly.normalise_as_of(as_of)) if as_of else None
+    if vault_yaml.error_code:
+        raise RecallConfigError("bad_config", diagnostic=vault_yaml.error_code)
+    if read_only:
+        if not is_search_index_fresh(repository, strict_readonly=True):
+            raise SearchIndexUnavailableError("search index missing or stale")
+    elif not runtime.diagnostic_recall:
+        runtime.ensure_index(repository)
+    kernel = runtime.build_recall_kernel(
+        repository,
+        source=source,
+        include_history=include_history,
+        scope=scope,
+        cjk_short_admission=cjk_short_admission,
+        vault_yaml=vault_yaml,
+    )
+    previous = kernel.candidate_admit_for_query
+
+    def admission(needle: str) -> Callable[[str], bool | str]:
+        prior = previous(needle) if previous else None
+
+        def check(ref: str) -> bool | str:
+            try:
+                document = repository.get(ref)
+            except (MemfwError, OSError, ValueError):
+                return False
+            if document.id != ref or not runtime.visible(document, vault_yaml=vault_yaml):
+                return False
+            if tier_admit is not None:
+                verdict = tier_admit(ref)
+                if verdict is not True:
+                    return verdict
+            return prior(ref) if prior else True
+
+        return check
+
+    kernel.candidate_admit_for_query = admission
+    policy = FilterPolicy(
+        tenant=runtime.tenant,
+        allowed_sources=tuple(runtime.allowed_sources),
+        source=source,
+        as_of=parsed,
+        include_history=include_history,
+        change_event_mode="include" if include_change_events else "exclude",
+    )
+    boundary = RecallBoundary(
+        tier=tier,
+        filters=policy,
+        scope=doc_scope,
+        intent=intent,
+        sources=tuple(dict.fromkeys((*kernel.providers, *HEAVY_SOURCES))),
+        limit=_clamped_page(limit, mode="two_stage"),
+        timeout_seconds=runtime.provider_timeout,
+        total_timeout_seconds=runtime.total_timeout,
+    )
+    outcome = kernel.search(query, boundary)
+
+    def render(hits: Sequence[Any], events: bool) -> list[dict[str, Any]]:
+        from dataclasses import replace
+        from datetime import UTC
+
+        rows = []
+        current = replace(policy, change_event_mode="only") if events else policy
+        for hit in hits:
+            try:
+                document = repository.get(hit.memory_id)
+            except (MemfwError, OSError, ValueError):
+                continue
+            if document.id != hit.memory_id or not runtime.visible(document, vault_yaml=vault_yaml):
+                continue
+            if not evaluate(meta_from_document(document), current, now=datetime.now(UTC)).kept:
+                continue
+            row = _document_row(
+                repository,
+                document,
+                {"score": hit.score},
+                why="related"
+                if "sag" in hit.providers
+                else ("lexical" if "fts" in hit.providers else "semantic"),
+            )
+            row.update(providers=list(hit.providers), recall_labels=list(hit.labels))
+            if is_change_event(document):
+                row["kind"] = CHANGE_EVENT_KIND
+            rows.append(row)
+        return rows
+
+    payload = {
+        "mode": "two_stage",
+        "policy": "strict",
+        "degraded": outcome.partial,
+        "errors": [],
+        "model_versions": {},
+        "results": render(outcome.hits, doc_scope == "events"),
+        **tier_metadata(tier, outcome.scope),
+    }
+    notes = note_rows(outcome.segments, clearance=runtime.clearance)
+    if notes:
+        payload["notes"] = notes
+    if doc_scope == "all" or (doc_scope == "memories" and intent == PROGRESS_INTENT):
+        payload["events"] = render(outcome.events, True)
+    return payload
+
+
 def memory_search(
     runtime: Runtime,
     repository: Repository,
     query: str,
     limit: int,
     *,
+    tier: str = "fast",
+    tier_admit: Callable[[str], bool | str] | None = None,
     mode: str,
     source: str,
     include_history: bool,
@@ -1426,6 +1565,10 @@ def memory_search(
     ``corroboration`` field to every row, in every mode, as ``app`` sees it.
     """
 
+    from memfw.recall.boundary import TIERS
+
+    if tier not in TIERS:
+        raise ValueError("tier")
     doc_scope, ontology_scope = resolve_scopes(scope, search_scope)
     vault_yaml = runtime.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
     # A bad ``search.fts.cjk_short_scoring`` value is a configuration error
@@ -1435,6 +1578,18 @@ def memory_search(
     # 0.8.1 did.
     runtime.cjk_short_scoring(repository, vault_yaml=vault_yaml, strict=False)
     runtime.cjk_short_scoring_max_sections(repository, vault_yaml=vault_yaml, strict=False)
+    if tier != "fast":
+        payload = _tier_search(
+            runtime, repository, query, limit, tier=tier, source=source, tier_admit=tier_admit,
+            include_history=include_history, as_of=as_of, scope=ontology_scope,
+            doc_scope=doc_scope, intent=intent, include_change_events=include_change_events,
+            vault_yaml=vault_yaml, cjk_short_admission=cjk_short_admission, read_only=read_only,
+        )
+        if labels:
+            for key in ("results", "events"):
+                if payload.get(key):
+                    _corroborate(repository, payload[key], app=app, vault_yaml=vault_yaml)
+        return payload
     if mode == "two_stage":
         if vault_yaml.error_code:
             raise RecallConfigError("bad_config", diagnostic=vault_yaml.error_code)
@@ -1581,7 +1736,7 @@ def memory_search(
     errors = [client_message(str(item), repository.root) for item in result["errors"]]
     if alias_note:
         errors.append(alias_note)
-    payload: dict[str, Any] = {
+    payload = {
         "mode": result["mode"],
         "degraded": result["degraded"],
         "errors": errors,
@@ -1840,7 +1995,7 @@ def _search_two_stage(
         metrics.pop("segments", None)
         if notes:
             metrics["segments"] = len(notes)
-    payload: dict[str, Any] = {
+    payload = {
         "mode": "two_stage",
         "policy": policy,
         # The one flag to read: true when any provider or resolver

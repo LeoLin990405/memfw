@@ -127,7 +127,13 @@ def check_proxy_id(value: str) -> str:
 
 #: ``vault.yaml`` ``mcp:`` boolean switches (default off).
 MCP_KEY: Final = "mcp"
-MCP_SWITCHES: Final = ("attachments", "local_originals", "fleet_compat", "notes_allow_local")
+MCP_SWITCHES: Final = (
+    "attachments",
+    "local_originals",
+    "fleet_compat",
+    "notes_allow_local",
+    "wiki",
+)
 NOTES_AUTO_SOURCES: Final = ("memfw", "qmd", "local")
 
 

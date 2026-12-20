@@ -42,7 +42,7 @@ import re
 import sqlite3
 import stat
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import replace
 from datetime import datetime
@@ -52,6 +52,8 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from memfw.core.vault_yaml import VaultYamlSnapshot
     from memfw.index.readonly import CjkShortAdmission
+
+    from .sag import StructureEdge
 
 from memfw.core.epistemic import OPEN_QUESTION_TYPE
 from memfw.core.errors import MemfwError, PendingTransactionError
@@ -432,6 +434,165 @@ class VaultIdResolver:
         self.lifecycle_source = lifecycle_source
         self.lifecycle = lifecycle
         self._repository = Repository(self.root)
+
+    def tier_resolvers(self, resolvers: Mapping[RefKind, Resolver]) -> dict[RefKind, Resolver]:
+        """Guard every resolution route, including path aliases, on the resolver worker."""
+        database = os.environ.get("MEMFW_CATALOG_DB")
+        if not database:
+            return dict(resolvers)
+
+        class Guard:
+            def __init__(self, inner: Resolver) -> None:
+                self.inner = inner
+
+            def resolve(self, refs: Sequence[str]) -> Mapping[str, AnyResolution]:
+                from memfw.core.catalog_admit import active_tombstones
+
+                found = self.inner.resolve(refs)
+                assert database is not None
+                markers = active_tombstones(database, strict_readonly=True)
+                return {
+                    ref: value
+                    for ref, value in found.items()
+                    if ref not in markers
+                    and (
+                        not isinstance(value, Resolution) or f"mem:{value.memory_id}" not in markers
+                    )
+                }
+
+        return {kind: Guard(resolver) for kind, resolver in resolvers.items()}
+
+    def structure_edges(
+        self,
+        seeds: tuple[str, ...],
+        policy: FilterPolicy,
+        expired: Callable[[], bool],
+    ) -> Iterable[StructureEdge]:
+        """Read a bounded Markdown sample. Never traverse a newly discovered id."""
+        from datetime import UTC
+        from itertools import islice
+
+        import yaml
+
+        from .sag import MAX_REFS, StructureEdge
+
+        def sample(folder: str, cap: int) -> Iterable[Path]:
+            directory = self.root / folder
+            if directory.resolve() != directory or not directory.is_dir():
+                return
+            with os.scandir(directory) as entries:
+                candidates = sorted(
+                    (
+                        entry
+                        for entry in entries
+                        if entry.name.endswith(".md") and entry.is_file(follow_symlinks=False)
+                    ),
+                    key=lambda entry: entry.name,
+                )
+            for entry in islice(candidates, cap):
+                if expired():
+                    return
+                yield Path(entry.path)
+
+        def visible(refs: tuple[str, ...]) -> bool:
+            if expired() or not refs or len(refs) > MAX_REFS:
+                return False
+            resolver = self.tier_resolvers({"memory_id": self})["memory_id"]
+            resolved = resolver.resolve(refs)
+            now = datetime.now(UTC)
+            for ref in refs:
+                row = resolved.get(ref)
+                if (
+                    not isinstance(row, Resolution)
+                    or row.memory_id != ref
+                    or row.meta is None
+                    or row.meta.memory_id != ref
+                    or not evaluate(row.meta, policy, now=now).kept
+                ):
+                    return False
+            return True
+
+        markers = {}
+        if database := os.environ.get("MEMFW_CATALOG_DB"):
+            from memfw.core.catalog_admit import active_tombstones
+
+            markers = active_tombstones(database, strict_readonly=True)
+        concepts: dict[str, str] = {}
+        for seed in seeds:
+            if not visible((seed,)):
+                continue
+            document = self._repository.get(seed)
+            for oid in document.about[:MAX_REFS]:
+                if oid.startswith("concept:") and oid not in markers:
+                    concepts.setdefault(oid, seed)
+            yield StructureEdge(seed, "related", tuple(document.related[:MAX_REFS]))
+
+        # "complete" describes integrity, not approval. Opt in only on an
+        # explicit approval and require every citation to be visible.
+        for folder, kind in (("knowledge/cards", "card"), ("wiki/concepts", "wiki")):
+            for path in sample(folder, 16):
+                try:
+                    with path.open("rb") as stream:
+                        raw = stream.read(65537)
+                    if len(raw) > 65536 or not raw.startswith(b"---\n"):
+                        continue
+                    _, header, _ = raw.decode().split("---\n", 2)
+                    data = yaml.safe_load(header)
+                    if not isinstance(data, dict) or data.get("approved") is not True:
+                        continue
+                    if f"{kind}:{path.stem}" in markers or data.get("tombstone"):
+                        continue
+                    if "tenant" not in data or "privacy" not in data or not data["privacy"]:
+                        continue
+                    metadata = MemoryMeta(
+                        memory_id=path.stem,
+                        tenant=data["tenant"],
+                        privacy=data["privacy"],
+                        source=data.get("source", ""),
+                        lifecycle=data.get("lifecycle"),
+                        created_at=data.get("created_at"),
+                        valid_from=data.get("valid_from"),
+                        valid_to=data.get("valid_to"),
+                        valid_until=data.get("valid_until"),
+                        superseded_by=data.get("superseded_by"),
+                    )
+                    if not evaluate(metadata, policy, now=datetime.now(UTC)).kept:
+                        continue
+                    if kind == "card":
+                        card = self._repository.get_knowledge_card(path.stem)
+                        if card.status != "complete":
+                            continue
+                        refs = card.source_refs
+                        seed = next((ref for ref in refs if ref in seeds), "")
+                    else:
+                        if data.get("status", "approved") != "approved":
+                            continue
+                        concept_key = data.get("concept")
+                        seed = concepts.get(concept_key, "") if isinstance(concept_key, str) else ""
+                        citations = data.get("source_refs")
+                        if not isinstance(citations, list) or not all(
+                            isinstance(ref, str) for ref in citations
+                        ):
+                            continue
+                        refs = tuple(ref.removeprefix("mem:") for ref in citations)
+                    if seed and visible(refs):
+                        edge_kind: Literal["card", "wiki"] = "card" if kind == "card" else "wiki"
+                        yield StructureEdge(seed, edge_kind, refs, approved=True)
+                except (MemfwError, OSError, ValueError, TypeError, yaml.YAMLError):
+                    continue
+
+        if concepts:
+            for path in sample("memories", 64):
+                if path.stem in seeds or not _ID_RE.fullmatch(path.stem):
+                    continue
+                try:
+                    other = self._repository.get(path.stem)
+                except (MemfwError, OSError, ValueError):
+                    continue
+                for oid in other.about[:MAX_REFS]:
+                    if oid in concepts:
+                        yield StructureEdge(concepts[oid], "concept", (other.id,))
+                        break
 
     def resolve(self, refs: Sequence[str]) -> Mapping[str, Resolution]:
         out: dict[str, Resolution] = {}

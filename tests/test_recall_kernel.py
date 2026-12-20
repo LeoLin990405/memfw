@@ -143,15 +143,15 @@ def test_all_ok_empty_is_not_found() -> None:
     assert "no_match" in health["reasons"]
 
 
-def test_non_fast_tier_rejects_before_search() -> None:
+def test_unknown_tier_rejects_before_search() -> None:
     provider = FakeProvider("fts", ["a"])
     kernel = _kernel(provider)
     try:
-        kernel.search("bounded recall", _boundary(tier="balanced"))
+        kernel.search("bounded recall", _boundary(tier="unsupported"))
     except ValueError as exc:
         assert str(exc) == "tier"
     else:
-        raise AssertionError("balanced tier ran")
+        raise AssertionError("unsupported tier ran")
     assert provider.calls == 0
 
 

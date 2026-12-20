@@ -1347,8 +1347,20 @@ class Runtime:
         shadow_event_keep: Callable[[MemoryDocument], bool] | None = None,
         shadow_log_runner: Any | None = None,
         read_only: bool = False,
+        tier: str = "fast",
     ) -> dict[str, Any]:
         """``memory_search``: check the arguments, open the vault, run ``mode``.
+
+        ``tier`` is ``fast`` (the default; nothing changes), ``balanced`` or
+        ``accurate``. Any other value raises ``ValueError("tier")`` before the
+        vault is opened. A tier other than ``fast`` runs the bounded two-stage
+        recall kernel whatever ``mode`` says (as the fleet compat ``recall`` tool
+        does): ``balanced`` adds one-hop structure retrieval (SAG) over approved
+        cards and wiki pages and every approved Markdown link, ``accurate`` also
+        runs the heavy sources that are configured, each step inside the call's
+        deadline. Candidates from every source pass the same tenant, privacy and
+        visibility checks as ``fast``. The payload then also carries ``tier`` and
+        ``scopes`` (per-source status, never hidden-match counts).
 
         Checks, in this order and before the vault is opened (each raises
         ``ValueError``): a non-blank ``query`` (``query required``); ``policy``
@@ -1374,10 +1386,16 @@ class Runtime:
         ``errors`` and ``recall`` fields; rows, order and scores are unchanged.
         """
 
+        from memfw.recall.boundary import FAST_TIER, TIERS
+
         from .search import checked_scope, memory_search, resolve_scopes
 
+        if not isinstance(tier, str) or tier not in TIERS:
+            raise ValueError("tier")
         if not query.strip():
             raise ValueError("query required")
+        if tier != FAST_TIER:
+            mode = "two_stage"
         if policy is None or policy == "":
             policy = "compat_fts"  # absent, as before this argument existed
         if policy not in RECALL_POLICIES:
@@ -1422,6 +1440,7 @@ class Runtime:
             shadow_event_keep=shadow_event_keep,
             shadow_log_runner=shadow_log_runner,
             read_only=read_only,
+            tier=tier,
         )
         accounting = count_vault_searchable(
             self._visible_vault_documents(repository, vault_yaml=vault_yaml)
@@ -1726,6 +1745,42 @@ class Runtime:
             write_gate_mode=self._write_gate_mode,
             source_app=self._source_app,
         )
+
+    # --- read-only wiki (v0.8.5) --------------------------------------------------
+
+    def wiki_tools_enabled(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> bool:
+        """Whether ``vault.yaml`` sets ``mcp.wiki: true`` (default off)."""
+
+        from .wiki import tools_enabled
+
+        return tools_enabled(self, vault_yaml=vault_yaml)
+
+    def wiki_list(
+        self, limit: int = 20, offset: int = 0, *, vault_yaml: VaultYamlSnapshot | None = None
+    ) -> dict[str, Any]:
+        """Approved wiki pages this caller may read (``memfw.runtime.wiki``)."""
+
+        from .wiki import wiki_list
+
+        return wiki_list(self, limit, offset, vault_yaml=vault_yaml)
+
+    def wiki_search(
+        self, query: str, limit: int = 10, *, vault_yaml: VaultYamlSnapshot | None = None
+    ) -> dict[str, Any]:
+        """Approved wiki pages matching ``query`` (``memfw.runtime.wiki``)."""
+
+        from .wiki import wiki_search
+
+        return wiki_search(self, query, limit, vault_yaml=vault_yaml)
+
+    def wiki_get(
+        self, entry_id: str, *, vault_yaml: VaultYamlSnapshot | None = None
+    ) -> dict[str, Any]:
+        """One approved wiki page, or ``NotFoundError`` (``memfw.runtime.wiki``)."""
+
+        from .wiki import wiki_get
+
+        return wiki_get(self, entry_id, vault_yaml=vault_yaml)
 
     def staged_dreams(self, repository: Repository) -> tuple[list[dict[str, Any]], list[str]]:
         """This tenant's staged dreams, newest first, and the entries skipped."""

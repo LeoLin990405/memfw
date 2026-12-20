@@ -144,6 +144,8 @@ UNITS: Final[dict[str, str]] = {
     "memfw.working": "L1-projection",
     # Human-facing board projections (O1a Obsidian); read-only on the vault.
     "memfw.projections": "L1-projection",
+    # LLM Wiki: Markdown entries under <vault>/wiki plus a deletable index.
+    "memfw.wiki": "L1-projection",
     # --- L1 read paths over the projections.
     "memfw.retrieval": "L1-read",
     "memfw.memory_hybrid": "L1-read",

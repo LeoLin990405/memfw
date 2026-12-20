@@ -45,5 +45,6 @@ bypass-selection = true
 "../../src/memfw/recall/priority.py" = "memfw_recall/priority.py"
 "../../src/memfw/recall/resolve.py" = "memfw_recall/resolve.py"
 "../../src/memfw/recall/routing.py" = "memfw_recall/routing.py"
+"../../src/memfw/recall/sag.py" = "memfw_recall/sag.py"
 "py.typed" = "memfw_recall/py.typed"
 
