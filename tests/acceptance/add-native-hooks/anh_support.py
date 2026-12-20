@@ -900,7 +900,9 @@ HOOK_ROW = re.compile(r"^│ hook\s")
 #: 0.8.2 integration: rows other approved changes add to ``memfw --help`` in the
 #: same release (add-session-working-graph: ``working``). They are not part of
 #: this change's closed-state rule and are set aside before the ``hook`` check.
-OTHER_APPROVED_ROWS = (re.compile(r"^│ working\s"),)
+#: 0.8.5 integration adds ``wiki`` (LLM Wiki: stage, check and approve), a
+#: command row that only this release's ``memfw wiki`` sub-app contributes.
+OTHER_APPROVED_ROWS = (re.compile(r"^│ working\s"), re.compile(r"^│ wiki\s"))
 
 HelpChange = tuple[str, list[str], list[str]]
 

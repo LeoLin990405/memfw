@@ -195,6 +195,67 @@ def _concept(
     return concept_id, concept_type, front
 
 
+def _wiki_concepts(repository: Repository, generated_by: str) -> list[dict[str, Any]]:
+    """Approved wiki entries as concepts, whatever the clearance.
+
+    An entry leaves only when it is public/shared *and* its source memory still
+    passes the read-side rule (``memfw.wiki.read.servable_source``): same tenant,
+    same hash and the same current privacy level. A source that became private,
+    changed or disappeared after approval withholds the page.
+    """
+
+    from memfw.wiki import DEFAULT_CLEARANCE, WikiStore
+    from memfw.wiki.read import servable_source
+
+    legacy = repository.legacy_privacy_default()
+    unified = repository.privacy_missing_unified()
+    found: list[dict[str, Any]] = []
+    for entry in WikiStore(repository.root).list("approved"):
+        if entry.privacy not in ("public", "shared"):
+            continue
+        if (
+            servable_source(
+                repository,
+                entry.source_id,
+                privacy=entry.privacy,
+                digest=entry.source_hash,
+                tenant=entry.tenant,
+                clearance=DEFAULT_CLEARANCE,
+                legacy=legacy,
+                unified=unified,
+            )
+            is None
+        ):
+            continue
+        concept_id = _slug_id(entry.id)
+        found.append(
+            {
+                "concept_id": concept_id,
+                "concept_type": "Wiki",
+                "front": {
+                    "type": "Wiki",
+                    "title": entry.title,
+                    "description": entry.text[:200].replace("\n", " "),
+                    "resource": f"urn:memfw:wiki:{entry.id}",
+                    "tags": [],
+                    "sources": [
+                        {
+                            "id": "memfw",
+                            "resource": f"urn:memfw:{entry.source_id}",
+                            "title": "memfw",
+                        }
+                    ],
+                    "generated": {"by": generated_by, "at": "1970-01-01T00:00:00+00:00"},
+                    "status": "stable",
+                    "memfw": {"id": entry.id, "kind": "wiki", "privacy": entry.privacy},
+                },
+                "body": entry.text,
+                "rel": f"{concept_id}.md",
+            }
+        )
+    return found
+
+
 def _render(front: dict[str, Any], body: str) -> str:
     header = yaml.safe_dump(front, sort_keys=False, allow_unicode=True, width=100).strip()
     return f"---\n{header}\n---\n\n{body.rstrip()}\n"
@@ -332,6 +393,7 @@ def export_okf(
     okf_version: str = OKF_VERSION,
     bundle_description: str | None = None,
     license: str | None = None,
+    include_wiki: bool = False,
 ) -> OkfExportResult:
     """Export ``root`` (a memfw vault) to ``output`` as an OKF bundle (v0.2 or v0.3).
 
@@ -392,6 +454,7 @@ def export_okf(
                 if cleared is None
                 else {"clearance": sorted(cleared), "withheld_count": withheld}
             )
+            extra = _wiki_concepts(repository, generated_by) if include_wiki else []
             concepts, validation, wikilink_stats = _write_bundle(
                 temp_path,
                 repository,
@@ -403,6 +466,7 @@ def export_okf(
                 okf_version=okf_version,
                 bundle_description=bundle_description,
                 license=license,
+                extra_concepts=extra,
             )
             if os.path.lexists(output_path):
                 backup = _backup_path(output_path, moment)
@@ -672,6 +736,7 @@ def _write_bundle(
     okf_version: str = OKF_VERSION,
     bundle_description: str | None = None,
     license: str | None = None,
+    extra_concepts: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], OkfValidation, WikilinkStats]:
     concepts: list[dict[str, Any]] = []
     unified = repository.privacy_missing_unified()
@@ -692,6 +757,8 @@ def _write_bundle(
                 "rel": f"{concept_id}.md",
             }
         )
+
+    concepts.extend(extra_concepts or [])
 
     total_resolved = 0
     total_unresolved = 0

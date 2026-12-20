@@ -29,9 +29,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--clearance", default=DEFAULT_CLEARANCE)
     parser.add_argument("--include-change-events", action="store_true")
+    parser.add_argument("--include-cards", action="store_true")
+    parser.add_argument("--include-wiki", action="store_true")
+    parser.add_argument("--no-mmap", action="store_true")
+    parser.add_argument("--delta-threshold", type=int, default=128)
     args = parser.parse_args(argv)
     settings: dict[str, object] = {
         "vault": args.vault,
+        "include_cards": args.include_cards,
+        "include_wiki": args.include_wiki,
+        "mmap": not args.no_mmap,
+        "delta_threshold": args.delta_threshold,
         "clearance": args.clearance,
         "include_change_events": args.include_change_events,
     }

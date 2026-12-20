@@ -24,6 +24,7 @@ try:
         verify_searchable_accounting,
     )
     from memfw.ports.types import (
+        PATH_REF_RE,
         Availability,
         Candidate,
         ProviderUnavailable,
@@ -49,6 +50,7 @@ except ModuleNotFoundError:  # the standalone memfw-ports wheel
         verify_searchable_accounting,
     )
     from memfw_ports.types import (  # type: ignore[no-redef,assignment,import-not-found,unused-ignore]
+        PATH_REF_RE,
         Availability,
         Candidate,
         ProviderUnavailable,
@@ -76,6 +78,7 @@ except ModuleNotFoundError as exc:
     )
 
 __all__ = [
+    "PATH_REF_RE",
     "AdapterSpec",
     "AdapterVaultConfig",
     "Availability",

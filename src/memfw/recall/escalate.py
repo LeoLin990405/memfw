@@ -310,3 +310,141 @@ def search_with_escalation(
         )
         steps += 1
     return outcome
+
+
+def _merge_wave(
+    previous: Sequence[RecallHit],
+    added: Sequence[RecallHit],
+    limit: int,
+) -> tuple[RecallHit, ...]:
+    """Add disjoint RRF contributions without losing provider or policy weights."""
+    merged = {hit.memory_id: hit for hit in previous}
+    for hit in added:
+        prior = merged.get(hit.memory_id)
+        if prior is None:
+            merged[hit.memory_id] = hit
+        else:
+            merged[hit.memory_id] = replace(
+                prior,
+                score=prior.score + hit.score,
+                providers=prior.providers + hit.providers,
+                ranks={**prior.ranks, **hit.ranks},
+                provider_scores={**prior.provider_scores, **hit.provider_scores},
+            )
+    # Stable sort preserves earlier waves on ties.
+    return tuple(sorted(merged.values(), key=lambda hit: -hit.score)[:limit])
+
+
+def tiered_search(kernel: RecallKernel, query: str, boundary: RecallBoundary) -> RecallOutcome:
+    """Run one primary wave, then isolated single-source rounds on one clock."""
+    from copy import copy
+
+    from .boundary import HEAVY_SOURCES
+    from .sag import SagProvider
+
+    if not boundary.filters.check_privacy or boundary.filters.temporal_mode != "strict":
+        raise ValueError("tier requires strict filters")
+    clock = kernel.timer or time.monotonic
+    deadline = clock() + boundary.total_timeout_seconds
+    if boundary.deadline_monotonic is not None:
+        deadline = min(deadline, boundary.deadline_monotonic)
+    # Respect the coordinator's final resolution window across waves. A
+    # timed-out provider must not spend that reserve on a new graph call.
+    dispatch_end = deadline - min(0.05, boundary.total_timeout_seconds / 10)
+    # Per-call provider map: concurrent requests must never share seed ids.
+    work = copy(kernel)
+    work.providers = dict(kernel.providers)
+    work.fusion = FusionConfig()
+    resolver = kernel.resolvers.get("memory_id")
+    guard = getattr(resolver, "tier_resolvers", None)
+    if guard is not None:
+        work.resolvers = guard(kernel.resolvers)
+    # A caller admission failure cannot leave optional seed ids available
+    # for expansion. All waves require the same caller check.
+    work.candidate_admit_providers = None
+    work.candidate_admit_optional = frozenset()
+    reader = getattr(resolver, "structure_edges", None)
+    sources = boundary.requested(tuple(work.providers))
+    primary = tuple(name for name in sources if name not in HEAVY_SOURCES and name != "sag")
+    base = replace(
+        boundary,
+        sources=primary,
+        deadline_monotonic=deadline,
+        skip=boundary.skip.intersection(primary),
+    )
+    outcome = work._search_once(query, base)
+    if validate_searchable_scope(boundary.scope, allow_empty=False) == "events":
+        return outcome
+    limit = bounded_limit(boundary)
+    stages = ["sag"] if primary or "sag" in sources else []
+    if boundary.tier == "accurate":
+        stages.extend(name for name in HEAVY_SOURCES if name in sources)
+    steps = 0
+    for name in stages:
+        if work._is_zero_weight(name):
+            continue
+        end = min(deadline, dict(boundary.source_deadlines).get(name, deadline))
+        remaining = end - clock()
+        reason = ""
+        if name in boundary.skip:
+            reason = "caller_skip"
+        elif name == "sag" and not outcome.hits:
+            reason = "no_seeds"
+        elif reader is None if name == "sag" else name not in work.providers:
+            reason = "not_configured"
+        elif remaining <= 0 or clock() >= dispatch_end:
+            reason = "deadline"
+        elif name != "sag" and steps >= MAX_ESCALATION_STEPS:
+            reason = "step_limit"
+        if reason:
+            outcome = replace(
+                outcome,
+                partial=True,
+                scope=(
+                    *outcome.scope,
+                    SourceScope(name, "skipped", reason, 0, 0),
+                ),
+            )
+            continue
+        if name == "sag":
+            if reader is None:
+                continue
+            cutoff = min(end, clock() + boundary.timeout_seconds)
+
+            def _sag_expired(limit_ts: float = cutoff) -> bool:
+                return clock() >= limit_ts
+
+            work.providers[name] = SagProvider(
+                tuple(outcome.ids),
+                boundary.filters,
+                reader,
+                _sag_expired,
+            )
+        else:
+            steps += 1
+        added = work._search_once(
+            query,
+            replace(
+                base,
+                sources=(name,),
+                skip=frozenset(),
+                scope="memories",
+                intent=None,
+                deadline_monotonic=end,
+                total_timeout_seconds=remaining,
+                timeout_seconds=min(remaining, boundary.timeout_seconds),
+            ),
+        )
+        if added.hits:
+            hits = _merge_wave(outcome.hits, added.hits, limit)
+        else:
+            hits = outcome.hits
+        outcome = replace(
+            outcome,
+            hits=hits,
+            found=bool(hits or outcome.events or outcome.segments),
+            scope=_recount_scope((*outcome.scope, *added.scope), hits, outcome.events),
+            partial=outcome.partial or added.partial,
+            _admission_rejections=outcome._admission_rejections + added._admission_rejections,
+        )
+    return outcome

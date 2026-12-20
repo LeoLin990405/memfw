@@ -120,6 +120,7 @@ from .ports.privacy import (
     NEW_PRIVACY_KEY,
     ConfigFlagError,
     clearance_is_valid,
+    parse_clearance,
     privacy_value,
 )
 from .projection import ProjectionError, export_projection, load_policy, read_hits
@@ -185,6 +186,11 @@ app.add_typer(index_app, name="index")
 app.add_typer(hook_app, name="hook")
 app.add_typer(corroboration_app, name="corroboration")
 app.add_typer(okf_app, name="okf")
+wiki_app = typer.Typer(
+    help="LLM Wiki: stage, check, approve cited entries",
+    no_args_is_help=True,
+)
+app.add_typer(wiki_app, name="wiki")
 app.add_typer(privacy_app, name="privacy")
 app.add_typer(notes_app, name="notes")
 app.add_typer(catalog_app, name="catalog")
@@ -4085,6 +4091,108 @@ def eval_context_usage(
         )
 
 
+def _wiki_clearance(raw: str | None) -> frozenset[str]:
+    from .wiki import DEFAULT_CLEARANCE
+
+    if raw is None:
+        return DEFAULT_CLEARANCE
+    if not clearance_is_valid(raw):
+        raise typer.BadParameter("--clearance must list only public, shared, local-private")
+    return parse_clearance(raw) or DEFAULT_CLEARANCE
+
+
+_WIKI_ROOT = Annotated[Path, typer.Option("--root", "-r", help="memfw vault root")]
+_WIKI_CLEARANCE = Annotated[
+    str | None,
+    typer.Option("--clearance", help="Levels a source may have (default public,shared)"),
+]
+
+
+@wiki_app.command("stage")
+def wiki_stage(
+    root: _WIKI_ROOT = Path("."),
+    clearance: _WIKI_CLEARANCE = None,
+    tenant: Annotated[str, typer.Option("--tenant")] = "",
+) -> None:
+    """Extract candidates from the memories and stage them (local-private never)."""
+    from .wiki import WikiError, build_jobs, stage
+
+    try:
+        plan = build_jobs(root, clearance=_wiki_clearance(clearance), tenant=tenant)
+        result = stage(root, plan.candidates)
+    except (WikiError, MemfwError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(
+        json.dumps(
+            {**result, "withheld": plan.withheld, "skipped": plan.skipped},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    )
+
+
+@wiki_app.command("check")
+def wiki_check(
+    ids: Annotated[list[str] | None, typer.Argument(help="Entry ids (default: all staged)")] = None,
+    root: _WIKI_ROOT = Path("."),
+    clearance: _WIKI_CLEARANCE = None,
+) -> None:
+    """Verify staged entries against their source memories."""
+    from .wiki import WikiError
+    from .wiki import check as wiki_check_entries
+
+    try:
+        report = wiki_check_entries(root, ids or None, clearance=_wiki_clearance(clearance))
+    except (WikiError, MemfwError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False, sort_keys=True))
+
+
+@wiki_app.command("approve")
+def wiki_approve(
+    ids: Annotated[list[str], typer.Argument(help="Checked entry ids")],
+    root: _WIKI_ROOT = Path("."),
+    clearance: _WIKI_CLEARANCE = None,
+) -> None:
+    """Approve checked entries (all or nothing) and rebuild the derived index."""
+    from .wiki import WikiError
+    from .wiki import approve as wiki_approve_entries
+
+    try:
+        approved = wiki_approve_entries(root, ids, clearance=_wiki_clearance(clearance))
+    except (WikiError, MemfwError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps({"approved": approved}, ensure_ascii=False, sort_keys=True))
+
+
+@wiki_app.command("list")
+def wiki_list(
+    root: _WIKI_ROOT = Path("."),
+    status: Annotated[str | None, typer.Option("--status")] = None,
+) -> None:
+    """List entries (ids, status, privacy, failures); never the text."""
+    from .wiki import WikiStore
+
+    entries = WikiStore(root).list(status)
+    typer.echo(
+        json.dumps(
+            [
+                {"id": e.id, "status": e.status, "privacy": e.privacy, "failures": list(e.failures)}
+                for e in entries
+            ],
+            ensure_ascii=False,
+        )
+    )
+
+
+@wiki_app.command("reindex")
+def wiki_reindex(root: _WIKI_ROOT = Path(".")) -> None:
+    """Delete and rebuild the derived wiki index from the approved Markdown entries."""
+    from .wiki import WikiStore
+
+    typer.echo(json.dumps({"indexed": WikiStore(root).rebuild_index()}, sort_keys=True))
+
+
 @okf_app.command("export")
 def okf_export(
     out: Annotated[Path, typer.Argument(help="Output directory for the OKF bundle")],
@@ -4110,6 +4218,13 @@ def okf_export(
             ),
         ),
     ] = None,
+    include_wiki: Annotated[
+        bool,
+        typer.Option(
+            "--include-wiki",
+            help="Also export approved wiki entries (public/shared only, whatever --clearance)",
+        ),
+    ] = False,
 ) -> None:
     """Export the local vault as an OKF bundle (v0.2 or v0.3; derived, rebuildable)."""
     if not clearance_is_valid(clearance):
@@ -4124,6 +4239,7 @@ def okf_export(
             license=license_id,
             okf_version=okf_version,
             clearance=clearance,
+            include_wiki=include_wiki,
         )
     except ConfigFlagError as exc:
         _fail_config_error(exc)
@@ -5326,6 +5442,7 @@ HELP_PANELS: dict[str, str] = {
     "eval": PANEL_OPS,
     # Read-only exits to other tools.
     "okf": PANEL_EXPORT,
+    "wiki": PANEL_APPROVAL,
     "projection": PANEL_EXPORT,
     "project": PANEL_EXPORT,
     "resolve": PANEL_EXPORT,

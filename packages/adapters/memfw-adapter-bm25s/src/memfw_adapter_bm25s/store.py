@@ -17,7 +17,8 @@ What it holds, per build ``idx-<fingerprint>/``:
   not strong protection: anyone who can read the files can hash a word list
   and test which words occur. The private directory is the protection;
   ``local-private`` is not indexed unless the operator adds it;
-* ``docs.json``: the indexed memory ids and their tenants, in matrix order;
+* ``docs.json``: physical ids, static row order, tenants and signatures;
+* optional delta.json: replacement rows (hashed tokens) and masked base ids;
 * ``manifest.json``, written last: format, fingerprint, versions, counts.
 
 Only memories whose privacy level the configured clearance admits are
@@ -28,8 +29,7 @@ fail-closed reference reader; a file that reader cannot parse is left out.
 The **fingerprint** covers the index format, the tokenizer, the bm25s
 version and parameters, the clearance, ``vault.yaml`` and every memory file
 (id, size, mtime, ctime, inode): any write to the vault changes it, and a
-search that sees a new fingerprint rebuilds (or loads the build another
-process already wrote).
+search that sees a new fingerprint updates or reloads the projection.
 """
 
 from __future__ import annotations
@@ -44,12 +44,13 @@ import stat
 import tempfile
 import unicodedata
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib import import_module
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from ._ports import (
+    PATH_REF_RE,
     AdapterVaultConfig,
     MemoryFile,
     admits,
@@ -62,9 +63,13 @@ from ._ports import (
     read_document,
     verify_searchable_accounting,
 )
+from .extras import extra_paths, read_extra
+
+if TYPE_CHECKING:
+    from .provider import Settings
 
 #: Bump when the files or their meaning change: older builds are then ignored.
-INDEX_FORMAT: Final = 2
+INDEX_FORMAT: Final = 3
 #: The tokenizer the stored hashes came from (see ``tokenize``).
 TOKENIZER: Final = "jieba-lcut-nfkc-casefold-v1"
 #: Under the home directory: memfw's local data directory (as the usage store).
@@ -212,11 +217,15 @@ def _legacy_privacy_level(memory: MemoryFile, legacy: str) -> str:
         sensitivity=memory.front.get("sensitivity"),
     )
 
+
 privacy_level = _legacy_privacy_level
 
 
 def fingerprint(
-    vault: Path, *, settings: Sequence[str], vault_config: AdapterVaultConfig | None = None,
+    vault: Path,
+    *,
+    settings: Sequence[str],
+    vault_config: AdapterVaultConfig | None = None,
 ) -> str:
     """Changes whenever a memory file, ``vault.yaml`` or a setting that shapes the index does."""
 
@@ -243,6 +252,8 @@ def fingerprint(
         digest.update(f"vault.yaml\0{size}\0{mtime}\0{ctime}\0{inode}\n".encode())
     for memory_id in memory_ids(vault):
         add(memory_id, vault / "memories" / f"{memory_id}.md")
+    for path in extra_paths(vault, "include-cards" in settings, "include-wiki" in settings):
+        add(path.relative_to(vault).as_posix(), path)
     return digest.hexdigest()[:32]
 
 
@@ -272,6 +283,7 @@ class Corpus:
     memory_documents: int = field(default=0, compare=False)
     change_event_documents: int = field(default=0, compare=False)
     vault_documents_considered: int = field(default=0, compare=False)
+    texts: tuple[str, ...] = field(default=(), compare=False, repr=False)
 
 
 def _front_bool(value: object) -> object:
@@ -377,7 +389,12 @@ def catalog_tombstones_sha256() -> str:
 
 
 def _read_corpus_catalog(
-    vault: Path, clearance: frozenset[str], *, include_change_events: bool, legacy: str,
+    vault: Path,
+    clearance: frozenset[str],
+    *,
+    include_change_events: bool,
+    legacy: str,
+    defer: bool,
 ) -> Corpus:
     """Build the local corpus using only catalogue projection admission."""
 
@@ -396,7 +413,7 @@ def _read_corpus_catalog(
     )
     ids: list[str] = []
     tenants: list[str] = []
-    tokens: list[list[str]] = []
+    texts: list[str] = []
     skipped = {"unreadable": 0, "privacy": 0}
     memory_documents = 0
     change_event_documents = 0
@@ -439,7 +456,7 @@ def _read_corpus_catalog(
             memory_documents += 1
         ids.append(memory_id)
         tenants.append(memory.text("tenant"))
-        tokens.append(hashed(tokenize(f"{memory.text('title')}\n{memory.body}")))
+        texts.append(f"{memory.text('title')}\n{memory.body}")
     if change_event_documents > 0 or saw_change_event or include_change_events:
         skipped["change_event"] = skipped_change_events
     verify_searchable_accounting(
@@ -450,8 +467,9 @@ def _read_corpus_catalog(
     return Corpus(
         tuple(ids),
         tuple(tenants),
-        tuple(tokens),
+        () if defer else tuple(hashed(tokenize(text)) for text in texts),
         skipped,
+        texts=tuple(texts) if defer else (),
         memory_documents=memory_documents,
         change_event_documents=change_event_documents,
         vault_documents_considered=vault_documents_considered,
@@ -463,6 +481,7 @@ def read_corpus(
     clearance: frozenset[str],
     *,
     include_change_events: bool = False,
+    defer: bool = False,
     vault_config: AdapterVaultConfig | None = None,
 ) -> Corpus:
     """Every readable memory the clearance admits (title + body), in id order."""
@@ -470,11 +489,15 @@ def read_corpus(
     legacy = vault_config.legacy_privacy if vault_config is not None else legacy_privacy(vault)
     if os.environ.get("MEMFW_CATALOG_ADMIT_BM25S") == "1":
         return _read_corpus_catalog(
-            vault, clearance, include_change_events=include_change_events, legacy=legacy,
+            vault,
+            clearance,
+            include_change_events=include_change_events,
+            legacy=legacy,
+            defer=defer,
         )
     ids: list[str] = []
     tenants: list[str] = []
-    tokens: list[list[str]] = []
+    texts: list[str] = []
     skipped: dict[str, int] = {"unreadable": 0, "privacy": 0}
     memory_documents = 0
     change_event_documents = 0
@@ -501,7 +524,7 @@ def read_corpus(
             memory_documents += 1
         ids.append(memory_id)
         tenants.append(memory.text("tenant"))
-        tokens.append(hashed(tokenize(f"{memory.text('title')}\n{memory.body}")))
+        texts.append(f"{memory.text('title')}\n{memory.body}")
     if change_event_documents > 0 or saw_change_event or include_change_events:
         skipped["change_event"] = skipped_change_events
     verify_searchable_accounting(
@@ -512,8 +535,9 @@ def read_corpus(
     return Corpus(
         tuple(ids),
         tuple(tenants),
-        tuple(tokens),
+        () if defer else tuple(hashed(tokenize(text)) for text in texts),
         skipped,
+        texts=tuple(texts) if defer else (),
         memory_documents=memory_documents,
         change_event_documents=change_event_documents,
         vault_documents_considered=vault_documents_considered,
@@ -564,14 +588,56 @@ class Built:
 
     fingerprint: str
     model: Any
-    ids: tuple[str, ...]
-    tenants: tuple[str, ...]
+    row_ids: tuple[str, ...]
+    row_tenants: tuple[str, ...]
     skipped: dict[str, int]
     masks: dict[str, Any] = field(default_factory=dict)
     memory_documents: int = 0
     change_event_documents: int = 0
     vault_documents_considered: int = 0
     authority_head: str = ""
+
+    signatures: dict[str, str] = field(default_factory=dict)
+    base: Built | None = None
+    source: Path | None = None
+    tombstones: frozenset[str] = frozenset()
+    rows: tuple[list[str], ...] = ()
+    params: tuple[float, float] = (1.5, 0.75)
+    scope: str = ""
+
+    def score(self, terms: list[str], tenant: str) -> Iterable[tuple[float, str]]:
+        if self.base is not None:
+            for score, ref in self.base.score(terms, tenant):
+                if ref not in self.tombstones:
+                    yield score, ref
+        if self.model is None:
+            return
+        ids = list(dict.fromkeys(self.model.get_tokens_ids(terms)))
+        if ids:
+            scores = self.model.get_scores_from_ids(ids, weight_mask=self.mask(tenant))
+            for index in scores.nonzero()[0]:
+                if scores[index] > 0:
+                    yield float(scores[index]), self.row_ids[index]
+
+    @property
+    def ids(self) -> tuple[str, ...]:
+        return self._live[0] if self.base else self.row_ids
+
+    @property
+    def tenants(self) -> tuple[str, ...]:
+        return self._live[1] if self.base else self.row_tenants
+
+    @property
+    def _live(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        assert self.base is not None
+        owners = {
+            ref: tenant
+            for ref, tenant in zip(self.base.row_ids, self.base.row_tenants, strict=True)
+            if ref not in self.tombstones
+        }
+        owners.update(zip(self.row_ids, self.row_tenants, strict=True))
+        refs = tuple(sorted(owners))
+        return refs, tuple(owners[ref] for ref in refs)
 
     def mask(self, tenant: str) -> Any:
         """1.0 for this tenant's documents, 0.0 for the others (exact match), cached."""
@@ -580,7 +646,7 @@ class Built:
         if cached is None:
             import numpy as np
 
-            cached = np.fromiter((owner == tenant for owner in self.tenants), dtype="float32")
+            cached = np.fromiter((owner == tenant for owner in self.row_tenants), dtype="float32")
             self.masks[tenant] = cached
         return cached
 
@@ -604,12 +670,7 @@ def build(
         change_event_documents=corpus.change_event_documents,
         vault_documents_considered=corpus.vault_documents_considered,
     )
-    model = None
-    if corpus.ids:
-        import bm25s  # type: ignore[import-untyped,unused-ignore]
-
-        model = bm25s.BM25(**_model_params(k1, b), backend="numpy")
-        model.index(list(corpus.tokens), show_progress=False)
+    model = _ranker(corpus.tokens, k1, b)
     return Built(
         fingerprint_value,
         model,
@@ -620,7 +681,116 @@ def build(
         change_event_documents=corpus.change_event_documents,
         vault_documents_considered=corpus.vault_documents_considered,
         authority_head=authority_head,
+        params=(k1, b),
     )
+
+
+def _ranker(rows: tuple[list[str], ...], k1: float, b: float) -> Any:
+    model = None
+    if any(rows):
+        import bm25s  # type: ignore[import-untyped,unused-ignore]
+
+        model = bm25s.BM25(**_model_params(k1, b), backend="numpy")
+        model.index(list(rows), show_progress=False)
+    return model
+
+
+def update(
+    vault: Path,
+    directory: Path,
+    settings: Settings,
+    config: AdapterVaultConfig,
+    fingerprint_value: str,
+    bm25s_version: str,
+) -> Built:
+    """Recheck admission against Markdown, segment only rows outside the static layer."""
+    scope = hashlib.sha256(
+        json.dumps(
+            [
+                INDEX_FORMAT,
+                TOKENIZER,
+                bm25s_version,
+                settings.k1,
+                settings.b,
+                sorted(settings.clearance),
+                settings.include_change_events,
+                settings.include_cards,
+                settings.include_wiki,
+                config.generation,
+                os.environ.get("MEMFW_CATALOG_ADMIT_BM25S"),
+            ]
+        ).encode()
+    ).hexdigest()
+    corpus = read_corpus(
+        vault,
+        settings.clearance,
+        include_change_events=settings.include_change_events,
+        vault_config=config,
+        defer=True,
+    )
+    owners = dict(zip(corpus.ids, corpus.tenants, strict=True))
+    sources = owners.copy()
+    texts = dict(zip(corpus.ids, corpus.texts, strict=True))
+    for path in extra_paths(vault, settings.include_cards, settings.include_wiki):
+        ref = path.relative_to(vault).as_posix()
+        if not PATH_REF_RE.fullmatch(ref):
+            continue
+        extra = read_extra(path, sources, settings.clearance)
+        if extra is not None:
+            owners[ref], texts[ref] = extra
+    signatures = {
+        ref: hashlib.sha256(json.dumps([owners[ref], text]).encode()).hexdigest()
+        for ref, text in texts.items()
+    }
+    head = registration_authority_head(vault)
+    params = (settings.k1, settings.b)
+    if not directory.is_symlink():
+        for previous in directory.glob("idx-*"):
+            # Exact load failed. The damaged generation will be quarantined
+            # during save, so it cannot also supply the static matrix.
+            if previous.name == f"idx-{fingerprint_value}":
+                continue
+            prior = load(directory, previous.name[4:], mmap=settings.mmap, base_only=True)
+            if prior is None or prior.scope != scope:
+                continue
+            base = prior
+            changed = tuple(ref for ref in texts if signatures[ref] != base.signatures.get(ref))
+            hidden = frozenset(
+                ref for ref in base.ids if base.signatures[ref] != signatures.get(ref)
+            )
+            if len(hidden.union(changed)) > settings.delta_threshold:
+                break
+            rows = tuple(hashed(tokenize(texts[ref])) for ref in changed)
+            return Built(
+                fingerprint_value,
+                _ranker(rows, *params),
+                changed,
+                tuple(owners[ref] for ref in changed),
+                corpus.skipped,
+                memory_documents=corpus.memory_documents,
+                change_event_documents=corpus.change_event_documents,
+                vault_documents_considered=corpus.vault_documents_considered,
+                authority_head=head,
+                base=base,
+                source=previous,
+                tombstones=hidden,
+                rows=rows,
+                params=params,
+                scope=scope,
+            )
+    full = replace(
+        corpus,
+        ids=tuple(texts),
+        tenants=tuple(owners.values()),
+        texts=(),
+        tokens=tuple(hashed(tokenize(text)) for text in texts.values()),
+    )
+    built = build(
+        full, k1=params[0], b=params[1], fingerprint_value=fingerprint_value, authority_head=head
+    )
+    built.signatures = signatures
+    built.scope = scope
+    return built
 
 
 def _projection_registration(built: Built) -> tuple[Path, dict[str, Any]] | None:
@@ -632,7 +802,10 @@ def _projection_registration(built: Built) -> tuple[Path, dict[str, Any]] | None
     database = registration.configured_catalog_database()
     if database is None:
         return None
-    counts = {"admitted": len(built.ids), "skipped": dict(built.skipped)}
+    counts = {
+        "admitted": sum("/" not in ref for ref in built.ids),
+        "skipped": dict(built.skipped),
+    }
     registration.validate_projection_counts(
         database,
         kind_set=("memory", "event"),
@@ -680,6 +853,14 @@ def save(
     private_dir(directory.parent)
     private_dir(directory)
     final = directory / f"idx-{built.fingerprint}"
+    if final.is_symlink():
+        raise StoreError("symlink in index directory")
+    if final.exists() and load(directory, built.fingerprint) is None:
+        # A truncated generation cannot be served. Quarantine it under the
+        # existing residue survey prefix before retrying atomic publication.
+        quarantine = Path(tempfile.mkdtemp(prefix=".tmp-", dir=directory))
+        os.replace(final, quarantine)
+        shutil.rmtree(quarantine, ignore_errors=True)
     if (final / MANIFEST).is_file():
         if can_publish is not None and not can_publish():
             return None
@@ -688,11 +869,46 @@ def save(
     temporary = Path(tempfile.mkdtemp(prefix=".tmp-", dir=directory))
     try:
         os.chmod(temporary, 0o700)
-        if built.model is not None:
+        base = built.base or built
+        if built.base is not None:
+            assert built.source is not None
+            files = list(built.source.glob("*.index.*"))
+            if base.model is not None and not files:
+                return None
+            for path in files:
+                if path.is_symlink():
+                    raise StoreError("symlink in base index")
+                try:
+                    os.link(path, temporary / path.name)
+                except FileNotFoundError:
+                    return None
+                except OSError:
+                    # Filesystems without hard links can still reuse the matrix.
+                    shutil.copyfile(path, temporary / path.name)
+                    os.chmod(temporary / path.name, 0o600)
+            _write_private(
+                temporary / "delta.json",
+                {
+                    "ids": built.row_ids,
+                    "tenants": built.row_tenants,
+                    "tokens": built.rows,
+                    "tombstones": sorted(built.tombstones),
+                },
+            )
+        elif built.model is not None:
             built.model.save(str(temporary), corpus=None, show_progress=False)
             for written in temporary.iterdir():
                 os.chmod(written, 0o600)
-        _write_private(temporary / DOCS, {"ids": list(built.ids), "tenants": list(built.tenants)})
+        # Cascade/residue read ids without loading the model. Include masked physical rows.
+        _write_private(
+            temporary / DOCS,
+            {
+                "ids": list(dict.fromkeys((*base.ids, *built.row_ids))),
+                "base_ids": base.ids,
+                "tenants": base.tenants,
+                "signatures": base.signatures,
+            },
+        )
         _write_private(
             temporary / MANIFEST,
             {
@@ -701,6 +917,12 @@ def save(
                 "tokenizer": TOKENIZER,
                 "bm25s": bm25s_version,
                 "documents": len(built.ids),
+                "base_documents": len(base.ids),
+                "has_model": base.model is not None,
+                "scope": built.scope,
+                "params": built.params,
+                "docs_digest": _digest(temporary / DOCS),
+                "delta_digest": _digest(temporary / "delta.json") if built.base else None,
                 "skipped": built.skipped,
                 "memory_documents": built.memory_documents,
                 "change_event_documents": built.change_event_documents,
@@ -726,7 +948,13 @@ def save(
     return final
 
 
-def load(directory: Path, fingerprint_value: str) -> Built | None:
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def load(
+    directory: Path, fingerprint_value: str, *, mmap: bool = True, base_only: bool = False
+) -> Built | None:
     """The saved build for ``fingerprint_value``, or None (missing, other format, unreadable)."""
 
     final = directory / f"idx-{fingerprint_value}"
@@ -734,16 +962,23 @@ def load(directory: Path, fingerprint_value: str) -> Built | None:
         return None
     try:
         manifest = json.loads((final / MANIFEST).read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict) or any(p.is_symlink() for p in final.iterdir()):
+            return None
+        if _digest(final / DOCS) != manifest.get("docs_digest"):
+            return None
         docs = json.loads((final / DOCS).read_text(encoding="utf-8"))
-        if not isinstance(manifest, dict) or not isinstance(docs, dict):
+        if not isinstance(docs, dict):
             return None
         if manifest.get("format") != INDEX_FORMAT or manifest.get("tokenizer") != TOKENIZER:
             return None
         if manifest.get("fingerprint") != fingerprint_value:
             return None
-        ids = tuple(str(item) for item in docs["ids"])
+        ids = tuple(docs["base_ids"])
+        signatures = docs["signatures"]
+        if manifest["scope"] and set(signatures) != set(ids):
+            return None
         tenants = tuple(str(item) for item in docs["tenants"])
-        if len(ids) != len(tenants) or len(ids) != manifest.get("documents"):
+        if len(ids) != len(tenants) or len(ids) != manifest.get("base_documents"):
             return None
         counts = verify_searchable_accounting(
             memory_documents=manifest["memory_documents"],
@@ -751,14 +986,22 @@ def load(directory: Path, fingerprint_value: str) -> Built | None:
             vault_documents_considered=manifest["vault_documents_considered"],
         )
         model = None
-        if ids:
+        if manifest["has_model"]:
             import bm25s  # type: ignore[import-untyped,unused-ignore]
 
-            model = bm25s.BM25.load(str(final), mmap=False, show_progress=False)
+            try:
+                model = bm25s.BM25.load(str(final), mmap=mmap, show_progress=False)
+            except Exception:
+                if not mmap:
+                    return None
+                try:
+                    model = bm25s.BM25.load(str(final), mmap=False, show_progress=False)
+                except Exception:
+                    return None
             if int(model.scores["num_docs"]) != len(ids):
                 return None
         skipped = manifest.get("skipped")
-        return Built(
+        base = Built(
             fingerprint_value,
             model,
             ids,
@@ -767,8 +1010,37 @@ def load(directory: Path, fingerprint_value: str) -> Built | None:
             memory_documents=counts["memory_documents"],
             change_event_documents=counts["change_event_documents"],
             vault_documents_considered=counts["vault_documents_considered"],
+            signatures=signatures,
+            scope=manifest["scope"],
+            params=tuple(manifest["params"]),
         )
-    except (OSError, ValueError, KeyError, TypeError):
+        if base_only or manifest["delta_digest"] is None:
+            return base
+        path = final / "delta.json"
+        if _digest(path) != manifest["delta_digest"]:
+            return None
+        delta = json.loads(path.read_text(encoding="utf-8"))
+        rows = tuple(delta["tokens"])
+        hidden = frozenset(delta["tombstones"])
+        if (
+            not hidden.issubset(ids)
+            or len(rows) != len(delta["ids"])
+            or len(rows) != len(delta["tenants"])
+        ):
+            return None
+        return replace(
+            base,
+            model=_ranker(rows, *base.params),
+            row_ids=tuple(delta["ids"]),
+            row_tenants=tuple(delta["tenants"]),
+            base=base,
+            source=final,
+            tombstones=hidden,
+            rows=rows,
+            masks={},
+            signatures={},
+        )
+    except (OSError, ValueError, KeyError, TypeError, EOFError, IndexError):
         return None
 
 

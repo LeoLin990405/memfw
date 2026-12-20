@@ -76,6 +76,10 @@ KNOWN: Final = frozenset(
         "k1",
         "b",
         "include_change_events",
+        "include_cards",
+        "include_wiki",
+        "mmap",
+        "delta_threshold",
     }
 )
 _LEVELS: Final = frozenset({"public", "shared", "local-private"})
@@ -92,6 +96,17 @@ class Settings:
     k1: float = 1.5
     b: float = 0.75
     include_change_events: bool = False
+    include_cards: bool = False
+    include_wiki: bool = False
+    mmap: bool = True
+    delta_threshold: int = 128
+
+    def __post_init__(self) -> None:
+        for name in ("include_change_events", "include_cards", "include_wiki", "mmap"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be true or false")
+        if type(self.delta_threshold) is not int or self.delta_threshold < 1:
+            raise ValueError("delta_threshold must be a positive integer")
 
     @classmethod
     def from_mapping(cls, settings: Mapping[str, Any]) -> Settings:
@@ -124,9 +139,6 @@ class Settings:
                 raise ValueError(f"{label} must be finite and not negative")
         if b > 1:
             raise ValueError("b must be at most 1")
-        include_change_events = settings.get("include_change_events", False)
-        if not isinstance(include_change_events, bool):
-            raise ValueError("include_change_events must be true or false")
         return cls(
             vault=Path(vault).expanduser(),
             data_dir=Path(data_dir).expanduser() if data_dir is not None else None,
@@ -134,7 +146,11 @@ class Settings:
             name=check_name(name, what="provider"),
             k1=float(k1),
             b=float(b),
-            include_change_events=include_change_events,
+            include_change_events=settings.get("include_change_events", False),
+            include_cards=settings.get("include_cards", False),
+            include_wiki=settings.get("include_wiki", False),
+            mmap=settings.get("mmap", True),
+            delta_threshold=settings.get("delta_threshold", 128),
         )
 
 
@@ -210,6 +226,12 @@ class Bm25sProvider:
             repr(settings.b),
             ",".join(sorted(settings.clearance)),
         ]
+        if settings.include_cards:
+            values.append("include-cards")
+        if settings.include_wiki:
+            values.append("include-wiki")
+        if settings.delta_threshold != 128:
+            values.append(f"threshold={settings.delta_threshold}")
         if settings.include_change_events:
             # Only the opt-in adds a value, so the default fingerprint is unchanged.
             values.append("include-change-events")
@@ -247,22 +269,13 @@ class Bm25sProvider:
             if built is not None and built.fingerprint == before:
                 return built
             directory = self.index_dir()
-            built = store.load(directory, before)
+            settings = self.settings
+            built = store.load(directory, before, mmap=settings.mmap)
             if built is None:
                 catalog_admission = os.environ.get("MEMFW_CATALOG_ADMIT_BM25S") == "1"
                 for attempt in range(2 if catalog_admission else 1):
-                    corpus = store.read_corpus(
-                        self.root,
-                        self.settings.clearance,
-                        include_change_events=self.settings.include_change_events,
-                        vault_config=config,
-                    )
-                    built = store.build(
-                        corpus,
-                        k1=self.settings.k1,
-                        b=self.settings.b,
-                        fingerprint_value=before,
-                        authority_head=store.registration_authority_head(self.root),
+                    built = store.update(
+                        self.root, directory, settings, config, before, BM25S_VERSION
                     )
                     after = self._fingerprint(config)
                     if after == before:
@@ -342,26 +355,12 @@ class Bm25sProvider:
             built = self.refresh()
         except VaultConfigReadError as exc:
             raise ProviderUnavailable("config_error", code="config_error") from exc
-        if built.model is None:
-            return []
-        token_ids = built.model.get_tokens_ids(store.hashed(store.tokenize(query)))
-        if not token_ids:
-            return []
-        scores = built.model.get_scores_from_ids(
-            list(dict.fromkeys(token_ids)), weight_mask=built.mask(tenant)
-        )
-        ranked = sorted(
-            (
-                (float(scores[index]), built.ids[index])
-                for index in scores.nonzero()[0]
-                if scores[index] > 0
-            ),
-            key=lambda item: (-item[0], item[1]),
-        )
+        terms = store.hashed(store.tokenize(query))
+        ranked = sorted(built.score(terms, tenant), key=lambda item: (-item[0], item[1]))
         return [
             Candidate(
                 ref=memory_id,
-                ref_kind="memory_id",
+                ref_kind="path" if "/" in memory_id else "memory_id",
                 score=round(score, 6),
                 provider=self.name,
                 rank=rank,

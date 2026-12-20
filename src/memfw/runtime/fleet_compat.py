@@ -85,7 +85,7 @@ from memfw.projection import (
     parse_meta_index,
     stable_id,
 )
-from memfw.recall.boundary import RecallBoundary
+from memfw.recall.boundary import HEAVY_SOURCES, TIERS, RecallBoundary
 from memfw.recall.builtin import open_question_labels_for
 from memfw.recall.kernel import SourceScope
 from memfw.recall.policy import (
@@ -3040,6 +3040,9 @@ class FleetCompatEngine:
         request_config: tuple[Repository, VaultYamlSnapshot] | None = None,
     ) -> dict[str, Any]:
         del shadow_allowed
+        tier = args.get("tier", "fast")
+        if tier not in TIERS:
+            raise ValueError("tier")
         raw_query = args.get("query")
         if not isinstance(raw_query, str) or "\x00" in raw_query or not raw_query.strip():
             raise ValueError("query required")
@@ -3226,9 +3229,19 @@ class FleetCompatEngine:
             event_admission=event_admission,
         )
         history_for_search = bool(include_history or (include_retired and policy != "strict"))
-        base_payload: dict[str, Any] = self._runtime.search(
-            query,
-            fetch_limit,
+        dispatch = self._runtime.search
+        if tier != "fast":
+            from .search import checked_scope, memory_search
+
+            scope = checked_scope(scope)
+            mode = "two_stage"
+            dispatch = functools.partial(
+                memory_search, self._runtime, tier=tier,
+                tier_admit=functools.partial(admission.adapter_candidate_decision, resolved_root),
+            )
+        base_payload: dict[str, Any] = dispatch(
+            query=query,
+            limit=fetch_limit,
             mode=mode,
             source=source,
             include_history=history_for_search,
@@ -3259,7 +3272,7 @@ class FleetCompatEngine:
 
         # Probe lexical index when appropriate (NEVER when mode == "vector").
         probe_results: list[dict[str, Any]] = []
-        if mode != "vector" and doc_scope != "events":
+        if tier == "fast" and mode != "vector" and doc_scope != "events":
             try:
                 scope_str = str(scope or "")
                 probe_scope = (
@@ -3532,6 +3545,9 @@ class FleetCompatEngine:
         )
 
         out = dict(base_payload)
+        if "tier" in args:
+            out["tier"] = tier
+            out.setdefault("scopes", [])
         out["results"] = kept_rows
         if filtered_events is not None:
             out["events"] = filtered_events
@@ -5613,6 +5629,9 @@ class FleetCompatEngine:
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
 
+        tier = args.get("tier", "fast")
+        if tier not in TIERS:
+            return {"ok": False, "error": "tier"}
         raw_query = args.get("query")
         if (
             not isinstance(raw_query, str)
@@ -5708,6 +5727,8 @@ class FleetCompatEngine:
         unified_token = bind_unified(unified)
         try:
             return self._compat_recall_run(
+                tier=tier,
+                explicit_tier="tier" in args,
                 started_mono=started_mono,
                 query=query,
                 intent=intent,
@@ -5734,6 +5755,8 @@ class FleetCompatEngine:
     def _compat_recall_run(
         self,
         *,
+        tier: str,
+        explicit_tier: bool,
         started_mono: float,
         query: str,
         intent: str,
@@ -5969,6 +5992,10 @@ class FleetCompatEngine:
                 vault_yaml=vault_yaml,
                 **kernel_extra,
             )
+            if tier != "fast":
+                kernel.candidate_admit_for_query = lambda _query: functools.partial(
+                    admission.adapter_candidate_decision, resolved_root,
+                )
             return ontology, admission, wiring_failed, kernel
 
         pointer_jobs: list[tuple[str, LoadedAdapter, Any]] = []
@@ -6017,7 +6044,7 @@ class FleetCompatEngine:
             lifecycle, legacy_privacy = admission.lifecycle, admission.legacy_privacy
             meta_index_stale = wiring_failed or bool(lifecycle is not None and lifecycle.unreadable)
             boundary = RecallBoundary(
-                tier="fast",
+                tier=tier,
                 filters=FilterPolicy(
                     tenant=self._tenant,
                     privacy_clearance=GRANTABLE_PRIVACY,
@@ -6029,7 +6056,9 @@ class FleetCompatEngine:
                     change_event_mode="exclude",
                 ),
                 limit=min(50, max(limit * 3, 20)),
-                sources=tuple(kernel.providers.keys()),
+                sources=tuple(kernel.providers) if tier == "fast" else tuple(
+                    dict.fromkeys((*kernel.providers, *HEAVY_SOURCES))
+                ),
                 scope="memories",
                 intent=intent,
                 total_timeout_seconds=limits.total_timeout_seconds,
@@ -6040,6 +6069,10 @@ class FleetCompatEngine:
                     if limits.timeout_for(name, math.inf) < math.inf
                 ),
             )
+            if tier != "fast":
+                boundary = replace(boundary, filters=FilterPolicy(
+                    tenant=self._tenant, allowed_sources=self._allowed_sources,
+                ))
             if limits.provider_timeout_set or limits.source_timeouts:
                 boundary = replace(
                     boundary,
@@ -6089,7 +6122,7 @@ class FleetCompatEngine:
             cand_hits = list(outcome.hits)
             admission_rejections = dict(outcome._admission_rejections)
 
-            if ontology_info["expanded"] and time.monotonic() < memory_deadline:
+            if tier == "fast" and ontology_info["expanded"] and time.monotonic() < memory_deadline:
                 exp_query = " ".join([query, *ontology_info["expanded"][:5]])[:500]
                 try:
                     exp_outcome = kernel.search(exp_query, boundary)
@@ -6716,6 +6749,10 @@ class FleetCompatEngine:
             "elapsed_ms": int((time.monotonic() - started_mono) * 1000),
             health.HEALTH_KEY: rh,
         }
+        if explicit_tier:
+            from .search import tier_metadata
+
+            payload.update(tier_metadata(tier, scope_rows))
         if intent == PROGRESS_INTENT:
             visible_events = progress_events
             if since_dt is not None:

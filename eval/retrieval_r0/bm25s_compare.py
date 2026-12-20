@@ -160,12 +160,70 @@ def measure(per_class: int = 160, *, seed: int = 20261108) -> dict[str, Any]:
     }
 
 
+def measure_cjk() -> dict[str, Any]:
+    """Synthetic long-tail identifiers with near matches and exact other-tenant twins."""
+    from memfw.core.repository import Repository
+    from memfw.index import MemoryIndex
+
+    assert_offline_env()
+    cases = (
+        ("鸬鹚冷备", "异地快照校验"),
+        ("霜降归档", "增量日志回放"),
+        ("青鸾网关", "内网证书轮换"),
+        ("龙井分片", "分布式索引迁移"),
+        ("鍵管理", "東京拠点の復旧"),
+        ("雪解け", "障害復旧手順"),
+        ("한글검색", "백업 복원"),
+        ("데이터베이스", "색인 재구축"),
+        ("NAS玄武", "RAID降级恢复"),
+        ("雲端備份", "異地還原測試"),
+        ("雾凇路由", "IPv6前缀漂移"),
+        ("白鹭队列", "死信重试策略"),
+    )
+    with tempfile.TemporaryDirectory(prefix="memfw-cjk-") as tmp:
+        repo = Repository(Path(tmp) / "vault")
+        repo.init()
+        for i, (name, detail) in enumerate(cases):
+            for tenant in ("east", "west"):
+                repo.add(name, detail, memory_id=f"{tenant}-{i}", tenant=tenant)
+            repo.add(name, "计划调整", memory_id=f"near-{i}", tenant="east")
+        MemoryIndex(repo.index_path).rebuild(repo)
+        arms = _arms(repo.root, Path(tmp) / "data")
+        summary = {}
+        for arm, coordinator in arms.items():
+            ranks = []
+            leaks = 0
+            for i, (name, detail) in enumerate(cases):
+                result = coordinator.search(
+                    f"{name} {detail}",
+                    limit=PRIMARY_K,
+                    policy=FilterPolicy.compat_fts(tenant="east"),
+                )
+                ids = list(result.ids)
+                leaks += int(any(ref.startswith("west-") for ref in ids))
+                ranks.append(ids.index(f"east-{i}") + 1 if f"east-{i}" in ids else 0)
+            summary[arm] = {
+                "n": len(ranks),
+                "recall@10": _round(mean([float(rank > 0) for rank in ranks])),
+                "mrr@10": _round(mean([1 / rank if rank else 0.0 for rank in ranks])),
+                "other_tenant_hits": leaks,
+                "ranks": ranks,
+            }
+        return {"synthetic": True, "fusion": "RRF", "overall": summary}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--per-class", type=int, default=160)
     parser.add_argument("--seed", type=int, default=20261108)
     parser.add_argument("--out", type=Path, default=Path(__file__).with_name("bm25s_report.json"))
+    parser.add_argument("--cjk", action="store_true", help="run CJK long-tail cases only")
     args = parser.parse_args(argv)
+    if args.cjk:
+        report = measure_cjk()
+        args.out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(json.dumps(report["overall"], sort_keys=True))
+        return 0
     report = measure(args.per_class, seed=args.seed)
     args.out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     overall = report["overall"]

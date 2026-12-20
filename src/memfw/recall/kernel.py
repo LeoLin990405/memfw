@@ -32,6 +32,7 @@ from .coordinator import (
     ProviderReport,
     RecallHit,
     RecallResult,
+    SegmentHit,
 )
 from .fusion import FusionConfig
 from .resolve import Resolver
@@ -65,6 +66,14 @@ class RecallOutcome:
     )
 
     @property
+    def tier(self) -> str:
+        return "fast"
+
+    @property
+    def segments(self) -> tuple[SegmentHit, ...]:
+        return ()
+
+    @property
     def ids(self) -> list[str]:
         return [hit.memory_id for hit in self.hits]
 
@@ -75,6 +84,14 @@ class RecallOutcome:
             for row in self.scope
             if row.status == "ok" and row.projection_version
         }
+
+
+@dataclass(frozen=True, slots=True)
+class TieredOutcome(RecallOutcome):
+    """Keep the serialized fields of a default fast outcome unchanged."""
+
+    tier: str = "balanced"
+    segments: tuple[SegmentHit, ...] = ()
 
 
 def count_provider_hits(hits: Sequence[RecallHit]) -> dict[str, int]:
@@ -249,6 +266,13 @@ class RecallKernel:
             )
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query required")
+        if boundary.tier != "fast":
+            from .escalate import tiered_search
+
+            return tiered_search(self, query, boundary)
+        return self._search_once(query, boundary)
+
+    def _search_once(self, query: str, boundary: RecallBoundary) -> RecallOutcome:
         searchable_scope = validate_searchable_scope(boundary.scope, allow_empty=False)
         requested = tuple(dict.fromkeys(boundary.requested()))
         rows: dict[str, SourceScope] = {}
@@ -271,6 +295,7 @@ class RecallKernel:
         hits: tuple[RecallHit, ...] = ()
         events: tuple[RecallHit, ...] = ()
         admission_rejections: tuple[tuple[str, str], ...] = ()
+        segments: tuple[SegmentHit, ...] = ()
         events_row: SourceScope | None = None
         if runnable:
             limit = bounded_limit(boundary)
@@ -320,6 +345,8 @@ class RecallKernel:
                 )
                 result = self._delegate(query, memory_boundary, runnable, limit=limit)
                 hits = result.hits
+                if boundary.tier != "fast":
+                    segments = result.segments
                 admission_rejections = result._admission_rejections
                 rows.update(
                     self._rows_for(
@@ -383,8 +410,13 @@ class RecallKernel:
         scope = tuple(rows[name] for name in (*active_requested, *extra))
         if events_row is not None:
             scope = scope + (events_row,)
-        return RecallOutcome(
-            found=bool(hits or events),
+        outcome_type = RecallOutcome if boundary.tier == "fast" else TieredOutcome
+        extra_fields = {} if boundary.tier == "fast" else {
+            "tier": boundary.tier, "segments": segments,
+        }
+        return outcome_type(
+            **extra_fields,
+            found=bool(hits or events or segments),
             hits=hits,
             partial=any(rows[name].status != "ok" for name in active_requested),
             scope=scope,

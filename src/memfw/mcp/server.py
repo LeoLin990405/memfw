@@ -78,6 +78,7 @@ from memfw.mcp.tools_search import (
     _RawHashCache,
 )
 from memfw.mcp.tools_usage import UsageTools
+from memfw.mcp.tools_wiki import WIKI_TOOL_NAMES, WIKI_TOOLS, WikiTools
 from memfw.mcp.tools_working import WorkingTools
 from memfw.ports.privacy import clearance_is_valid
 from memfw.runtime.fleet_compat import (
@@ -139,6 +140,7 @@ class Gateway(
     UsageTools,
     WorkingTools,
     AttachmentTools,
+    WikiTools,
     FleetCompatTools,
     ProtocolMixin,
 ):
@@ -183,6 +185,8 @@ class Gateway(
         )
         if not snapshot.error_code and self.attachment_tools_enabled(vault_yaml=snapshot):
             listed = [*listed, *ATTACHMENT_TOOLS]
+        if not snapshot.error_code and self.wiki_tools_enabled(vault_yaml=snapshot):
+            listed = [*listed, *WIKI_TOOLS]
         if os.environ.get("MEMFW_KNOWLEDGE_LINKS") == "1":
             listed = [*listed, MEMORY_CITED_BY_TOOL]
         if os.environ.get("MEMFW_KNOWLEDGE_CARDS") == "1":
@@ -234,6 +238,8 @@ class Gateway(
             )
         if self.attachment_tools_enabled(vault_yaml=snapshot):
             handlers.update(self.attachment_handlers(vault_yaml=snapshot))
+        if self.wiki_tools_enabled(vault_yaml=snapshot):
+            handlers.update(self.wiki_handlers(vault_yaml=snapshot))
         return handlers
 
     def _call_optional(self, name: str, args: dict[str, Any]) -> Any:
@@ -262,6 +268,7 @@ class Gateway(
             "memory_used",
             "attachment_get",
             "attachment_search",
+            *WIKI_TOOL_NAMES,
             "working_update",
             "working_read",
         }:
