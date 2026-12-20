@@ -270,7 +270,14 @@ class Bm25sProvider:
                 return built
             directory = self.index_dir()
             settings = self.settings
-            built = store.load(directory, before, mmap=settings.mmap)
+            try:
+                built = store.load(directory, before, mmap=settings.mmap)
+            except store.ModelIntegrityError:
+                # Corrupted cached generation must never crash search/status;
+                # fall through to store.update() + store.save(), which skips
+                # the damaged directory as a base and quarantines it before
+                # atomically publishing a fresh generation.
+                built = None
             if built is None:
                 catalog_admission = os.environ.get("MEMFW_CATALOG_ADMIT_BM25S") == "1"
                 for attempt in range(2 if catalog_admission else 1):

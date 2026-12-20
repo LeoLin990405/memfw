@@ -263,6 +263,46 @@ def test_legacy_without_inventory_uses_eager_load(vault: Path) -> None:
         assert loader.call_args.kwargs["mmap"] is False
 
 
+def test_legacy_truncated_file_returns_none_without_mmap(vault: Path) -> None:
+    provider = factory({"vault": vault})
+    fingerprint = provider.refresh().fingerprint
+    directory = provider.index_dir()
+    generation = directory / f"idx-{fingerprint}"
+    manifest_path = generation / store.MANIFEST
+    manifest = json.loads(manifest_path.read_text())
+    del manifest["model_files"]
+    manifest["format"] = 3
+    manifest_path.write_text(json.dumps(manifest))
+    matrix = generation / "data.csc.index.npy"
+    matrix.write_bytes(matrix.read_bytes()[:8])
+    with patch.object(bm25s.BM25, "load", wraps=bm25s.BM25.load) as loader:
+        assert store.load(directory, fingerprint, mmap=True) is None
+        assert loader.call_count == 1
+        assert loader.call_args.kwargs["mmap"] is False
+    # Provider search recovers cleanly and republishes a verified format-4 generation.
+    recovered = factory({"vault": vault})
+    assert hits(recovered, "firstword") == ["one"]
+    rebuilt_manifest = json.loads((generation / store.MANIFEST).read_text())
+    assert rebuilt_manifest["format"] == store.INDEX_FORMAT
+    assert "model_files" in rebuilt_manifest
+
+
+def test_provider_quarantines_and_rebuilds_corrupted_generation(vault: Path) -> None:
+    provider = factory({"vault": vault})
+    fingerprint = provider.refresh().fingerprint
+    directory = provider.index_dir()
+    generation = directory / f"idx-{fingerprint}"
+    matrix = generation / "data.csc.index.npy"
+    matrix.write_bytes(matrix.read_bytes()[:-1])
+    with patch.object(bm25s.BM25, "load", wraps=bm25s.BM25.load) as loader:
+        fresh = factory({"vault": vault})
+        assert hits(fresh, "firstword") == ["one"]
+        # Integrity check rejected the truncated generation before bm25s.BM25.load could mmap it.
+        loader.assert_not_called()
+    assert fresh.status()["documents"] == 1
+    assert store.load(directory, fingerprint, mmap=True) is not None
+
+
 def test_newest_matching_base(vault: Path) -> None:
     provider = factory({"vault": vault})
     original = provider.index_dir() / f"idx-{provider.refresh().fingerprint}"

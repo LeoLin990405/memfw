@@ -18,7 +18,7 @@ PRIMARY_SOURCES = ("fts", "bm25s", "dense", "hybrid", "notes", "wiki")
 HEAVY_SOURCES = ("pageindex", "lightrag", "graphrag")
 FAST_SOURCES: tuple[str, ...] = ("fts", "conversations")
 SKIP_REASONS: frozenset[str] = frozenset(
-    {"caller_skip", "not_configured", "deadline", "no_seeds", "step_limit"}
+    {"caller_skip", "not_configured", "deadline", "no_seeds", "step_limit", "tier"}
 )
 MAX_LIMIT = 200
 

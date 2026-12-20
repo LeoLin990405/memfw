@@ -1163,6 +1163,7 @@ __all__ = [
     "TOKENIZER",
     "Built",
     "Corpus",
+    "ModelIntegrityError",
     "StoreError",
     "build",
     "default_data_dir",
