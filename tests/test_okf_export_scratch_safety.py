@@ -371,7 +371,8 @@ def test_concurrent_forced_exports_from_separate_processes(tmp_path: Path) -> No
     export_okf(root, bundle)
     canary = tmp_path / "okf.tmp"
     canary.write_text("file-canary")
-    env = {**os.environ, "PYTHONPATH": SRC, "PYTHONDONTWRITEBYTECODE": "1"}
+    py_path = os.pathsep.join(filter(None, [SRC, os.environ.get("PYTHONPATH", "")]))
+    env = {**os.environ, "PYTHONPATH": py_path, "PYTHONDONTWRITEBYTECODE": "1"}
     count = 6
     procs = [
         subprocess.Popen(
