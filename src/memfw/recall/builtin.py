@@ -481,11 +481,18 @@ class VaultIdResolver:
             if directory.resolve() != directory or not directory.is_dir():
                 return
             with os.scandir(directory) as entries:
-                for entry in islice(entries, cap):
-                    if expired():
-                        return
-                    if entry.name.endswith(".md") and entry.is_file(follow_symlinks=False):
-                        yield Path(entry.path)
+                candidates = sorted(
+                    (
+                        entry
+                        for entry in entries
+                        if entry.name.endswith(".md") and entry.is_file(follow_symlinks=False)
+                    ),
+                    key=lambda entry: entry.name,
+                )
+            for entry in islice(candidates, cap):
+                if expired():
+                    return
+                yield Path(entry.path)
 
         def visible(refs: tuple[str, ...]) -> bool:
             if expired() or not refs or len(refs) > MAX_REFS:

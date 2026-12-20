@@ -176,3 +176,24 @@ def test_okf_include_wiki_never_exports_non_releasable_entries(vault: Path, tmp_
     result = export_okf(vault, tmp_path / "out", include_wiki=True)
     exported = "".join(p.read_text() for p in (tmp_path / "out").rglob("*.md"))
     assert result.valid and "urn:memfw:wiki:" not in exported
+
+
+def test_okf_include_wiki_respects_narrow_clearance(vault: Path, tmp_path: Path) -> None:
+    shared_text = "Shared wiki excerpt withheld from public-only OKF bundles."
+    Repository(vault).add(
+        "Shared notes",
+        f"## Shared\n\n{shared_text}\n",
+        memory_id="shared-1",
+        privacy="shared",
+    )
+    _approved(vault)
+
+    public_only = export_okf(vault, tmp_path / "public-only", clearance="public", include_wiki=True)
+    exported_public = "".join(p.read_text() for p in (tmp_path / "public-only").rglob("*.md"))
+    assert public_only.valid
+    assert SECTION in exported_public
+    assert shared_text not in exported_public
+
+    both = export_okf(vault, tmp_path / "both", clearance="public,shared", include_wiki=True)
+    exported_both = "".join(p.read_text() for p in (tmp_path / "both").rglob("*.md"))
+    assert both.valid and shared_text in exported_both

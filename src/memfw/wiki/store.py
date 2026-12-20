@@ -105,6 +105,8 @@ class WikiStore:
         return self.dir / f"{entry_id}.md"
 
     def get(self, entry_id: str) -> WikiEntry | None:
+        if self.dir.is_symlink():
+            return None
         try:
             path = self._path(entry_id)
             if path.is_symlink() or path.stat().st_size > _MAX_FILE_BYTES:
@@ -114,7 +116,7 @@ class WikiStore:
             return None
 
     def list(self, status: str | None = None) -> list[WikiEntry]:
-        if not self.dir.is_dir():
+        if self.dir.is_symlink() or not self.dir.is_dir():
             return []
         found: list[WikiEntry] = []
         for path in sorted(self.dir.glob("w-*.md")):
@@ -126,6 +128,8 @@ class WikiStore:
     def put(self, entry: WikiEntry) -> None:
         """Write one entry atomically (temp file in the same directory, then rename)."""
 
+        if self.dir.is_symlink():
+            raise OSError("refusing symlinked wiki directory")
         path = self._path(entry.id)
         self.dir.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self.dir, prefix=".tmp-", suffix=".md")
@@ -141,8 +145,10 @@ class WikiStore:
 
     def _fingerprint(self) -> str:
         digest = hashlib.sha256()
-        if self.dir.is_dir():
+        if not self.dir.is_symlink() and self.dir.is_dir():
             for path in sorted(self.dir.glob("w-*.md")):
+                if path.is_symlink():
+                    continue
                 try:
                     stat = path.stat()
                 except OSError:
@@ -153,6 +159,8 @@ class WikiStore:
     def rebuild_index(self) -> int:
         """Drop and rebuild the index from the approved files; returns the row count."""
 
+        if self.dir.is_symlink() or self.index_path.parent.is_symlink():
+            raise OSError("refusing symlinked wiki directory")
         self.index_path.parent.mkdir(parents=True, exist_ok=True)
         self.index_path.unlink(missing_ok=True)
         approved = self.list("approved")

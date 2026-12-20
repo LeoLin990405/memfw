@@ -20,6 +20,7 @@ from .kernel import (
     RecallKernel,
     RecallOutcome,
     SourceScope,
+    TieredOutcome,
     count_provider_hits,
 )
 
@@ -388,10 +389,10 @@ def tiered_search(kernel: RecallKernel, query: str, boundary: RecallBoundary) ->
         reason = ""
         if name in boundary.skip:
             reason = "caller_skip"
-        elif name == "sag" and not outcome.hits:
-            reason = "no_seeds"
         elif reader is None if name == "sag" else name not in work.providers:
             reason = "not_configured"
+        elif name == "sag" and not outcome.hits:
+            reason = "no_seeds"
         elif remaining <= 0 or clock() >= dispatch_end:
             reason = "deadline"
         elif name != "sag" and steps >= MAX_ESCALATION_STEPS:
@@ -407,8 +408,7 @@ def tiered_search(kernel: RecallKernel, query: str, boundary: RecallBoundary) ->
             )
             continue
         if name == "sag":
-            if reader is None:
-                continue
+            assert reader is not None
             cutoff = min(end, clock() + boundary.timeout_seconds)
 
             def _sag_expired(limit_ts: float = cutoff) -> bool:
@@ -439,12 +439,24 @@ def tiered_search(kernel: RecallKernel, query: str, boundary: RecallBoundary) ->
             hits = _merge_wave(outcome.hits, added.hits, limit)
         else:
             hits = outcome.hits
-        outcome = replace(
-            outcome,
-            hits=hits,
-            found=bool(hits or outcome.events or outcome.segments),
-            scope=_recount_scope((*outcome.scope, *added.scope), hits, outcome.events),
-            partial=outcome.partial or added.partial,
-            _admission_rejections=outcome._admission_rejections + added._admission_rejections,
-        )
+        segments = (*outcome.segments, *added.segments) if added.segments else outcome.segments
+        if isinstance(outcome, TieredOutcome):
+            outcome = replace(
+                outcome,
+                hits=hits,
+                segments=segments,
+                found=bool(hits or outcome.events or segments),
+                scope=_recount_scope((*outcome.scope, *added.scope), hits, outcome.events),
+                partial=outcome.partial or added.partial,
+                _admission_rejections=outcome._admission_rejections + added._admission_rejections,
+            )
+        else:
+            outcome = replace(
+                outcome,
+                hits=hits,
+                found=bool(hits or outcome.events or outcome.segments),
+                scope=_recount_scope((*outcome.scope, *added.scope), hits, outcome.events),
+                partial=outcome.partial or added.partial,
+                _admission_rejections=outcome._admission_rejections + added._admission_rejections,
+            )
     return outcome

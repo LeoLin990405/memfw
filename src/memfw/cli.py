@@ -4222,7 +4222,7 @@ def okf_export(
         bool,
         typer.Option(
             "--include-wiki",
-            help="Also export approved wiki entries (public/shared only, whatever --clearance)",
+            help="Also export approved wiki entries (public/shared only, bounded by --clearance)",
         ),
     ] = False,
 ) -> None:

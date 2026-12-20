@@ -6070,9 +6070,19 @@ class FleetCompatEngine:
                 ),
             )
             if tier != "fast":
-                boundary = replace(boundary, filters=FilterPolicy(
-                    tenant=self._tenant, allowed_sources=self._allowed_sources,
-                ))
+                policy_clearance = (
+                    GRANTABLE_PRIVACY if "local-private" in clearance else frozenset({"none"})
+                )
+                boundary = replace(
+                    boundary,
+                    filters=FilterPolicy(
+                        tenant=self._tenant,
+                        privacy_clearance=policy_clearance,
+                        allowed_sources=self._allowed_sources,
+                        check_privacy=True,
+                        temporal_mode="strict",
+                    ),
+                )
             if limits.provider_timeout_set or limits.source_timeouts:
                 boundary = replace(
                     boundary,

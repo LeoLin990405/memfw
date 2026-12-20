@@ -38,10 +38,15 @@ def _metadata(block: str) -> dict[str, Any]:
     return data
 
 
+_MAX_EXTRA_BYTES = 65536
+
+
 def read_extra(
     path: Path, owners: dict[str, str], clearance: frozenset[str]
 ) -> tuple[str, str] | None:
     try:
+        if path.is_symlink() or path.stat().st_size > _MAX_EXTRA_BYTES:
+            return None
         text = path.read_text(encoding="utf-8")
         header, separator, body = text.partition("\n---\n")
         if not separator or not header.startswith("---\n"):

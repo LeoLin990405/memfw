@@ -195,11 +195,17 @@ def _concept(
     return concept_id, concept_type, front
 
 
-def _wiki_concepts(repository: Repository, generated_by: str) -> list[dict[str, Any]]:
-    """Approved wiki entries as concepts, whatever the clearance.
+def _wiki_concepts(
+    repository: Repository,
+    generated_by: str,
+    *,
+    clearance: frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Approved wiki entries as concepts, bounded by both ``clearance`` and public/shared.
 
-    An entry leaves only when it is public/shared *and* its source memory still
-    passes the read-side rule (``memfw.wiki.read.servable_source``): same tenant,
+    An entry leaves only when its privacy is public/shared, admitted by the
+    caller's ``clearance`` (when given), *and* its source memory still passes
+    the read-side rule (``memfw.wiki.read.servable_source``): same tenant,
     same hash and the same current privacy level. A source that became private,
     changed or disappeared after approval withholds the page.
     """
@@ -207,11 +213,16 @@ def _wiki_concepts(repository: Repository, generated_by: str) -> list[dict[str, 
     from memfw.wiki import DEFAULT_CLEARANCE, WikiStore
     from memfw.wiki.read import servable_source
 
+    wiki_clearance = (
+        DEFAULT_CLEARANCE if clearance is None else frozenset(clearance) & DEFAULT_CLEARANCE
+    )
+    if not wiki_clearance:
+        return []
     legacy = repository.legacy_privacy_default()
     unified = repository.privacy_missing_unified()
     found: list[dict[str, Any]] = []
     for entry in WikiStore(repository.root).list("approved"):
-        if entry.privacy not in ("public", "shared"):
+        if entry.privacy not in wiki_clearance:
             continue
         if (
             servable_source(
@@ -220,7 +231,7 @@ def _wiki_concepts(repository: Repository, generated_by: str) -> list[dict[str, 
                 privacy=entry.privacy,
                 digest=entry.source_hash,
                 tenant=entry.tenant,
-                clearance=DEFAULT_CLEARANCE,
+                clearance=wiki_clearance,
                 legacy=legacy,
                 unified=unified,
             )
@@ -454,7 +465,9 @@ def export_okf(
                 if cleared is None
                 else {"clearance": sorted(cleared), "withheld_count": withheld}
             )
-            extra = _wiki_concepts(repository, generated_by) if include_wiki else []
+            extra = (
+                _wiki_concepts(repository, generated_by, clearance=cleared) if include_wiki else []
+            )
             concepts, validation, wikilink_stats = _write_bundle(
                 temp_path,
                 repository,
