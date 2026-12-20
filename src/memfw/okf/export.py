@@ -7,11 +7,18 @@ The memfw repository remains the authority; this module never writes it.
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import json
 import os
 import re
+import secrets
 import shutil
+import stat
+import time
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -366,42 +373,45 @@ def export_okf(
         documents = kept
     moment = (now or datetime.now(UTC)).astimezone(UTC)
     generated_at = moment.isoformat().replace("+00:00", "Z")
+    _refuse_symlink_output(Path(output))
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = output_path.with_name(output_path.name + ".tmp")
-    if _is_within(repository.root.resolve(), temp_path):
-        raise ValueError(f"refusing to use {temp_path} as scratch: it is or contains the vault")
-    if temp_path.is_symlink() or temp_path.is_file():
-        temp_path.unlink()  # never follow a symlink into rmtree
-    elif temp_path.exists():
-        shutil.rmtree(temp_path)
-    temp_path.mkdir(parents=True)
-    try:
-        privacy_note = (
-            None if cleared is None else {"clearance": sorted(cleared), "withheld_count": withheld}
-        )
-        concepts, validation, wikilink_stats = _write_bundle(
-            temp_path,
-            repository,
-            documents,
-            generated_by,
-            generated_at,
-            bundle_title,
-            privacy_note=privacy_note,
-            okf_version=okf_version,
-            bundle_description=bundle_description,
-            license=license,
-        )
-        if output_path.exists():
-            # Re-check: the output may have appeared since the first check.
-            _check_output(output_path, repository.root, force=force)
-            backup = _backup_path(output_path, moment)
-            if _is_within(repository.root.resolve(), backup):
-                raise ValueError(f"refusing to back up {output_path} onto the vault: {backup}")
-            output_path.rename(backup)
-        temp_path.rename(output_path)
-    finally:
-        if temp_path.exists():
-            shutil.rmtree(temp_path, ignore_errors=True)
+    # One export per output at a time. Scratch space is a fresh, uniquely named
+    # sibling directory that only this call creates and only this call removes;
+    # nothing is ever deleted by guessing a name (the old fixed ``<output>.tmp``
+    # was removed blind, so a concurrent export or a user's own ``.tmp`` died).
+    with _export_lock(output_path):
+        # Re-check under the lock: the output may have appeared, changed or been
+        # swapped for a symlink since the first check.
+        _check_output(output_path, repository.root, force=force)
+        _refuse_symlink_output(Path(output))
+        scratch = _Scratch.create(output_path.parent, output_path.name)
+        try:
+            temp_path = scratch.bundle
+            privacy_note = (
+                None
+                if cleared is None
+                else {"clearance": sorted(cleared), "withheld_count": withheld}
+            )
+            concepts, validation, wikilink_stats = _write_bundle(
+                temp_path,
+                repository,
+                documents,
+                generated_by,
+                generated_at,
+                bundle_title,
+                privacy_note=privacy_note,
+                okf_version=okf_version,
+                bundle_description=bundle_description,
+                license=license,
+            )
+            if os.path.lexists(output_path):
+                backup = _backup_path(output_path, moment)
+                if _is_within(repository.root.resolve(), backup):
+                    raise ValueError(f"refusing to back up {output_path} onto the vault: {backup}")
+                output_path.rename(backup)
+            temp_path.rename(output_path)
+        finally:
+            scratch.cleanup()
     # Report the path as the caller spelled it; the checks above used the real one.
     # ``.`` and ``..`` name no directory of their own (after ``--force`` the
     # working directory is the backup), so those are reported resolved.
@@ -417,6 +427,159 @@ def export_okf(
         wikilinks_unresolved=wikilink_stats.unresolved,
         wikilinks_ambiguous=wikilink_stats.ambiguous,
     )
+
+
+_LOCK_TIMEOUT_S = 30.0
+_OWNER_MARKER = ".memfw-okf-export-owner"
+_NAME_LIMIT = 100  # keeps ``.<name>.okf-tmp-<token>`` under NAME_MAX
+
+
+def _refuse_symlink_output(output: Path) -> None:
+    """Refuse an output whose own final component is a symlink.
+
+    ``export_okf`` resolves ``output`` for the vault checks, which would silently
+    redirect a link (even a dangling one) to wherever it points and then rename
+    that target away. Links in the parent chain (``/tmp`` on macOS) are fine:
+    only the entry that is about to be replaced matters.
+    """
+
+    raw = output.expanduser()
+    if raw.name in {"", ".", ".."}:
+        return
+    candidate = raw.parent.resolve() / raw.name
+    if candidate.is_symlink():
+        raise ValueError(f"refusing to export to {candidate}: it is a symlink")
+
+
+@contextmanager
+def _export_lock(output_path: Path, *, timeout: float | None = None) -> Iterator[None]:
+    """Hold an exclusive ``flock`` for exports to ``output_path`` (same parent).
+
+    The lock file is opened ``O_NOFOLLOW`` so a planted symlink is refused rather
+    than truncated. ``flock`` dies with its process, so a crashed export leaves
+    no stale lock. The file is unlinked on release; a waiter that opened the old
+    file re-checks the inode after it wins the lock and starts over if the path
+    now names a different file.
+    """
+
+    budget = _LOCK_TIMEOUT_S if timeout is None else timeout
+    lock_path = output_path.with_name(f".{output_path.name[:_NAME_LIMIT]}.okf-export.lock")
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    deadline = time.monotonic() + budget
+    while True:
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+        except OSError as exc:
+            if exc.errno in {errno.ELOOP, errno.EMLINK}:
+                raise ValueError(f"refusing to use {lock_path} as export lock: symlink") from exc
+            raise
+        try:
+            held = os.fstat(fd)
+            if not stat.S_ISREG(held.st_mode):
+                raise ValueError(f"refusing to use {lock_path} as export lock: not a file")
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"another export to {output_path} is still running (waited {budget:g}s)"
+                        ) from None
+                    time.sleep(0.01)
+            try:
+                current = os.lstat(lock_path)
+            except FileNotFoundError:
+                os.close(fd)
+                continue
+            if (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino):
+                os.close(fd)
+                continue
+        except BaseException:
+            os.close(fd)
+            raise
+        break
+    try:
+        yield
+    finally:
+        try:
+            current = os.lstat(lock_path)
+            if (current.st_dev, current.st_ino) == (held.st_dev, held.st_ino):
+                os.unlink(lock_path)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+class _Scratch:
+    """A scratch directory this call created, and the only thing it may delete.
+
+    Layout: ``<parent>/.<name>.okf-tmp-<random>/`` holds an owner marker and the
+    ``bundle`` directory that is renamed into place, so the marker never ends up
+    in the exported bundle. ``cleanup`` removes the directory only if it is still
+    the same directory (device and inode), is not a symlink, and still carries
+    this call's token; anything else is left alone.
+    """
+
+    def __init__(self, path: Path, identity: tuple[int, int], token: str) -> None:
+        self.path = path
+        self.identity = identity
+        self.token = token
+        self.bundle = path / "bundle"
+
+    @classmethod
+    def create(cls, parent: Path, name: str) -> _Scratch:
+        token = secrets.token_hex(16)
+        for _ in range(100):
+            path = parent / f".{name[:_NAME_LIMIT]}.okf-tmp-{secrets.token_hex(8)}"
+            try:
+                os.mkdir(path)  # exclusive: fails on any existing entry, links included
+            except FileExistsError:
+                continue
+            break
+        else:
+            raise FileExistsError(f"could not create a unique scratch directory in {parent}")
+        scratch: _Scratch | None = None
+        try:
+            info = os.lstat(path)
+            scratch = cls(path, (info.st_dev, info.st_ino), token)
+            marker = os.open(
+                path / _OWNER_MARKER,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+            )
+            with os.fdopen(marker, "w", encoding="utf-8") as handle:
+                handle.write(f"{token}\n{os.getpid()}\n")
+            os.mkdir(scratch.bundle)
+        except BaseException:
+            if scratch is not None:
+                scratch.cleanup()
+            else:
+                try:
+                    os.rmdir(path)
+                except OSError:
+                    pass
+            raise
+        return scratch
+
+    def _owned(self) -> bool:
+        try:
+            info = os.lstat(self.path)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != self.identity:
+            return False
+        try:
+            fd = os.open(self.path / _OWNER_MARKER, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            return False
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
+            return handle.readline().strip() == self.token
+
+    def cleanup(self) -> None:
+        if self._owned():
+            # rmtree refuses a symlink at the top and never follows links inside.
+            shutil.rmtree(self.path, ignore_errors=True)
 
 
 def _same_file(left: Path, right: Path) -> bool:
@@ -445,8 +608,11 @@ def _is_within(path: Path, parent: Path) -> bool:
 
 
 def _is_memfw_bundle(path: Path) -> bool:
+    manifest_path = path / "manifest.json"
+    if manifest_path.is_symlink():
+        return False  # a planted link must not vouch for a directory that is not ours
     try:
-        manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     if not isinstance(manifest, dict):
@@ -468,12 +634,6 @@ def _check_output(output_path: Path, vault_root: Path, *, force: bool) -> None:
         )
     if _is_within(output_path, vault):
         raise ValueError(f"refusing to export to {output_path}: it is inside the vault {vault}")
-    temp_path = output_path.with_name(output_path.name + ".tmp")
-    if _is_within(vault, temp_path.resolve()):
-        raise ValueError(
-            f"refusing to export to {output_path}: its scratch path {temp_path} "
-            f"is or contains the vault {vault}"
-        )
     if not output_path.exists():
         return
     if not output_path.is_dir():
