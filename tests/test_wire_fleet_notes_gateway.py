@@ -2155,7 +2155,7 @@ def test_public_recall_configuration_error(
     assert diagnostic not in process.stdout
     assert "Traceback" not in process.stderr
     responses = {row["id"]: row["result"] for row in map(json.loads, process.stdout.splitlines())}
-    assert responses[0]["serverInfo"]["version"] == "0.8.3"
+    assert responses[0]["serverInfo"]["version"] == "0.8.6"
     assert responses[2]["tools"]
     result = responses[1]
     message = result["content"][0]["text"]

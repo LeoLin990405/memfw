@@ -12,14 +12,14 @@ Markdown is the source of truth · hash-linked JSONL events · rebuildable FTS5 
 
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License"></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+"></a>
-<a href="#-status-and-boundaries"><img src="https://img.shields.io/badge/candidate-v0.8.3-2563EB?style=flat-square" alt="0.8.3 candidate"></a>
+<a href="#-status-and-boundaries"><img src="https://img.shields.io/badge/release-v0.8.6-2563EB?style=flat-square" alt="v0.8.6"></a>
 <a href="#-mcp-tools"><img src="https://img.shields.io/badge/MCP-15_tools_(%2B3_opt--in),_3_resources_(%2B1_opt--in)-8B5CF6?style=flat-square" alt="15 MCP tools (+3 opt-in), 3 resources (+1 opt-in)"></a>
 <a href="#-conversation-store-every-agent-one-place"><img src="https://img.shields.io/badge/agent_readers-16-10B981?style=flat-square" alt="16 agent readers"></a>
 <a href="#-architecture-layers-and-ports"><img src="https://img.shields.io/badge/ports-13-0EA5E9?style=flat-square" alt="13 ports"></a>
 <a href="#-optional-adapters"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#evaluation"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>This branch is the 0.8.3 candidate. Local tags include v0.8.0 and v0.5.0. Publication is decided at release time, not by this file. Historical 0.8.0 validation notes are in <a href="docs/testing/0.8.0.md">the 0.8.0 test record</a>.</sub>
+<sub>Current release: <strong>v0.8.6</strong> (tags up to <code>v0.8.6</code>). Historical 0.8.0 validation notes are in <a href="docs/testing/0.8.0.md">the 0.8.0 test record</a>.</sub>
 
 </div>
 
@@ -75,16 +75,13 @@ agent CLIs / apps ──readers──► conversation store (local, redacted)
                                 read-only; they do not write the vault
 ```
 
-**On this branch (0.8.3 candidate), one line each:**
+**On this release (`v0.8.6`), highlights since `v0.8.3`:**
 
-- The bounded recall kernel calls only the providers the boundary names. `Runtime.build_recall_kernel()` builds it. Default search stays `hybrid`.
-- `RecallProvider` adapters sit on that kernel. FTS and the conversation store are built in; QMD, bm25s, Qdrant, and remote run only when configured.
-- One note chunker feeds the QMD, bm25s, and Qdrant inputs.
-- Conversations v3 adds generic ingest, sessions, memory and note links, a bounded worker scan, and resumable backfill.
-- Dream v0 stages retrieval-experience, MinHash/LSH duplicate, and conflict candidates. A person still decides what enters the vault.
-- Searchable memory keeps change events out of default recall. An events hit is its own scope row and is not added to any other row's `hit_count`.
-- Qdrant recall checks the embedder fingerprint and can take the sparse-hybrid query path.
-- The remote adapter returns references from a configured endpoint. memfw does not import it, and it stays off until listed.
+- **BM25S delta + mmap + integrity self-heal** (`memfw-adapter-bm25s`, `INDEX_FORMAT` 4): incremental `delta.json` overlays with hard-linked static matrices, `fsync` + `{size, sha256}` manifest verification before `mmap` (legacy format-3 falls back to `mmap=False`), and automatic quarantine + atomic rebuild on corrupted generations.
+- **Tiered `RecallKernel` (`fast` / `balanced` / `accurate`) + 1-hop SAG**: bounded multi-wave recall with deterministic 1-hop expansion, `skipped/tier` observability when `balanced` skips explicit heavy sources, and heavy-source expansion gated to `accurate`.
+- **LLM Wiki (W1–3) with strict read-only recall + OKF/MCP**: curated Markdown wiki pages with `mode=ro` SQLite + zero-write Markdown fallback on `0o555` vaults, `truncated: bool` observability without leaking withheld counts, and clearance-intersected OKF export (`--include-wiki`).
+- **P0 security hardening & Dream `SystemOneShadow` MVP**: transaction ownership, default-deny attachment proxy `source_trust: "untrusted"`, OKF scratch safety, Fleet busy-lock isolation, and opt-in shadow scoring for dream candidates.
+- **Core foundation (`v0.8.0`–`v0.8.3`)**: bounded recall kernel with pluggable `RecallProvider` adapters (FTS, conversations, QMD, bm25s, Qdrant, remote), unified note chunking, conversations v3, dream v0, searchable memory with separate change-event scopes, and privacy audit.
 
 ## 🧭 Design principles
 
@@ -134,7 +131,7 @@ A default `uv venv` does not include pip. Where a doc installs a wheel with
 `uv pip install --python <venv>/bin/python --no-deps <wheel>`.
 
 This installs two commands: `memfw` (CLI) and `memfw-mcp` (stdio MCP server).
-`memfw --version` prints the installed version (`memfw 0.8.3` on this branch); the release smoke test checks it.
+`memfw --version` prints the installed version (`memfw 0.8.6` on this branch); the release smoke test checks it.
 `memfw --help` groups the commands into Daily, Approval, Ops and Export panels.
 
 Create a vault, add a memory and search it:
@@ -1060,9 +1057,7 @@ Full evidence and limits: [`docs/evaluation.md`](docs/evaluation.md).
 
 ## 📍 Status and boundaries
 
-This branch is the 0.8.3 candidate. Locally known tags include **v0.8.0** and
-**v0.5.0**. Whether it is merged, tagged, or published is a release decision
-and is not fixed here. The license is Apache-2.0. It runs
+Current release is **v0.8.6** (with tags from `v0.1.0` through `v0.8.6`). The license is Apache-2.0. It runs
 offline on one machine. The product includes the vault and hash-linked event
 log, retention and the `10MB` budget, the disposable FTS5 index and the read
 path (per-term matching, concept aliases, multi-hop),
