@@ -29,18 +29,15 @@ def history_allowed(app: str, policy: SharePolicy, sources: Sequence[Any]) -> fr
     """The source names ``app`` may read (``None``: all of them)."""
 
     caller = (app or "").strip().lower()
-    if caller and caller in policy.optout:
-        raise ValueError(f"app {caller} has opted out of conversation sharing")
-    can_read = True if caller == OPERATOR else policy.rule(caller).can_read
-    if can_read is False:
-        raise ValueError(f"app {caller or '(unnamed)'} may not read shared conversations")
-    hidden = set(policy.hidden())
-    include = None if can_read is True else set(can_read)
+    # The same scope the conversation tools use (default deny, opt-out, hidden,
+    # ``can_read``); only the share's on/off switch does not gate history.
+    include, exclude = policy.scope(caller, lenient=True)
     names = [str(source.name) for source in sources]
     allowed = frozenset(
         name
         for name in names
-        if name.strip().lower() not in hidden
+        if policy.readable(name.strip().lower())
+        and name.strip().lower() not in exclude
         and (include is None or name.strip().lower() in include)
     )
     return None if len(allowed) == len(names) else allowed

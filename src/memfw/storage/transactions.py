@@ -416,7 +416,12 @@ class TransactionMixin:
             # A file that merely appeared since ``before_ids`` is NOT evidence: an
             # external tool can drop one at any time. Only ids the transaction
             # claimed before writing are added as ownable targets.
-            claims = {self._check_id(item) for item in manifest.get("claims", [])}
+            raw_claims = manifest.get("claims", [])
+            if not isinstance(raw_claims, list) or not all(
+                isinstance(item, str) for item in raw_claims
+            ):
+                raise ValueError("Invalid claims")
+            claims = {self._check_id(item) for item in raw_claims}
             targets.extend(claims)
             targets = sorted(set(targets))
             hashes = manifest.get("claim_hashes", {})
@@ -433,6 +438,7 @@ class TransactionMixin:
             if event_list:
                 self._seed_event_cursor(len(event_list), event_list[-1].event_hash)
             changed: list[str] = []
+            proposal_deleted: list[str] = []
             for memory_id in targets:
                 if manifest.get("operation") in _KNOWLEDGE_CARD_OPERATIONS:
                     card_path = self.root / "knowledge" / "cards" / f"{memory_id}.md"
@@ -525,8 +531,11 @@ class TransactionMixin:
                             # proposal, so erasing every proposal that targets the
                             # memory is exactly what the interrupted run would have
                             # done. Other operations choose what to preserve; those
-                            # are not guessed at here.
+                            # are not guessed at here. The remaining steps of a real
+                            # delete (clearing ``superseded_by`` references, card
+                            # validation) are replayed after the manifest is removed.
                             self._erase_target_proposals(memory_id, actor="human")
+                            proposal_deleted.append(memory_id)
                     continue
                 if self._has_version(memory_id, digest):
                     raw = self._read_version(memory_id, digest)
@@ -624,6 +633,19 @@ class TransactionMixin:
             # Keep the manifest until every reconcile above has returned.
             # Unlinking it first drops the attachment retry when a later step crashes.
             self.pending_path.unlink(missing_ok=True)
+            if proposal_deleted:
+                # The last two steps of a real ``delete``: they write (an update
+                # per dangling ``superseded_by``, card repairs), so they run as
+                # ordinary transactions once the manifest is gone, never over it.
+                # Each is contained on its own; ``fsck`` heals what they miss.
+                from .operations import _clear_superseded_by_refs
+
+                for memory_id in proposal_deleted:
+                    _clear_superseded_by_refs(self, memory_id, actor="human")
+                try:
+                    self.validate_knowledge_cards()
+                except Exception:
+                    _LOG.warning("card validation after recovery failed; run fsck", exc_info=True)
             return changed
         finally:
             self._recovering = False

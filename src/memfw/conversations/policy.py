@@ -103,17 +103,23 @@ class SharePolicy:
         named = {app for app, rule in self.apps.items() if not rule.readable}
         return tuple(sorted(named | set(self.optout)))
 
-    def scope(self, caller: str) -> tuple[tuple[str, ...] | None, tuple[str, ...]]:
+    def scope(
+        self, caller: str, *, lenient: bool = False
+    ) -> tuple[tuple[str, ...] | None, tuple[str, ...]]:
         """``(include, exclude)`` for ``caller``; ``include=None`` means every app.
 
-        Raises when the share is off or the caller may not read.
+        Raises when the share is off or the caller may not read. ``lenient``
+        is for the transcript history, which has always worked with the share
+        switched off and for an unnamed caller: neither is refused, but the
+        rules (opt-out, default deny, ``can_read``) apply as everywhere else.
         """
 
-        if not self.enabled:
+        if not self.enabled and not lenient:
             raise ConversationError(
                 "conversation sharing is off (set conversation_share.enabled in vault.yaml)"
             )
-        caller = check_app(caller)
+        # An unnamed caller (lenient only) cannot be listed, so it gets ``default``.
+        caller = check_app(caller) if caller or not lenient else ""
         if caller in self.optout:
             raise ConversationError(f"app {caller} has opted out of conversation sharing")
         can_read = self.rule(caller).can_read if caller != OPERATOR else True

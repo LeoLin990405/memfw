@@ -395,6 +395,69 @@ def test_interrupted_proposal_delete_is_reconciled_and_leaves_no_residue(
     assert [i for i in repository.fsck() if i["memory_id"] == "target"] == []
 
 
+def test_interrupted_proposal_delete_clears_dangling_superseded_by(
+    tmp_path: Path, home: Path
+) -> None:
+    """Recovery replays the rest of a real ``delete``: no ``superseded_by`` is left dangling."""
+
+    repository = _vault(tmp_path)
+    repository.add("Old", "old body", memory_id="old")
+    repository.supersede("old", "New", "new body", memory_id_new="target")
+    assert repository.get("old").superseded_by == "target"
+    proposal = repository.record_proposal(
+        memory_id="target",
+        operation="delete",
+        changes={},
+        rationale="obsolete",
+        agent_id="writer",
+        signature="opaque",
+    )
+    payload = {"memory_id": "target", "operation": "delete", "changes": {}}
+    digest = _sha(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    )
+    repository.capture_event(
+        EventKind.HUMAN_DECISION,
+        actor="human",
+        details={
+            "memory_id": "target",
+            "proposal_id": proposal.event_id,
+            "decision": "approve",
+            "target_hash": digest,
+        },
+    )
+
+    _crash(home, _PROPOSAL_DELETE_THEN_DIE, str(repository.root), proposal.event_id, "target")
+    assert "superseded_by: target" in (repository.memories_dir / "old.md").read_text()
+
+    repository.recover_pending()
+
+    assert not repository.pending_path.exists()
+    assert not (repository.memories_dir / "target.md").exists()
+    assert repository.get("old").superseded_by is None
+    last = [e for e in repository.events() if e.memory_id == "old"][-1]
+    assert last.kind == EventKind.UPDATE
+    assert not [i for i in repository.fsck() if i["kind"] == "dangling_superseded_by"]
+
+
+@pytest.mark.parametrize("claims", ["partial", ["partial", 7], {"partial": "x"}, 5])
+def test_malformed_claims_in_manifest_are_an_invalid_manifest(
+    tmp_path: Path, home: Path, claims: object
+) -> None:
+    repository = _vault(tmp_path)
+    _crash(home, _ADD_THEN_DIE, str(repository.root), "partial")
+    manifest = json.loads(repository.pending_path.read_text(encoding="utf-8"))
+    manifest["claims"] = claims
+    repository.pending_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(IntegrityError, match="Pending transaction manifest is invalid"):
+        repository.recover_pending()
+
+    # Nothing was erased on a manifest that cannot be trusted.
+    assert repository.pending_path.exists()
+    assert (repository.memories_dir / "partial.md").exists()
+
+
 def test_recovery_keeps_external_replacement_of_claimed_path(tmp_path: Path, home: Path) -> None:
     repository = _vault(tmp_path)
     _crash(home, _ADD_THEN_DIE, str(repository.root), "partial")
