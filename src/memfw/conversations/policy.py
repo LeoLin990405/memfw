@@ -98,7 +98,7 @@ class SharePolicy:
         return self.readable(app) and self.rule(app).process
 
     def hidden(self) -> tuple[str, ...]:
-        """Apps whose sessions are never returned or processed for reading."""
+        """Explicit exclusions only. With default deny, scope also needs an allowlist."""
 
         named = {app for app, rule in self.apps.items() if not rule.readable}
         return tuple(sorted(named | set(self.optout)))
@@ -120,16 +120,14 @@ class SharePolicy:
         if can_read is False:
             raise ConversationError(f"app {caller} may not read shared conversations")
         exclude = self.hidden()
-        if can_read is True:
+        if can_read is True and self.default.readable:
             return None, exclude
-        include = tuple(app for app in can_read if app not in exclude)
-        return include, exclude
+        candidates = sorted(self.apps) if can_read is True else can_read
+        return tuple(app for app in candidates if self.readable(app)), exclude
 
     def allowed(self, caller: str, app: str) -> bool:
-        include, exclude = self.scope(caller)
-        if app in exclude:
-            return False
-        return include is None or app in include
+        include, _ = self.scope(caller)
+        return self.readable(app) and (include is None or app in include)
 
     def narrow(
         self, caller: str, requested: Sequence[str] | None
