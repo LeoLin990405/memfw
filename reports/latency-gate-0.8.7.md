@@ -65,7 +65,7 @@
 
 ## 4. 同日 CI（`gh` 复核）
 
-三次 `workflow_dispatch` 的 `headSha` 都是 `5eeb0d6b`。本次已用 `gh run view` 核到终态。
+三次 `workflow_dispatch` 的 `headSha` 都是 `5eeb0d6b`。首版报告已使用 `gh run view` 核实终态，第二轮交叉复核另行核对了 GitHub Actions API。本次修订未重跑 `gh`。
 
 | run id | 事件 | 终态 | 作业 |
 |---|---|---|---|
@@ -109,7 +109,7 @@
 ## 7. 缺口清单
 
 1. **10k 只记录项样本偏少。** 数据集 A 里只有 run-01 一份 10k 记录（每 ref native 与 fleet 各一），跨轮方差：缺。数据集 B/C 的方差说明和数值未核实，不引用。
-2. **`cross` 交叉验证未执行。** 计划中的 `transition.py` 交叉验证没有执行记录。
+2. **`cross` 交叉验证执行记录：缺。** 计划中的 `transition.py` 交叉验证未找到执行记录，是否执行过未核实。
 3. **busy-isolation 修复未提交。** `tests/test_fleet_memory_busy_isolation.py` 为 3 个用例加 `@pytest.mark.load_sensitive` 的 3 行改动，仍停留在 `$SCRATCH/memfw-p0-088-wt`（分支 `feat/p0-0.8.8`），未提交，也不在本分支。ROADMAP 的 P0-1 条目要求处理该文件，因此这一项在本分支仍是开放的。
 4. CI 对 `load_sensitive` marker 是否有特殊处理：未核实。
 5. 前序草稿 `report-skeleton.md` 中的稳定性/回归结论与 `COLD_REBUILD_DEADLINE` 修复说明均未采用；后者在检查时已找不到对应改动。
