@@ -527,6 +527,29 @@ def test_scope_is_full_for_nightly_manual_and_tag_runs_and_pr_otherwise() -> Non
     ]
 
 
+def test_nightly_coverage_is_record_only_and_not_part_of_checks() -> None:
+    workflow = _workflow()
+    coverage = workflow["jobs"]["coverage"]
+    summary = workflow["jobs"]["coverage-summary"]
+    assert coverage["if"].replace(" ", "") == "${{github.event_name=='schedule'}}"
+    assert coverage["continue-on-error"] is True
+    assert summary["continue-on-error"] is True
+    assert summary["needs"] == "coverage"
+    assert not {"coverage", "coverage-summary"} & set(workflow["jobs"]["checks"]["needs"])
+    shards = int(workflow["env"]["PYTEST_SHARDS"])
+    assert coverage["strategy"]["matrix"]["shard"] == list(range(1, shards + 1))
+    addopts = coverage["env"]["PYTEST_ADDOPTS"]
+    assert "--cov=src/memfw" in addopts
+    assert "--cov-append" in addopts
+    assert "--fail-under" not in addopts
+    lines = "\n".join(_run_lines(coverage))
+    assert 'run-pytest.py --scope full --shard "${{ matrix.shard }}/$PYTEST_SHARDS"' in lines
+    assert "--fail-under" not in lines
+    summary_lines = "\n".join(_run_lines(summary))
+    assert "coverage combine" in summary_lines
+    assert "--fail-under" not in summary_lines
+
+
 def test_every_shard_uploads_its_report_and_shard_one_the_latency_record() -> None:
     steps = _workflow()["jobs"]["pytest"]["steps"]
     uploads = {
