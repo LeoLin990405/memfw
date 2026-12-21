@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from ._ports import admits, effective_level
+from ._ports import admits, effective_level, read_memory
 
 
 def extra_paths(vault: Path, cards: bool, wiki: bool) -> Iterator[Path]:
@@ -41,6 +42,25 @@ def _metadata(block: str) -> dict[str, Any]:
 _MAX_EXTRA_BYTES = 65536
 
 
+def _source_unchanged(vault: Path, data: dict[str, Any]) -> bool:
+    """An LLM Wiki page stands only while its source body still hashes to ``source_hash``.
+
+    This is the same rule as ``memfw.wiki.read.servable_source``: the digest is
+    ``sha256:`` plus the hex SHA-256 of the source memory body, read from the
+    Markdown file as core reads it. A page without a string ``source_hash`` is not
+    a valid entry, so it is refused too.
+    """
+
+    source_id, digest = data["source_id"], data.get("source_hash")
+    if type(source_id) is not str or type(digest) is not str:
+        return False
+    source = read_memory(vault, source_id.removeprefix("mem:"))
+    if source is None:
+        return False
+    current = "sha256:" + hashlib.sha256(source.body.encode("utf-8")).hexdigest()
+    return digest == current
+
+
 def read_extra(
     path: Path, owners: dict[str, str], clearance: frozenset[str]
 ) -> tuple[str, str] | None:
@@ -61,6 +81,8 @@ def read_extra(
         if data.get("approved", True) is not True or data.get("status", "approved") != "approved":
             return None
     elif data.get("status", "complete") != "complete" or data.get("missing_source_refs", []):
+        return None
+    if wiki and "source_id" in data and not _source_unchanged(path.parent.parent, data):
         return None
     if wiki and "source_refs" not in data and "source_id" in data:
         # An LLM Wiki entry names its one source memory as ``source_id``. Treat it

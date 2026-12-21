@@ -16,7 +16,7 @@ try:
         legacy_default_from_config,
         parse_clearance,
     )
-    from memfw.ports.reference._vault import MemoryFile, iter_memories, memory_ids
+    from memfw.ports.reference._vault import MemoryFile, iter_memories, memory_ids, read_memory
     from memfw.ports.registry import AdapterSpec
     from memfw.ports.searchable import (
         SearchableAccountingError,
@@ -42,6 +42,7 @@ except ModuleNotFoundError:  # the standalone memfw-ports wheel
         MemoryFile,
         iter_memories,
         memory_ids,
+        read_memory,
     )
     from memfw_ports.registry import AdapterSpec  # type: ignore[no-redef,assignment,import-not-found,unused-ignore]
     from memfw_ports.searchable import (  # type: ignore[no-redef,assignment,import-not-found,unused-ignore]
@@ -99,5 +100,6 @@ __all__ = [
     "parse_clearance",
     "read_adapter_vault_config",
     "read_document",
+    "read_memory",
     "verify_searchable_accounting",
 ]

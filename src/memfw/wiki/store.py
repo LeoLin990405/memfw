@@ -14,7 +14,7 @@ import os
 import re
 import sqlite3
 import tempfile
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -129,7 +129,15 @@ class WikiStore:
         return found
 
     def put(self, entry: WikiEntry) -> None:
-        """Write one entry atomically (temp file in the same directory, then rename)."""
+        """Write one entry atomically and durably.
+
+        Temp file in the same directory, fsync, rename, then fsync the directory,
+        so a crash leaves the old entry or the whole new one, never an empty
+        file under the new name. No lock: the rename is atomic, so concurrent
+        writers cannot tear a file (the last complete write wins), and ``check``,
+        ``approve`` and every reader re-verify the source, so a lost update only
+        ever fails closed.
+        """
 
         if self.dir.is_symlink():
             raise OSError("refusing symlinked wiki directory")
@@ -139,10 +147,25 @@ class WikiStore:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(entry.render())
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(tmp, path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
+        self._sync_dir()
+
+    def _sync_dir(self) -> None:
+        # Best effort: some platforms cannot open or sync a directory.
+        try:
+            fd = os.open(self.dir, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            with suppress(OSError):
+                os.fsync(fd)
+        finally:
+            os.close(fd)
 
     # --- derived index -------------------------------------------------------------
 

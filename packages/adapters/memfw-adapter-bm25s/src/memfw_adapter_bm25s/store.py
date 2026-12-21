@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -43,6 +44,7 @@ import sqlite3
 import stat
 import tempfile
 import unicodedata
+from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -610,6 +612,8 @@ class Built:
     rows: tuple[list[str], ...] = ()
     params: tuple[float, float] = (1.5, 0.75)
     scope: str = ""
+    #: Mean token count per document of a static build (0 when unknown or empty).
+    avg_doc_len: float = 0.0
 
     def score(self, terms: list[str], tenant: str) -> Iterable[tuple[float, str]]:
         if self.base is not None:
@@ -618,12 +622,64 @@ class Built:
                     yield score, ref
         if self.model is None:
             return
+        if self.base is not None and self.base.model is not None and self.base.avg_doc_len > 0:
+            yield from self._overlay_scores(terms, tenant)
+            return
         ids = list(dict.fromkeys(self.model.get_tokens_ids(terms)))
         if ids:
             scores = self.model.get_scores_from_ids(ids, weight_mask=self.mask(tenant))
             for index in scores.nonzero()[0]:
                 if scores[index] > 0:
                     yield float(scores[index]), self.row_ids[index]
+
+    def _overlay_scores(self, terms: list[str], tenant: str) -> Iterable[tuple[float, str]]:
+        """Score the overlay rows on the *base* statistics, so they rank with base rows.
+
+        A BM25 score depends on the corpus it was computed in (document count,
+        document frequency, mean length). The overlay model only knows its own
+        few rows, so its raw scores are on another scale than the base rows they
+        are sorted against: a row about a rare term could rank far below base
+        rows that merely mention it. Here an overlay row is scored by the same
+        formula the base matrix was built with (bm25s ``lucene``: ``idf * tf /
+        (tf + k1 * (1 - b + b * len / avg_len))``) using the base's document
+        count, document frequencies and mean length. A term the base has never
+        seen takes its frequency from the overlay rows. The result matches a
+        full rebuild except for the small drift of those frequencies caused by
+        the replaced and removed rows.
+        """
+
+        assert self.base is not None and self.base.model is not None
+        k1, b = self.params
+        base = self.base.model
+        count = int(base.scores["num_docs"])
+        indptr = base.scores["indptr"]
+        wanted = list(dict.fromkeys(terms))
+        overlay_df = Counter(token for row in self.rows for token in set(row))
+        idf: dict[str, float] = {}
+        for token in wanted:
+            index = base.vocab_dict.get(token)
+            if index is None:
+                frequency = overlay_df[token]
+            else:
+                frequency = int(indptr[index + 1]) - int(indptr[index])
+            frequency = min(frequency, count)
+            if frequency > 0:
+                idf[token] = math.log(1 + (count - frequency + 0.5) / (frequency + 0.5))
+        if not idf:
+            return
+        average = self.base.avg_doc_len
+        for ref, owner, row in zip(self.row_ids, self.row_tenants, self.rows, strict=True):
+            if owner != tenant:
+                continue
+            length = (1 - b) + b * len(row) / average
+            frequencies = Counter(row)
+            total = sum(
+                weight * frequencies[token] / (frequencies[token] + k1 * length)
+                for token, weight in idf.items()
+                if frequencies[token]
+            )
+            if total > 0:
+                yield float(total), ref
 
     @property
     def ids(self) -> tuple[str, ...]:
@@ -688,6 +744,7 @@ def build(
         vault_documents_considered=corpus.vault_documents_considered,
         authority_head=authority_head,
         params=(k1, b),
+        avg_doc_len=(sum(map(len, corpus.tokens)) / len(corpus.tokens)) if corpus.tokens else 0.0,
     )
 
 
@@ -773,6 +830,10 @@ def update(
             except ModelIntegrityError:
                 continue
             if prior is None or prior.scope != scope:
+                continue
+            if prior.model is not None and prior.avg_doc_len <= 0:
+                # Built before the mean length was recorded: its rows cannot be
+                # compared with an overlay, so rebuild once instead.
                 continue
             base = prior
             changed = tuple(ref for ref in texts if signatures[ref] != base.signatures.get(ref))
@@ -948,6 +1009,7 @@ def save(
                 "model_files": _sync_model_files(temporary, base.model is not None),
                 "scope": built.scope,
                 "params": built.params,
+                "avg_doc_len": base.avg_doc_len,
                 "docs_digest": _digest(temporary / DOCS),
                 "delta_digest": _digest(temporary / "delta.json") if built.base else None,
                 "skipped": built.skipped,
@@ -1042,6 +1104,14 @@ def _verify_model_files(directory: Path, files: object, has_model: bool) -> None
         raise ModelIntegrityError(f"cannot read model files: {exc}") from exc
 
 
+def _manifest_float(value: Any) -> float:
+    """A finite, positive manifest number, else 0.0 (an older build did not record it)."""
+
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return 0.0
+    return float(value) if math.isfinite(value) and value > 0 else 0.0
+
+
 def load(
     directory: Path, fingerprint_value: str, *, mmap: bool = True, base_only: bool = False
 ) -> Built | None:
@@ -1124,6 +1194,7 @@ def load(
             signatures=signatures,
             scope=manifest["scope"],
             params=tuple(manifest["params"]),
+            avg_doc_len=_manifest_float(manifest.get("avg_doc_len")),
         )
         if base_only or manifest["delta_digest"] is None:
             return base
