@@ -8,10 +8,11 @@
 
 ## 结论
 
-本地 1/80、CI 1/3 超线，两处超线同在 5eeb0d6b 但不同臂、都出现在高负载时段，倾向抖动而非回归，置信有限。
+本地 1/80 份记录超线；CI 4 次运行（3 次 `workflow_dispatch`、1 次 `main` push）中 2 次失败，共 3 处超线（dispatch 1 处、push 2 处）。合计 4 处超线，同在 `5eeb0d6b`，分属 4 个臂各一次。〔推断〕倾向抖动而非回归，置信有限：依据是各臂成对差中位数范围窄、离 150 ms 很远，且两个 ref 的 Δp95 分布重合。
 
-- 本报告不写「稳定通过」，也不写「无回归」。
-- 〔事实核对，须与上句一并阅读〕「都出现在高负载时段」按 load1 衡量只对本地成立（5.9→7.9）。CI dispatch 失败那次的 load1 为 1.29→1.26，push 运行的两处超线为 1.46→1.34 和 1.11→1.05。CI 的 load1 取自日志，与本地不可直接比较，所以这句话对 CI 的成立程度未得到数据支持。
+- 本报告不就本数据下「通过」或「回归」的定论。
+- 〔事实〕超线时的 load1：本地 5.9→7.9；CI dispatch 失败那次 1.29→1.26，push 运行两处 1.46→1.34 和 1.11→1.05。本地各轮结束时 load1 为 5.75–9.80（`summary.txt`），最高的 run-06（9.80）那轮未超线。CI 的 load1 取自日志，与本地不可直接比较。
+- 〔推断〕因此本报告不把超线归因于高负载时段：本地超线轮的负载在该数据集的常规范围内，CI 三处是低负载。
 - 〔推断〕「抖动而非回归」依据：两个 ref 的 Δp95 分布重合；成对差中位数在各臂内范围窄，离 150 ms 很远。
 
 ## 1. 范围
@@ -60,7 +61,7 @@
 
 - 〔事实〕超线 1/80：`5eeb0d6b` run-05，remote-default/fleet，Δp95 = 158.9 ms，成对中位数 20.4 ms，load1 5.9→7.9。`summary.txt`：`5eeb0d6b run-05 rc=1`，`1 failed, 3 passed`。
 - 〔事实〕`2daf910b` 的 40 份无超线；其最大值为 116.9 ms（all-levels/fleet）。`5eeb0d6b` 的最大值为 158.9 ms。
-- 〔事实〕80 份记录的未判定数：缺。`report-tables.md` 与 `summary.txt` 都没有这一项。
+- 〔事实〕80 份记录的未判定数为 0：80 份 JSON 的 `verdict` 为 79 份「通过」、1 份「不通过」（`5eeb0d6b` run-05 remote-default/fleet）；每份 `attempts` 长度为 1，`invalidated` 均为 false。同目录 `summary-table.txt` 的 verdict 列逐条一致（据前序只读审查，本次未逐条复核该文件）。
 
 ## 4. 同日 CI（`gh` 复核）
 
@@ -91,12 +92,12 @@
 - `2daf910b` 的 CI 数据：缺。
 - CI 绝对值与本地不可比：CI all-levels/native 的 off p95 为 1315.5 ms，本地数量级不同，具体本地值本报告未转抄。
 
-超线所在的臂：本地 remote-default/fleet；push 运行 remote-default/native 与 all-levels/fleet；dispatch all-levels/native。四次超线分布在 4 个臂中的 3 个，且都在 `5eeb0d6b`。
+超线所在的臂：本地 remote-default/fleet；push 运行 remote-default/native 与 all-levels/fleet；dispatch all-levels/native。四次超线分属 4 个臂中的 4 个（每臂各一次），且都在 `5eeb0d6b`。
 
 ## 5. 推断
 
 - 〔推断〕两个 ref 的 Δp95 分布重合，成对差中位数范围相近：remote-default/native 约 35–56 ms，其余三臂约 -25 到 +29 ms，离 150 ms 远。超线更像单个设置尾部样本造成的抖动，而不是系统性回归。
-- 〔推断〕`load1<15` 的作废规则挡不住这类抖动。CI 超线时 load1 只有 1.1–1.5，一分钟平均抓不到秒级尾事件。
+- 〔推断〕`load1<15` 的作废规则挡不住这类抖动。CI 超线时 load1 只有 1.05–1.46，一分钟平均抓不到秒级尾事件。
 
 ## 6. 置信为什么有限
 
@@ -111,16 +112,16 @@
 2. **`cross` 交叉验证未执行。** 计划中的 `transition.py` 交叉验证没有执行记录。
 3. **busy-isolation 修复未提交。** `tests/test_fleet_memory_busy_isolation.py` 为 3 个用例加 `@pytest.mark.load_sensitive` 的 3 行改动，仍停留在 `$SCRATCH/memfw-p0-088-wt`（分支 `feat/p0-0.8.8`），未提交，也不在本分支。ROADMAP 的 P0-1 条目要求处理该文件，因此这一项在本分支仍是开放的。
 4. CI 对 `load_sensitive` marker 是否有特殊处理：未核实。
-5. 前序草稿 `report-skeleton.md` 中的「稳定/无回归」结论与 `COLD_REBUILD_DEADLINE` 修复说明均未采用；后者在检查时已找不到对应改动。
+5. 前序草稿 `report-skeleton.md` 中的稳定性/回归结论与 `COLD_REBUILD_DEADLINE` 修复说明均未采用；后者在检查时已找不到对应改动。
 
 ## 8. 对 openspec `design.md` 的更正记录
 
-- 带有两处错误表述的文件是 `openspec/changes/fix-latency-gate-statistic/design.md`。它不在 `main` @ `586ec58a`：我对 `openspec/` 做了 grep（`没有一份超过`、`最大值反而更高`），无匹配。
-- 该文件仅以未跟踪文件形式存在于 `$SCRATCH/memfw-p0-088-wt`，另有已修正版本在 `feat/p0-integration`（`8f9a04d4`）。
+- 带有两处错误表述的原文出自 `openspec/changes/fix-latency-gate-statistic/design.md`。它不在 `main` @ `586ec58a`：`git ls-tree -r 586ec58a | grep fix-latency-gate` 无匹配，`git grep -n -e '没有一份超过' -e '最大值反而更高' 586ec58a -- openspec` 无匹配。
+- 该文件仅以未跟踪文件形式存在于 `$SCRATCH/memfw-p0-088-wt`（分支 `feat/p0-0.8.8`），另有已修正版本在 `feat/p0-integration`（`8f9a04d4`）。
 - 两处与原始 JSON 矛盾的说法及其更正：
   1. 「80 份记录没有一份超过 150 ms」→ 有 1 份：`5eeb0d6b` run-05 remote-default/fleet，158.9 ms，load1 5.9→7.9。
   2. 「`2daf910b` 的最大值反而更高」→ `5eeb0d6b` 的最大值 158.9 ms 高于 `2daf910b` 的 116.9 ms。
-- 该文件写于 2026-12-20 11:16（本地时间），早于测量结束的 11:32。
+- 该文件已在 2026-12-21 02:14 被改写，现存版本第 27 行内嵌更正注，两处错误表述仅以引文形式保留；`8f9a04d4` 版本不含这两处表述。原文写于测量结束（11:32）之前，这一点由父目录时间戳与更正注支持，文件自身 mtime 已是改写后的时间（据前序只读审查，本次未复核）。
 - 本分支没有该文件可改，故没有改动任何 `design.md`；上述更正由本节记录。
 
 ## 脚注：数据集 B/C
