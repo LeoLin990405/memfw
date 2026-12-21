@@ -15,7 +15,12 @@ The repository now contains more than the Stage A interface layer:
 The stage sections below are historical design notes; use this section, the code, and
 README as the current behavior contract.
 
-Status: Stage A implemented; Stages B-E are planned, not implemented.
+Status: Stage A implemented. Stage B is implemented as an opt-in reranker that is off
+by default because the measured result was negative. Stage C and Stages D/E exist as
+interfaces only: an optional HTTP language-model provider and a feedback store, then
+training-pair export and index versioning. No model is loaded by default, no
+training, no index switch and no production cutover. The stage sections below
+record each step as it happened.
 This document is based on the repository at commit `fc112bc` plus the local
 Stage A changes.
 

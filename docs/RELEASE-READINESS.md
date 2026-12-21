@@ -1,5 +1,10 @@
 # MemFW release readiness
 
+**Historical record.** This note is the release verification of one past baseline, kept
+for reference. It is not the release procedure: [RELEASING.md](RELEASING.md) holds the gates
+a release must pass today, and `CHANGELOG.md` says what each version shipped. The measured
+numbers below were taken on that baseline and have not been re-run since.
+
 This note records the release verification for the `integrate/w2` baseline at
 `4c1760828b1551be1f91768c750fb2e396c95dfb`, plus the documentation-only changes
 on `docs/v1-release-sync`.
@@ -12,7 +17,8 @@ Install the runtime, test tools, and `sqlite-vec` with:
 uv sync --frozen --extra dev
 ```
 
-MemFW has no `test` extra. Run all checks from the repository root with the
+The project now has a `test` extra with the same pins as `dev`; CI installs `.[dev]` and does
+not use it. Run all checks from the repository root with the
 worktree's own environment:
 
 | Check | Command | Measured result |
@@ -56,7 +62,13 @@ write. Re-stage it through `/stage` to obtain the required identity. Commit
 - `/stage` is non-authoritative and writes candidates only under
   `<vault>/_candidates/remember/`.
 
-The authoritative contract is `memfw-http/2` (the Conductor planning document
+The contract this section summarizes is `memfw-http/2` (the Conductor planning document
 `contract-memfw-http-v2.md`, not published in this repository); the canonical
 request/response pairs are under [`tests/fixtures/contract_v2/`](../tests/fixtures/contract_v2/).
 This section is only a summary; the contract defines the interface.
+
+The service has since gained `memfw-http/3`, selected with the `MemFW-Contract` request
+header (absent, or `memfw-http/2`, selects v2). v3 adds `POST /context` and `POST /forget`;
+`/forget` records a deletion-request candidate under `<vault>/_candidates/forget/` and never
+deletes anything. Its canonical pairs are under
+[`tests/fixtures/contract_v3/`](../tests/fixtures/contract_v3/).

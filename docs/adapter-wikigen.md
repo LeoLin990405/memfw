@@ -9,7 +9,7 @@ evidence: it becomes a staged candidate that a person reviews per section.
 
 | | |
 |---|---|
-| External project | None. Standard library only; depends on `memfw-ports` 0.4.0 |
+| External project | None. Standard library only; depends on `memfw-ports` 0.5.0 |
 | Port | `Deriver` (PORT_VERSION 1, kind `wiki_page`); ships two `ModelBackend`s (PORT_VERSION 1): Ollama on literal loopback, and a model-free stub |
 | Where it runs | On a worker machine that holds the model (a local Ollama). Never on the storage host. The worker reads job packages only; it never opens the vault |
 | Default | Off. memfw never imports the adapter; `cloud` is `false` |
@@ -110,10 +110,12 @@ evidence: it becomes a staged candidate that a person reviews per section.
    ever half-returned.
 9. **Optional pre-check.** `precheck: "module:function"` names a callable
    `(WikiPage, WikiJob) -> WikiPage | None`, for example a thin wrapper around
-   `memfw-wiki-gate` (W1-2) once it exists. It is used only when importable (otherwise the
-   report says `not_importable`), its result is validated against the job again, and an
-   error or an empty result refuses the page. The storage host re-runs every deterministic
-   check at intake in any case.
+   `memfw-wiki-gate` (W1-2), a separate package whose `check_page` takes the page
+   and the job as JSON; its report carries the surviving page, or nothing. It is used
+   only when importable (otherwise the report says `not_importable`), its result
+   is validated against the job again, and an error or an empty result refuses
+   the page. Nothing in core re-runs these checks when a page arrives; see
+   “Candidates, never memory”.
 
 The view's `content` is canonical JSON `{"format": "memfw-wikigen-view/1", "page": <page>,
 "report": <counts>}`; the report holds attempts, token use, kept/offered/dropped counts by
@@ -139,8 +141,12 @@ The candidate's metadata holds ids and counts only: `page_key`, `tenant`, `priva
 concept: `tenant` routes the candidate to that tenant's staging, and `page_key` (a hash of
 tenant and concept) identifies the concept without naming it. The same job with
 the same deterministic output stages the same candidate (a duplicate, not a second file).
-Where candidates land on the storage host and how pages are approved is the `wiki-intake`
-stage and `memfw wiki review/apply` (W1-3, W1-6), not this adapter.
+What happens to a staged page next is not this adapter, and it is not built: no
+`wiki-intake` stage exists, nothing under `src/memfw` names wikigen or reads its
+candidates, and the core `wiki` commands (`wiki stage`, `wiki check`, `wiki approve`,
+`wiki list`, `wiki reindex`) work on entries that `wiki stage` extracts from memories, not on
+generated pages. A per-section `review` command and an `apply` command for generated pages are
+planned (roadmap P3-4); neither exists.
 
 ## Configuration
 
@@ -212,8 +218,10 @@ its code) and a spent budget `BackendBudgetExhausted`. `previous_not_public` and
   wrongly reports `local` bypasses the cloud gate. Configure only backends you trust.
 - Because a page lists every job source, a large job can exceed the 16 KiB page limit
   (`page_invalid:too_large`); the job builder has to keep jobs small enough.
-- The causal-wording vocabulary (G5), the token-consistency check and entailment scoring
-  are not here: they are `memfw-wiki-gate` (W1-2) and `memfw-adapter-nli` (W1-5).
+- The causal-wording vocabulary (G5) and the token-consistency check are not here: they
+  are `memfw-wiki-gate` (W1-2). No entailment-scoring adapter ships in this repository
+  (only the `EntailmentChecker` port); the gate takes NLI scores from a checker the
+  caller supplies.
 
 ## Tests
 

@@ -2,10 +2,14 @@
 
 Which capability is reachable from which surface: the `memfw` CLI (Typer
 app in `src/memfw/cli.py` and the sub-apps it mounts), the memfw MCP server
-(`TOOLS`, `MEMORY_USED_TOOL` and `RESOURCES` in `src/memfw/mcp/schema.py`),
-the notes MCP server (`memfw notes serve`, `src/memfw/notes/mcp.py`) and the
-read-only HTTP service (`scripts/memfw_readonly_service.py`: `GET /health`,
-`POST /search`, `POST /related`, `POST /stage`).
+(`TOOLS`, `MEMORY_USED_TOOL` and `RESOURCES` in `src/memfw/mcp/schema.py`; the
+optional tools and feature groups in the `tools_*.py` modules beside it, such
+as `WIKI_TOOLS` and `ATTACHMENT_TOOLS`; the Fleet-compatibility additions in
+`src/memfw/mcp/fleet_schema.py`, listed only with `--fleet-compat`), the notes
+MCP server (`memfw notes serve`, `src/memfw/notes/mcp.py`) and the read-only
+HTTP service (`scripts/memfw_readonly_service.py`: `GET /health`,
+`POST /search`, `POST /related`, `POST /stage`, and under `memfw-http/3` also
+`POST /context` and `POST /forget`).
 
 Measured from code, not from older docs. The roles differ on purpose:
 
@@ -15,10 +19,15 @@ Measured from code, not from older docs. The roles differ on purpose:
   settings) and operations (fsck, recover, index, budget, tiers, cold
   archive, workers).
 * **MCP** is the agent surface: read tools plus proposal-only writes
-  (`memory_remember` stages a candidate, `dream_run` stages candidates). It
-  never applies a human-only decision.
+  (`memory_remember` stages a candidate, `dream_run` stages candidates; with
+  `--fleet-compat`, `memory_propose` and `okf_propose` stage proposals too). It
+  never applies a human-only decision. The one write that is not a proposal is
+  `working_update`, listed only when the working graph is on: it changes the
+  local, disposable session graph stored outside the vault.
 * **HTTP** is a narrow, read-only service for other machines: search,
-  related, a health probe and candidate staging.
+  related, a health probe and candidate staging; `memfw-http/3` adds a context
+  read and the staging of deletion requests. Nothing is deleted and the vault
+  is never written.
 
 A gap is marked **by design** when the missing surface must not have the
 capability (human-only decisions stay off MCP/HTTP; agent-only response shapes
@@ -38,7 +47,7 @@ end with why it was not filled here).
 | Rollback to a prior version | `rollback` | — | — | by design |
 | Supersede | `supersede` | — | — | by design |
 | Move layer | `layer-set`, `layer set` | — | — | by design |
-| Vault status / counts | `stats`, `tiers status`, `log verify` | `memory_status` | `/health` (liveness only) | none: same data, different shape |
+| Vault status / counts | `stats`, `status`, `tiers status`, `log verify` | `memory_status` | `/health` (liveness only) | none: same data, different shape |
 | Related memories | `memory-related` (derived edge DB; under `MEMFW_MCP_CLEARANCE` and `privacy.related_clearance`, judged against `--root` by the `memory_related` rule, same `tenant=` projection read, titles/paths from live vault when `privacy.related_from_vault` is on) | `memory_related` (titles/paths from live vault, read-only DB, `related_unavailable` on unreadable/malformed DB, `config_error` on non-bool `privacy.related_from_vault`) | `/related` | boundaries only: CLI `--limit 0` prints `[]`, while MCP reads `limit` 0 (or absent) as the default 10, a negative `limit` as 1 and caps it at 50; MCP stops at `limit` visible or 50 checked neighbours, the CLI batches until `limit` visible neighbours are found, so the id sets match for `limit >= 1` when the visible neighbours fall inside the 50-row MCP window |
 | Stage a candidate | — | `memory_remember` | `/stage` | CLI: by design (a human uses `add`) |
 
@@ -67,9 +76,9 @@ existing vault) and writes nothing.
 
 | Capability | CLI | MCP | HTTP | Gap |
 |---|---|---|---|---|
-| FTS search | `index search` (TSV + metrics; `--json` new; may autowarm) | `memory_search mode=fts` | `/search` | none |
-| Hybrid / vector / multihop search | — | `memory_search mode=hybrid/vector/multihop` | — (rejected as unavailable) | CLI: accidental, open |
-| Two-stage recall with policy | — | `memory_search mode=two_stage policy=…` | — | by design: agent recall shape (MCP only) |
+| FTS search | `search` (text, or JSON with `--json`; its default `--mode`), `index search` (TSV + metrics; `--json` new; may autowarm) | `memory_search mode=fts` | `/search` | none |
+| Hybrid / vector / multihop search | `search --mode hybrid`, `--mode vector`, `--mode multihop` | `memory_search mode=hybrid/vector/multihop` | — (rejected as unavailable) | none (was: CLI accidental, open) |
+| Two-stage recall with policy | `recall --policy …`; `search --mode two_stage` | `memory_search mode=two_stage policy=…`; `recall` (Fleet compatibility only: memory, notes and conversations, no `policy`) | — | none for two-stage; the multi-source `recall` has no CLI command |
 | Corroboration on hits | `corroboration show ID` | `memory_search labels=true` | — | none for one id |
 | Context v1 | — | `memory_context` | — | CLI: accidental, open |
 | Context v2 pack (slots, `if_version`) | — | `memory_context v=2`, resources `memfw://context/{core,handoff,topics}` | — | CLI: accidental, open |
@@ -90,7 +99,7 @@ existing vault) and writes nothing.
 |---|---|---|---|---|
 | Record an agent proposal | `record-proposal` | — | — | MCP: accidental, open (needs agent signing on MCP) |
 | Approve a proposal | `approve-proposal`, `review` | — | — | by design (human only) |
-| List / apply / expire staged candidates | `candidates`, `candidate-apply`, `candidates-expire` | — | — | by design (human only) |
+| List / apply / expire staged candidates | `candidates`, `candidates-review`, `candidate-apply`, `candidates-expire` | `candidates_stats` (Fleet compatibility only: counts and backlog age, never a body) | — | MCP apply: by design (human only) |
 | Capture confirm / simulate | `capture confirm`, `capture simulate` | — | — | by design |
 | Consolidation packet | `consolidate` | — | — | by design |
 | Run a dream | `dream run` | `dream_run` (deterministic rules only) | — | none (judges are CLI-only by design) |
@@ -112,7 +121,7 @@ existing vault) and writes nothing.
 | Capability | CLI | MCP | HTTP | Gap |
 |---|---|---|---|---|
 | Register an original | `attach add FILE [--embed] [--privacy …]` | — | — | by design for now: a human write; agents get proxy search in MM2b |
-| List / show records | `attach list [--json]`, `attach show ID` | — | — | MCP `attachment_search` / `attachment_get` arrive in MM2b; HTTP never returns originals (design H5) |
+| List / show records | `attach list [--json]`, `attach show ID` | `attachment_search`, `attachment_get` (listed only with `mcp.attachments: true`) | — | HTTP never returns originals (design H5) |
 | Verify records and blobs | `attach verify [ID]…`, `fsck` | — | — | by design (operations) |
 
 ## Conversations and history
@@ -136,7 +145,7 @@ existing vault) and writes nothing.
 |---|---|---|---|---|
 | Obsidian board | `project obsidian` | — | — | by design (writes outside the vault, operator) |
 | Recall projection export | `projection export` | — | — | by design |
-| OKF export / validate / import | `okf export`, `okf validate`, `okf import` | — | — | by design |
+| OKF export / validate / lint / normalize / import | `okf export`, `okf validate`, `okf lint`, `okf normalize`, `okf import` | `okf_status`, `okf_propose` (Fleet compatibility only; `okf_propose` stages a deployment proposal for human review) | — | apply: by design (human only) |
 | Notes index build / eval / manifests | `notes index`, `notes eval`, `notes shadow`, `notes manifest-*`, `notes related-*build` | — | — | by design (ops) |
 | Notes search / get / related / status | `notes search`, `notes related`, `notes status` | notes MCP `notes_search`, `notes_get`, `notes_related`, `notes_status` | — | CLI `notes_get`: covered by reading the file |
 | Retrieval feedback / trace | `notes feedback-export` | notes MCP `retrieval_feedback`, `retrieval_trace` | — | none (different direction: agents record, operator exports) |
@@ -154,6 +163,33 @@ existing vault) and writes nothing.
 | Evaluations | `eval causal` | — | — | by design |
 | Memory graph health diagnostics | `graph health --json` | — | — | by design (read-only operator diagnostics) |
 
+## Wiki (entries extracted from memories)
+
+| Capability | CLI | MCP | HTTP | Gap |
+|---|---|---|---|---|
+| Stage, verify and approve entries | `wiki stage`, `wiki check`, `wiki approve` | — | — | by design (human decision) |
+| List, search and read approved pages | `wiki list` (ids, status, privacy and failures; never the text) | `wiki_list`, `wiki_search`, `wiki_get` (listed only with `mcp.wiki: true`) | — | none |
+| Rebuild the derived index | `wiki reindex` | — | — | by design (ops) |
+
+The CLI `wiki` app has exactly these five commands. There is no per-page
+`review` or `apply` command for pages written by a model; that path is planned
+(roadmap P3-4) and not built.
+
+## Present in code, not yet classified here
+
+These exist but have no row above; whether each gap is by design or accidental
+has not been assessed:
+
+* Knowledge cards: CLI `card-search`, `card-read`; MCP `card_read` (listed only
+  with `MEMFW_KNOWLEDGE_CARDS=1`).
+* Note citations: CLI `graph cited-by`; MCP `memory_cited_by` (listed only with
+  `MEMFW_KNOWLEDGE_LINKS=1`).
+* Session working graph: CLI `working update`, `working read`; MCP
+  `working_read`, `working_update` (listed only when the working graph is on).
+* Fleet-compatibility reads not named in the tables above: `memory_explore`,
+  `notes_explore`.
+* Operator commands without a row: `catalog`, `hook`, `lint`.
+
 ## Machine output (`--json`)
 
 Most read commands print JSON by default. Two already printed text by
@@ -167,6 +203,9 @@ they now take `--json` (their default output is unchanged byte for byte):
 | `list` | `id<TAB>tier<TAB>layer<TAB>title[<TAB>stub]` lines; warnings on stderr | `{"memories": [{id, tier, layer, title, stub}], "warnings": [...]}` (warnings also on stderr) |
 | `show ID` | the memory file's Markdown bytes | the parsed memory (`MemoryDocument` as JSON) |
 | `index search QUERY` | `id<TAB>title` lines, then one metrics JSON line | `{"results": [{id, title}], "warnings": [...], "metrics": {...}}` |
+
+`search` and `recall` also print text by default and take `--json` (the whole
+search payload as one JSON object).
 
 Already JSON (no flag needed): `stats`, `fsck`, `recover`, `log *`, `budget *`,
 `tiers status`, `candidates`, `candidates-expire`, `memory-related`, `review`,
@@ -190,15 +229,15 @@ Write commands that confirm with a line (`init`, `add`, `update`, `delete`,
 `memfw --help` groups the top-level commands into four panels
 (`memfw.cli.HELP_PANELS`; a test fails when a new top-level command has none):
 
-* **Daily**: init, add, list, show, update, delete, rollback, supersede,
-  layer-set, layer, stats, concepts, memory-related, handoff, notes, code,
-  attach.
+* **Daily**: init, add, list, show, search, recall, update, delete, rollback,
+  supersede, layer-set, layer, stats, concepts, graph, memory-related, handoff,
+  notes, attach, code, card-search, card-read.
 * **Approval**: record-proposal, approve-proposal, review, candidates,
-  candidate-apply, candidates-expire, capture, consolidate, dream, experience,
-  corroboration.
-* **Ops**: fsck, recover, index, log, budget, forget, tiers, tier,
-  cold-archive, cold-restore, memory-related-build, history, conversations,
-  privacy, eval.
+  candidate-apply, candidates-expire, candidates-review, capture, consolidate,
+  dream, experience, corroboration, wiki.
+* **Ops**: status, fsck, lint, recover, index, catalog, hook, log, budget,
+  forget, tiers, tier, cold-archive, cold-restore, memory-related-build,
+  history, conversations, working, privacy, eval.
 * **Export**: okf, projection, project, resolve.
 
 Command names, options and behaviour did not change.
@@ -207,10 +246,13 @@ Command names, options and behaviour did not change.
 
 Not filled here because each needs more than a thin wrapper:
 
-* **CLI search modes** (hybrid, vector, multihop) and **CLI context**
-  (`memory_context` v1/v2): both need the Runtime's embedder and app identity
-  settings on the CLI (which app the operator reads as for the `handoff`
-  slot), i.e. a settings decision, not only a command.
+* **CLI context** (`memory_context` v1/v2): still open. The reason first
+  recorded here, that the CLI lacked the Runtime's app identity, no longer
+  holds on its own: `search` and `recall` already resolve a caller app
+  (`_cli_runtime`), so what blocks a `context` command has to be decided
+  again. **CLI search modes** (hybrid, vector, multihop) were listed here and
+  are filled by `search`, as is two-stage recall by `recall` (see search
+  modes).
 * **CLI `dream list`**: small (`Runtime.staged_dreams`), but it needs a tenant
   option convention shared with `dream run`; next CLI pass.
 * **MCP concepts list/show** and **MCP code search**: new agent read tools

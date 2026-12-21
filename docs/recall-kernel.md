@@ -1,10 +1,19 @@
 # 召回内核契约
 
-**状态：契约，G2 尚未实现。**
+**状态：契约，G2 已实现。正文有几处落后于代码，见本节末尾的表。**
 
-这一份只锁定要加的那一层。它不描述今天已经在跑的路径。今天能对上的入口是现有 `Coordinator.search(query, *, limit, policy)`：没有调用方边界。现有 `Runtime.search` 的默认 `mode` 是 `hybrid`，不进 coordinator。
+入口 `memfw.recall.kernel.RecallKernel.search(query: str, boundary: RecallBoundary) -> RecallOutcome` 已经在仓库里（`src/memfw/recall/kernel.py`）。它不替换 `Coordinator.search`，也不改变 `Runtime.search` 的默认 `mode`。
 
-新入口的名字是 `memfw.recall.kernel.RecallKernel.search(query: str, boundary: RecallBoundary) -> RecallOutcome`。G2 才添加这个模块。它不替换 `Coordinator.search`，也不改变 `Runtime.search` 的默认 `mode`。
+正文是 G2 立契约时写下的目标行为。文中「今天」「现有」指立契约时的 `dd999d1`，不是当前代码。`tier` 一项已按代码改成三档，三档的行为见第 2 节。其余与代码不符的地方列在下表，以代码为准；按当前代码重写整份契约排在路线图 P1-7。
+
+| 正文说法 | 代码现状 | 依据 |
+| --- | --- | --- |
+| 第 5 节：跳过原因码只有 `caller_skip`、`not_configured`、`deadline` | 三档里的 `balanced` 和 `accurate` 另有 `no_seeds`、`step_limit`、`tier` | `memfw.recall.boundary.SKIP_REASONS` |
+| 第 5 节：`scope` 每行字段只有五个 | 另有 `hit_count`、`projection_version`、`admitted_count` | `memfw.recall.kernel.SourceScope` |
+| 第 2 节：`RecallBoundary` 字段表 | 另有 `scope`、`intent`、`deadline_monotonic`、`source_deadlines` | `memfw.recall.boundary.RecallBoundary` |
+| 第 6 节：目录类型是会话的 project、笔记的文件夹、记忆的类别 | 四种：`project`、`task_type`、`folder`、`category` | `memfw.recall.escalate.CATALOG_KINDS` |
+| 第 6 节：`next_source` 和 `expand_query` G4 才实现 | 两个函数和 `search_with_escalation` 已在代码里，`src/` 中没有调用方。三档升级走 `tiered_search`，步骤固定，不读目录 | `memfw.recall.escalate` |
+| 第 7 节：现有 health 没有 `skipped` → `source_skipped:<name>` | 已有 | `memfw.retrieval.health` |
 
 ## 1. 状态和要解决的问题
 
@@ -18,7 +27,7 @@
 
 空列表本身也不说明搜过谁。调用方无法判断能不能停，也不能安全地只加一个来源再查。
 
-本契约把这层边界、够不够的判断、以及每次返回里的 `scope` 定死。G2 才写代码。下面凡是写「必须」「默认」的，都是这层的目标行为，不是 `dd999d1` 的现状。和今天代码的差别集中在文末。
+本契约把这层边界、够不够的判断、以及每次返回里的 `scope` 定死。下面凡是写「必须」「默认」的，都是这层的目标行为，不是 `dd999d1` 的现状。和 `dd999d1` 的差别集中在文末。
 
 ## 2. `RecallBoundary`
 
@@ -32,7 +41,7 @@
 | `sources` | `None` | `None` 表示用这一档的默认来源，不是把所有已注册 provider 都叫上。显式列表就是这一次的边界。 |
 | `skip` | 空集 | 调用方明确不叫的来源名。与被请求集合相交的名字，状态为 `skipped`，`reason` 为 `caller_skip`。空集表示没有这种跳过。 |
 | `filters` | 现有 `FilterPolicy` | 不在边界上再拆一套过滤字段。`tenant`、`as_of`、隐私、`retired` 都走现有 `FilterPolicy`。 |
-| `tier` | 无缺省，必填 | 只接受 `fast`。未传、`balanced`、`accurate` 以及其他值都拒绝。`balanced` 和 `accurate` 是保留名，不能静默当成 `fast`。 |
+| `tier` | 无缺省，必填 | 三档（`recall.boundary.TIERS`）：`fast`、`balanced`、`accurate`。三档之外的值在调用任何来源之前拒绝，不能静默当成 `fast`。`fast` 是本文描述的行为，不升级。`balanced` 在主波之后加一步一跳结构检索（SAG）。`accurate` 再加已配置的重来源 `pageindex`、`lightrag`、`graphrag`，一次调用最多升两级，多出的记为 `skipped`，`reason` 为 `step_limit`。`balanced` 和 `accurate` 要求 `filters.check_privacy` 为真且 `temporal_mode` 为 `strict`，否则拒绝。 |
 
 拒绝发生在调用任何来源之前，不返回一份假装跑过 `fast` 的结果。
 
@@ -193,7 +202,7 @@ expand_query(query) -> tuple[str, ...]
 | 一个来源超时 | 成功结束 | 其余来源过滤后若仍有命中则为真 | 真 | 该行 `status=timeout`，`reason=timeout`，`candidate_count=0`；其他已完成来源保留 | 不把 `timeout` 收成 `ok` |
 | 一个来源 `skipped` | 成功结束 | 看过滤后的列表 | 该来源属于被请求集合时为真 | 该行 `status=skipped`。`reason` 只能是 `caller_skip`、`not_configured` 或 `deadline`。`candidate_count=0`。没调用则 `elapsed_ms=0`。边界内其他来源照常跑 | 不假装查过；不自动跑边界外的下一波 |
 | 全部 `ok` 但为空 | 成功结束 | 假 | 假 | 每个被请求来源一行 `ok`，`candidate_count=0` | 不把它写成异常或降级 |
-| `tier` 不是 `fast` | 调用前拒绝，没有检索结果 | 无 | 无 | 无 | 不把 `balanced` 或 `accurate` 当成 `fast`；不返回空 `hits` 冒充一次查询 |
+| `tier` 不在三档里 | 调用前拒绝，没有检索结果 | 无 | 无 | 无 | 不把三档之外的值当成 `fast`；不返回空 `hits` 冒充一次查询 |
 
 ## 10. G2 要改的行为
 
@@ -210,7 +219,7 @@ expand_query(query) -> tuple[str, ...]
 
 ## 和今天代码的差
 
-对照 `dd999d1`。这一节是事实，避免把本契约读成已经落地的行为。
+对照 `dd999d1`。这一节记录的是立契约时的状态，不是当前代码。
 
 1. 现有 `Coordinator.search(query, *, limit, policy)` 没有 `RecallBoundary`，没有 `tier`，也没有「`sources` 为 `None` 就用这一档默认来源」的语义。查谁由路由决定。`memfw.recall.kernel.RecallKernel` 今天不存在。
 2. 路由到的来源全部不是 `ok` 时，现有实现会在总截止之内再跑一波没入路由的 provider，`fallback_reason` 为 `routed_providers_failed`。新入口要求这波默认关闭。G2 还没改。
