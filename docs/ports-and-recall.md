@@ -589,6 +589,38 @@ bare ref only for a hit above the first heading (the preamble, the first section
 a usable heading (no line, an over-long heading), where the section may differ from the hit
 (relevance only).
 
+### Evidence spans for notes (`node_span`)
+
+`recall.section_map.NotesIndexSectionMap.node_span(path, line_num, *, sha256,
+next_sibling_line=None)` turns a heading line (for example a PageIndex Markdown node's
+`line_num` locator) into an `EvidenceSpan("lines", start, end, sha256)` over the note's
+absolute 1-based lines (frontmatter counted, heading line included). `recall.evidence.
+locate_note_span(...)` is the entry the assembler uses; it also checks that the text the
+caller holds hashes to `sha256`.
+
+- **Explicit bound.** With `next_sibling_line` the span is the closed range
+  `[line_num, next_sibling_line - 1]`; the bound must be greater than `line_num`
+  (otherwise `None`) and `locate_note_span` clamps it to `EOF + 1`. The bound is trusted:
+  `line_num` is not checked to be a real heading, and a valid hash does not prove it is.
+- **Automatic bound.** Without one, `locate_note_span` uses the smallest index
+  `start_line` greater than the anchor; the last section runs to the real end of the
+  file (trailing blank lines included). Calling `node_span` directly without a bound uses
+  the index rows' own `start_line`/`end_line` instead (`end_line` stops at the last
+  non-blank line, and may be short on an index not yet refreshed).
+- **Hierarchy limit.** The index stores `level = 0` for every section, so "next start"
+  is not "next sibling": a child heading with body text ends its parent's automatic span
+  early; a heading without body text has no row and is crossed. Fenced `#` lines also
+  count as headings in the index but not in PageIndex's tree. Pass the tree's sibling
+  `line_num` when this matters.
+- **Degraded.** `None` (never an exception) when the index is missing, stale or does
+  not know the path/hash, when the text does not hash to `sha256`, when `line_num < 0`,
+  when the preamble is requested but the index still holds a legacy `start_line = 0`
+  preamble, or when the bound is not above the anchor. The assembler records the locator
+  as degraded and drops the span.
+- **Not yet shipped.** `EvidenceAssembler.assemble()` still raises `NotImplementedError`
+  and there is no `memfw evidence search` command yet; that CLI is planned, **not
+  implemented**, and is not part of any release.
+
 Attachment proxy segments (MM2b) are not path refs: `ProxyProvider` returns
 `ref_kind="attachment_segment"` candidates (`<prx-id>:<n>`) and `ProxySegmentResolver(index,
 tenant=<caller's tenant>)`, registered as `resolvers["attachment_segment"]`, returns

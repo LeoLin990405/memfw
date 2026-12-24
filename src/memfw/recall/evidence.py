@@ -95,6 +95,25 @@ def locate_note_span(
     decode ``NotesIndexSectionMap.file_sha256`` uses); a text that does not hash
     to ``sha256`` answers ``None``, as does a stale or unknown index.
     ``line_num == 0`` names the preamble (the text before the first heading).
+
+    Limits:
+
+    * **"Next section start" is not "next sibling".** The index stores
+      ``level = 0`` for every section, so the automatic bound is the smallest
+      later ``start_line`` among the index rows and no level is compared. A child
+      heading that has body text stops its parent's span early; a heading without
+      body text has no row and is crossed, so its lines are included in the
+      previous span. Distinguish "the next indexed start" from "the real sibling in
+      the tree": supply the tree's sibling ``line_num`` as ``next_sibling_line``
+      when the difference matters. Fenced ``# `` lines are indexed as headings too.
+    * **An explicit ``next_sibling_line`` is only bounded, not validated.** It must
+      exceed the anchor (otherwise ``None``) and is clamped to ``EOF + 1``. Whether
+      ``line_num`` is really a heading anchor is not checked; a matching ``sha256``
+      proves only that the text is the indexed file, not that the start is a valid
+      anchor. Callers own that check.
+    * With no bound given, the last section runs to the real end of the file,
+      trailing blank lines included, while the index's own ``end_line`` stops at
+      the last non-blank line.
     """
 
     if hashlib.sha256(text.encode("utf-8")).hexdigest() != sha256:

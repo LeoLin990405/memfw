@@ -282,8 +282,11 @@ a `RecallProvider` for long documents that searches PageIndex-style table-of-con
 `kh:<path>#<heading>` and `att:<id>#page=<n>` refs only. A non-local backend needs `cloud: true`,
 `local-private` trees are never sent to one, and each run has a token and call budget. Trees are
 built or imported offline with `memfw-pageindex build-md | import-tree | list` and stored as
-`0600` JSON outside the vault. **Off by default**; memfw never imports it. See the package
-README.
+`0600` JSON outside the vault. `mode: walk` (implemented in S2, unreleased) searches the tree
+level by level (`walk_beam` 3, `walk_max_depth` 6, `walk_scorer` `titles` by default or `model`;
+also `memfw-pageindex walk QUERY --index-dir DIR --json`); by default it accepts only trees
+produced by `memfw-adapter-pageindex`, and Markdown candidates carry a line locator. **Off by
+default**; memfw never imports it. See the package README.
 
 ## OCR proxy adapter
 

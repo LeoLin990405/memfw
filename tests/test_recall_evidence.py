@@ -311,7 +311,10 @@ def test_chunked_section_end_lines_do_not_drift(
     ends = [s.end_line for s in big]
     assert ends == sorted(ends) and len(set(ends)) == len(ends)  # grows chunk by chunk
     after = next(i for i, text in enumerate(lines, 1) if text == "## After")
-    assert ends[-1] == after - 1  # the last chunk ends where the section really ends
+    # The last chunk ends on the section's last non-blank line. That equals
+    # ``after - 1`` only because this fixture has no blank line before "## After";
+    # with trailing blank lines the end would be earlier than the next heading - 1.
+    assert ends[-1] == after - 1
     for section in big:  # every chunk's end is a line holding that chunk's last text
         assert lines[section.end_line - 1].strip() == section.content.splitlines()[-1].strip()
     sha = section_map.file_sha256(relative)

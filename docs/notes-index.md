@@ -18,9 +18,32 @@ notes tree. It is separate from the memory vault and never writes the notes.
 - frontmatter parsed as metadata, headings become sections, long sections are
   split with overlap;
 - wikilinks extracted for later graph expansion;
+- each section row records absolute, 1-based file lines (frontmatter counted):
+  `start_line` is the heading line (the first body line for text before the first
+  heading, which older indexes stored as `0`) and is the same for every chunk of
+  that section; `end_line` is the line of the chunk's last non-whitespace
+  character, so it includes the heading line and any leading blank body lines.
+  Trailing blank lines before the next heading are not in the range, and a heading
+  with no body text has no row. `sections.level` is always `0`: the index keeps no
+  heading depth, and `#` lines inside code fences are read as headings;
+- a file whose content hash is unchanged keeps its rows; if the ordered section
+  hashes still match the stored ones, only `start_line`/`end_line` are updated in
+  place (no text, FTS or vector change), so an index written before the end-line
+  fix is repaired by the next `memfw notes index` run. If the hash sequence differs,
+  nothing is updated and the old ranges stay (they may be short) until the file
+  changes;
 - `index(..., commit_every=N)` commits checkpoints, so an interrupted run can
   resume from the last committed batch;
 - writes happen only to the derived SQLite database, never to the source tree.
+
+### Using line ranges as evidence (`memfw.recall`)
+
+`recall.section_map.NotesIndexSectionMap` reads these rows read-only and answers only
+while the caller's file hash equals the indexed `notes.content_hash` (otherwise `None`,
+which callers report as a degraded locator, not an error). Because the index has no
+heading levels, a span derived from it ends at the *next indexed section start*, not at
+the tree's real next sibling; for exact extents pass the sibling line from the document
+tree. See [Evidence spans for notes](ports-and-recall.md#evidence-spans-for-notes-node_span).
 
 ## Search
 

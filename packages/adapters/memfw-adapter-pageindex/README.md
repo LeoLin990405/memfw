@@ -32,7 +32,7 @@ adapters:
   enabled: [pageindex]
   pageindex:
     index_dir: /absolute/path/to/pageindex-index   # outside the vault
-    mode: reasoning                                 # or: titles (no model)
+    mode: reasoning                                 # or: titles (no model), walk (level by level)
     backend: "your_module:factory"                  # a memfw ModelBackend
     backend_options: {}
     cloud: false            # must be true for a backend whose `local` is not True
@@ -100,6 +100,22 @@ memfw-pageindex list --index-dir DIR
   `render_tree_search_prompt(data)`.
 - **`titles`**: no model; nodes ranked by shared query terms in the title
   (and summary).
+
+### `mode: walk` (level-by-level search)
+
+`mode: walk` (implemented in S2, not yet released) searches a tree level by level instead of
+ranking all nodes at once: it keeps the best `walk_beam` nodes per level (default `3`) and
+descends into their children up to `walk_max_depth` levels (default `6`). `walk_scorer` is
+`titles` (default; no model, shared query terms) or `model` (needs a `backend` serving the
+`pageindex_tree_search` walk task, with the same `cloud` / `local-private` / budget gates as
+`reasoning`). By default only trees produced by `memfw-adapter-pageindex` are accepted
+(`accept_producers`), so externally built PDF trees must be allowed explicitly. Markdown
+candidates now carry a line locator (the node's heading `line_num`) next to the reference.
+The same search is available offline:
+
+```
+memfw-pageindex walk QUERY --index-dir DIR [--beam 3] [--max-depth 6] [--scorer titles|model] --json
+```
 
 Gates, all fail closed:
 

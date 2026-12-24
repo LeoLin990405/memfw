@@ -568,6 +568,14 @@ def _chunks(
     blank lines and the heading line itself, and for a section cut into chunks
     the last chunk ends on the section's last text line instead of every chunk
     restarting the count at ``start_line``.
+
+    The last chunk of a section stops at the line of its last *non-whitespace*
+    character, not at the line before the next heading: blank lines between that
+    text and the next heading (or the end of the file) are not part of the range.
+    A section whose body is followed by blank lines therefore ends earlier than
+    ``next heading - 1``; the two only coincide when no blank line trails the body.
+    ``level`` is always ``0`` here (the index keeps no heading depth), so nothing
+    downstream can tell a child heading from a sibling.
     """
 
     text = content.strip("\n")
@@ -1582,7 +1590,8 @@ class NotesIndex:
 
         Rows written before ``end_line`` counted the heading line (and before a
         preamble had a real start line) keep their old ranges as long as the file
-        does not change. The section ``hash`` covers heading and text only, so when
+        does not change (the ranges end at each chunk's last non-blank line, see
+        ``_chunks``). The section ``hash`` covers heading and text only, so when
         the stored hashes equal the parsed ones the same rows are updated in place:
         no text, FTS row or vector is touched, and a note already on the current
         rule costs one SELECT.

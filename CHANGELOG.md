@@ -5420,7 +5420,26 @@ the repository extracted from the earlier Conductor tree.
 
 These documentation updates leave runtime defaults and the vault format unchanged.
 
+### Fixed
+
+- **Notes index `end_line`** (`src/memfw/notes/index.py`): `sections.end_line` is now the line of
+  the chunk's last non-whitespace character (heading line and leading blank lines counted, every
+  chunk no longer restarting at `start_line`), and a preamble is anchored on its first body line
+  instead of `0`. An unchanged file whose ordered section hashes still match is updated in place
+  on the next `memfw notes index`; nothing else about the index changes. Trailing blank lines
+  before the next heading are not in the range.
+
 ### Added
+
+- **Sibling-bounded note spans** (`src/memfw/recall/section_map.py`, `evidence.py`):
+  `node_span(..., next_sibling_line=)` gives `[line_num, next_sibling_line - 1]`, and
+  `locate_note_span` bounds spans by an explicit sibling line or, failing that, the next indexed
+  section start or EOF. Limits: the index has no heading levels (`level` is always `0`), so the
+  automatic bound is the next indexed start, not the true sibling; an explicit bound is not
+  checked against a real heading anchor. See `docs/ports-and-recall.md`.
+- **PageIndex `mode: walk`** (`packages/adapters/memfw-adapter-pageindex`): level-by-level tree
+  search (`walk_beam`, `walk_max_depth`, `walk_scorer`, `memfw-pageindex walk`), and Markdown
+  candidates carry a line locator. Opt-in with the adapter.
 
 - [`docs/ROADMAP.md`](docs/ROADMAP.md): the single live roadmap — phases, the
   changes deferred from 0.8.3 and later, non-goals and the decisions still

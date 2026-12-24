@@ -31,6 +31,24 @@ What a row means (``notes/index.py: _chunks``):
   ranges in place on its next run; until then ``node_span(path, 0, ...)`` returns
   ``None`` for a legacy preamble and any range without ``next_sibling_line``
   may be short. ``recall.evidence.locate_note_span`` always passes the bound.
+
+Limits the caller must know:
+
+* **No heading levels.** The index stores ``sections.level = 0`` for every row
+  (``notes/index.py: _chunks``), and ``SectionRow`` carries no level. Any bound
+  derived from the rows is therefore "the smallest later ``start_line``", not
+  "the next true sibling". A child heading *with* body text ends its parent's
+  automatic range early; a heading *without* body text has no row and is
+  stepped over (its lines fall inside the previous range). Fenced ``# lines``
+  are also read as headings by the index, unlike PageIndex's tree parser. Pass
+  the tree's real next-sibling ``line_num`` as ``next_sibling_line`` when the
+  true sibling extent matters.
+* **Explicit bounds are trusted, not verified.** With ``next_sibling_line`` the
+  only checks are ``next_sibling_line > line_num`` (and, for ``0``, that a
+  preamble row exists). ``line_num`` is not checked against any row or heading,
+  so an arbitrary line yields a span. A valid ``sha256`` only shows the index
+  describes the same file text; it does not show that ``line_num`` is a heading
+  anchor. Validating the anchor is the caller's job.
 """
 
 from __future__ import annotations
