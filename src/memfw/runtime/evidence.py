@@ -107,7 +107,9 @@ def locate_note_span(
       body text has no row and is crossed, so its lines are included in the
       previous span. Distinguish "the next indexed start" from "the real sibling in
       the tree": supply the tree's sibling ``line_num`` as ``next_sibling_line``
-      when the difference matters. Fenced ``# `` lines are indexed as headings too.
+      when the difference matters. A ``#`` line inside a fence is body text for the
+      index too, though a complex fence can still leave the index and the tree
+      parser with different rows.
     * **An explicit ``next_sibling_line`` is only bounded, not validated.** It must
       exceed the anchor (otherwise ``None``) and is clamped to ``EOF + 1``. Whether
       ``line_num`` is really a heading anchor is not checked; a matching ``sha256``

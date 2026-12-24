@@ -96,9 +96,6 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
-      # run-pytest.py starts several pytest processes sequentially. Append to one
-      # data file so isolated timing nodes and the rest of the shard are combined.
-      COVERAGE_FILE: ${{ runner.temp }}/coverage.data
       PYTEST_ADDOPTS: --cov=src/memfw --cov-append --cov-report=
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -113,7 +110,13 @@ jobs:
       - run: |
           memfw_bin="$(command -v memfw)"
           "$(dirname "$memfw_bin")/python" -I -c "import memfw_adapter_agent_native"
+      # The `runner` context is not available in a job's `env:`; it is in a step's.
       - run: python .github/scripts/run-pytest.py --scope full --shard "${{ matrix.shard }}/$PYTEST_SHARDS" --durations-file .github/test-durations.json --report-dir "$RUNNER_TEMP/pytest-report" --record-dir "$RUNNER_TEMP/latency-records"
+        env:
+          # run-pytest.py starts several pytest processes sequentially; they
+          # inherit this environment. Append to one data file so isolated timing
+          # nodes and the rest of the shard are combined.
+          COVERAGE_FILE: ${{ runner.temp }}/coverage.data
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
         with:
@@ -130,8 +133,6 @@ jobs:
     needs: coverage
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      COVERAGE_FILE: ${{ runner.temp }}/coverage.data
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -148,6 +149,11 @@ jobs:
           python -m coverage report
           python -m coverage json -o "$RUNNER_TEMP/coverage.json"
           python -m coverage xml -o "$RUNNER_TEMP/coverage.xml"
+        env:
+          # The `runner` context is not available in a job's `env:`; it is in a
+          # step's. combine writes the merged data file here, and report, json
+          # and xml read it back from the same place the artifact uploads.
+          COVERAGE_FILE: ${{ runner.temp }}/coverage.data
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
         with:

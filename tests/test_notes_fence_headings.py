@@ -20,6 +20,16 @@ What these tests pin:
   cannot import memfw -- agrees with it on every line, so a
   ``kh:<path>#<heading>`` reference never names a fenced ``#`` line, which the
   index has no section for.
+* a rebuild during a sqlite-vec outage records the vec0 rows it cannot
+  delete, and the next run that can load the extension reaps them;
+* a reap resolves only the ids it read, so orphans another connection records
+  between its read and its deletes keep their records and their vectors, whether
+  their ids are larger or smaller than the ones it read, and a record whose
+  vector is already gone is still removed;
+* a run that still cannot load sqlite-vec resolves no record, so the queue
+  is intact for the next run that can delete the vec0 rows;
+* an index the parent commit already upgraded with the new title is not
+  repaired by this branch (the documented boundary of version ``"2"``).
 """
 
 from __future__ import annotations
@@ -28,6 +38,7 @@ import contextlib
 import hashlib
 import random
 import sqlite3
+import sys
 from array import array
 from pathlib import Path
 
@@ -227,11 +238,31 @@ def test_the_same_version_keeps_the_stale_rows_so_the_bump_is_what_repairs(tmp_p
     assert rows is not None and any(row.heading == "fake" for row in rows)
 
 
+def _connect(db: Path) -> sqlite3.Connection:
+    """A connection that can touch ``vec_sections``, the way the index opens one.
+
+    SQLite registers an extension per connection: a ``vec0`` table written by
+    ``NotesIndex`` is unusable from a connection that never loaded sqlite-vec,
+    so every helper that reads or rewrites vectors loads it the way production
+    does. A ``vec_sections`` table on a connection that failed to load it is a
+    broken fixture, not something to skip.
+    """
+
+    connection = sqlite3.connect(db)
+    connection.row_factory = sqlite3.Row
+    loaded = NotesIndex(db)._load_vec(connection)
+    if not loaded and connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_sections'"
+    ).fetchone():
+        connection.close()
+        pytest.fail("vec_sections exists but sqlite-vec could not be loaded here")
+    return connection
+
+
 def _dump(db: Path) -> dict[str, list[tuple[object, ...]]]:
     """What the index stores, keyed by note path and section ordinal (not by id)."""
 
-    with contextlib.closing(sqlite3.connect(db)) as connection:
-        connection.row_factory = sqlite3.Row
+    with contextlib.closing(_connect(db)) as connection:
         out: dict[str, list[tuple[object, ...]]] = {}
         out["notes"] = [
             tuple(row) for row in connection.execute("SELECT path, title FROM notes ORDER BY path")
@@ -298,8 +329,7 @@ def _write_title_only_stale_index(
     the note.
     """
 
-    with contextlib.closing(sqlite3.connect(db)) as connection:
-        connection.row_factory = sqlite3.Row
+    with contextlib.closing(_connect(db)) as connection:
         note_id = int(
             connection.execute("SELECT id FROM notes WHERE path = ?", (path,)).fetchone()["id"]
         )
@@ -510,3 +540,436 @@ def test_a_qmd_hit_inside_a_fence_references_the_real_heading(tmp_path: Path, li
     )
     row = _Row(file="kh/" + handelize("bash.md"), score=1.0, line=line)
     assert provider._map(row, tenant="") == ("kh:bash.md#A", "path")
+def test_a_rebuild_without_sqlite_vec_leaves_no_orphan_vectors_once_it_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rebuild that cannot load sqlite-vec must not leave orphan vectors behind.
+
+    ``vec_sections`` can only be touched by a connection that loaded the
+    extension. A rebuild during an outage deletes the ``sections`` rows while
+    their vec0 rows survive, and nothing else ever removes them: once the
+    extension is back they still take candidate slots away from live sections.
+    The ids the outage could not delete are recorded and reaped by the next
+    run that can load the extension.
+    """
+
+    pytest.importorskip("sqlite_vec")
+
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "UniqueFilename.md").write_text("#\n```python\nsample\n```\n", encoding="utf-8")
+    (root / "other.md").write_text("# Elsewhere\nUniqueFilename\n", encoding="utf-8")
+    embedder = HashEmbeddingProvider(dimension=32)
+    db = tmp_path / "outage.sqlite"
+    fresh = tmp_path / "fresh.sqlite"
+    NotesIndex(db, embedder=embedder).index(root)
+    _write_title_only_stale_index(
+        db, "UniqueFilename.md", old_title="```python", embedder=embedder
+    )
+    NotesIndex(fresh, embedder=embedder).index(root)
+
+    with contextlib.closing(_connect(db)) as connection:
+        row = connection.execute(
+            "SELECT s.heading, s.content FROM sections s JOIN notes n ON n.id = s.note_id "
+            "WHERE n.path = ? ORDER BY s.ordinal, s.id LIMIT 1",
+            ("UniqueFilename.md",),
+        ).fetchone()
+    assert row is not None
+    # The text the stale vector was embedded from: it stays the nearest
+    # neighbour of itself, so it wins the single candidate slot below.
+    stale_text = ("```python\n" + str(row["heading"]) + "\n" + str(row["content"]))[
+        : notes_index.EMBED_MAX_CHARS
+    ]
+
+    # The outage: sqlite-vec cannot be imported and no embedder is configured,
+    # so this run writes no vector at all while it rebuilds the note.
+    monkeypatch.setitem(sys.modules, "sqlite_vec", None)
+    NotesIndex(db).index(root)
+    monkeypatch.undo()
+
+    assert _dump(db)["vector_orphans"], "the outage must leave the stale vec0 rows"
+    with contextlib.closing(_connect(db)) as connection:
+        pending = [
+            int(row[0]) for row in connection.execute("SELECT section_id FROM vec_orphan_sections")
+        ]
+    assert pending, "the outage run must record what it could not delete"
+
+    NotesIndex(db, embedder=embedder).index(root)
+
+    after = _dump(db)
+    assert after == _dump(fresh)
+    assert after["vector_orphans"] == [] and after["fts_orphans"] == []
+    with contextlib.closing(_connect(db)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM vec_orphan_sections").fetchone()[0] == 0
+    hits = NotesIndex(db, embedder=embedder).search(
+        stale_text, mode="vector", limit=1, candidates=1
+    )
+    assert hits, "an orphan vector must not take the only candidate slot"
+
+
+def test_an_index_already_upgraded_with_the_new_title_is_not_repaired(tmp_path: Path) -> None:
+    """The documented boundary of ``SECTION_HASH_VERSION = "2"``, not a promise.
+
+    The parent commit wrote the new ``notes.title`` while ``sections_fts`` and
+    the vectors kept the old one. This branch re-reads a note only when the
+    stored version differs or ``notes.title`` disagrees with the parsed title,
+    so such an index looks current and keeps its stale derived rows: it needs
+    a one-time rebuild (delete the database and index again). No released
+    version contains that parent commit.
+    """
+
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "UniqueFilename.md").write_text("#\n```python\nsample\n```\n", encoding="utf-8")
+    embedder = HashEmbeddingProvider(dimension=32)
+    db = tmp_path / "already.sqlite"
+    fresh = tmp_path / "fresh.sqlite"
+    NotesIndex(db, embedder=embedder).index(root)
+    NotesIndex(fresh, embedder=embedder).index(root)
+    with contextlib.closing(_connect(db)) as connection:
+        note_id = int(
+            connection.execute(
+                "SELECT id FROM notes WHERE path = ?", ("UniqueFilename.md",)
+            ).fetchone()["id"]
+        )
+        for row in connection.execute(
+            "SELECT id FROM sections WHERE note_id = ? ORDER BY ordinal, id", (note_id,)
+        ).fetchall():
+            connection.execute(
+                "UPDATE sections_fts SET title = ? WHERE rowid = ?",
+                ("```python", int(row["id"])),
+            )
+        connection.commit()
+
+    before = _dump(db)["fts"]
+    counts = NotesIndex(db, embedder=embedder).index(root)
+
+    assert counts["updated"] == 0 and counts["unchanged"] == 1
+    assert _dump(db)["fts"] == before
+    assert _dump(db)["fts"] != _dump(fresh)["fts"]
+
+
+def _index_with_orphan_vectors(
+    tmp_path: Path, embedder: HashEmbeddingProvider, section_ids: list[int]
+) -> Path:
+    """A database whose ``vec_sections`` holds exactly ``section_ids``, all orphans.
+
+    The ``sections`` rows are gone, so a vector search can only return these
+    rows. The stored identity stays the embedder's own, so ``_vector_search``
+    compares them instead of refusing the projection. A ``vec_sections`` table
+    that cannot be created or read here is a broken fixture, not a skip.
+    """
+
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "a.md").write_text("# A\nbody\n", encoding="utf-8")
+    db = tmp_path / "reap.sqlite"
+    NotesIndex(db, embedder=embedder).index(root)
+    rows = [
+        (section_id, array("f", embedder.embed([f"orphan {section_id}"])[0]).tobytes())
+        for section_id in section_ids
+    ]
+    with contextlib.closing(_connect(db)) as connection:
+        connection.execute("DELETE FROM vec_sections")
+        connection.execute("DELETE FROM sections_fts")
+        connection.execute("DELETE FROM sections")
+        connection.executemany(
+            "INSERT INTO vec_sections(section_id, embedding) VALUES (?, ?)", rows
+        )
+        connection.commit()
+    return db
+
+
+def test_a_reap_keeps_the_records_another_connection_added_after_its_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reap resolves the ids it read, never the whole queue.
+
+    Connection A reads the queue and sees one id; connection B then records 52
+    more orphans and commits before A deletes anything. Clearing the table
+    would drop B's records, and their vec0 rows would stay behind for good,
+    taking candidate slots away from live sections in every later search.
+    """
+
+    embedder = HashEmbeddingProvider(dimension=32)
+    db = _index_with_orphan_vectors(tmp_path, embedder, list(range(1, 54)))
+
+    reaper = NotesIndex(db, embedder=embedder)
+    connection = reaper._connect()
+    assert reaper._load_vec(connection), "sqlite-vec must load: this reap needs vec0"
+    reaper._defer_vector_deletes(connection, [1])
+    connection.commit()
+
+    fired: list[str] = []
+    real_has_table = NotesIndex._has_table
+
+    def interleaved(conn: sqlite3.Connection, name: str) -> bool:
+        if name == "vec_sections" and not fired:
+            # The pause point: A has read the queue and has deleted nothing yet.
+            fired.append(name)
+            with contextlib.closing(_connect(db)) as other:
+                other.executemany(
+                    "INSERT OR IGNORE INTO vec_orphan_sections(section_id) VALUES (?)",
+                    [(section_id,) for section_id in range(2, 54)],
+                )
+                other.commit()
+        return real_has_table(conn, name)
+
+    monkeypatch.setattr(NotesIndex, "_has_table", staticmethod(interleaved))
+    resolved = reaper._reap_orphan_vectors(connection)
+    monkeypatch.undo()
+    connection.close()
+
+    assert fired, "the reap never reached the point between its read and its deletes"
+    assert resolved == 1
+
+    with contextlib.closing(_connect(db)) as check:
+        pending = [
+            int(row[0])
+            for row in check.execute(
+                "SELECT section_id FROM vec_orphan_sections ORDER BY section_id"
+            )
+        ]
+        stored = [
+            int(row[0])
+            for row in check.execute("SELECT section_id FROM vec_sections ORDER BY section_id")
+        ]
+        hits = NotesIndex(db, embedder=embedder)._vector_search(check, "orphan 7", limit=53)
+
+    assert pending == list(range(2, 54)), "B's records must survive A's reap"
+    assert stored == list(range(2, 54)), "A may only delete the vector it read"
+    assert {section_id for section_id, _ in hits} == set(range(2, 54))
+    assert hits[0][0] == 7, "the surviving vectors must still be searchable"
+
+
+def test_a_reap_keeps_smaller_ids_another_connection_added_after_its_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reverse order: the ids B records are all smaller than the one A read.
+
+    The test above has A read the smallest id and B add larger ones, so a reap
+    that deletes ``section_id <= max(ids read)`` instead of the exact ids would
+    still pass it. Here A reads 53 and B then records 1..52, which is a real
+    order: an orphan id belongs to whichever section was deleted, and a note
+    indexed long ago has smaller ids than one indexed yesterday. A range
+    delete up to 53 would take B's records and their vec0 rows with it.
+
+    The fixture writes the vec0 rows with explicit ids and no ``sections``
+    rows, so ``AUTOINCREMENT`` does not limit the ids this test can choose.
+    """
+
+    embedder = HashEmbeddingProvider(dimension=32)
+    db = _index_with_orphan_vectors(tmp_path, embedder, list(range(1, 54)))
+
+    reaper = NotesIndex(db, embedder=embedder)
+    connection = reaper._connect()
+    assert reaper._load_vec(connection), "sqlite-vec must load: this reap needs vec0"
+    reaper._defer_vector_deletes(connection, [53])
+    connection.commit()
+
+    fired: list[str] = []
+    real_has_table = NotesIndex._has_table
+
+    def interleaved(conn: sqlite3.Connection, name: str) -> bool:
+        if name == "vec_sections" and not fired:
+            # The pause point: A has read [53] and has deleted nothing yet.
+            fired.append(name)
+            with contextlib.closing(_connect(db)) as other:
+                other.executemany(
+                    "INSERT OR IGNORE INTO vec_orphan_sections(section_id) VALUES (?)",
+                    [(section_id,) for section_id in range(1, 53)],
+                )
+                other.commit()
+        return real_has_table(conn, name)
+
+    monkeypatch.setattr(NotesIndex, "_has_table", staticmethod(interleaved))
+    resolved = reaper._reap_orphan_vectors(connection)
+    monkeypatch.undo()
+    connection.close()
+
+    assert fired, "the reap never reached the point between its read and its deletes"
+    assert resolved == 1
+
+    with contextlib.closing(_connect(db)) as check:
+        pending = [
+            int(row[0])
+            for row in check.execute(
+                "SELECT section_id FROM vec_orphan_sections ORDER BY section_id"
+            )
+        ]
+        stored = [
+            int(row[0])
+            for row in check.execute("SELECT section_id FROM vec_sections ORDER BY section_id")
+        ]
+        hits = NotesIndex(db, embedder=embedder)._vector_search(check, "orphan 7", limit=53)
+
+    assert pending == list(range(1, 53)), "B's smaller records must survive A's reap"
+    assert stored == list(range(1, 53)), "A may only delete the vector it read, 53"
+    assert {section_id for section_id, _ in hits} == set(range(1, 53))
+    assert hits[0][0] == 7, "the surviving vectors must still be searchable"
+
+
+def test_a_reap_keeps_ids_another_connection_added_between_the_ids_it_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scattered ids: A reads 2 and 53, B then records 1 and 3..52.
+
+    Both tests above have A read a single id, so ``min(ids) == max(ids)`` and a
+    reap that deletes the whole range ``min(ids) <= section_id <= max(ids)``
+    behaves exactly like one that deletes the exact ids: neither test can tell
+    them apart. Here the ids A read are not contiguous, B's ids sit below, in
+    between and nowhere above them, and only an exact-id delete keeps every
+    one of B's records and vectors.
+    """
+
+    embedder = HashEmbeddingProvider(dimension=32)
+    db = _index_with_orphan_vectors(tmp_path, embedder, list(range(1, 54)))
+    read_by_a = [2, 53]
+    added_by_b = [1, *range(3, 53)]
+
+    reaper = NotesIndex(db, embedder=embedder)
+    connection = reaper._connect()
+    assert reaper._load_vec(connection), "sqlite-vec must load: this reap needs vec0"
+    reaper._defer_vector_deletes(connection, read_by_a)
+    connection.commit()
+
+    fired: list[str] = []
+    real_has_table = NotesIndex._has_table
+
+    def interleaved(conn: sqlite3.Connection, name: str) -> bool:
+        if name == "vec_sections" and not fired:
+            # The pause point: A has read [2, 53] and has deleted nothing yet.
+            fired.append(name)
+            with contextlib.closing(_connect(db)) as other:
+                other.executemany(
+                    "INSERT OR IGNORE INTO vec_orphan_sections(section_id) VALUES (?)",
+                    [(section_id,) for section_id in added_by_b],
+                )
+                other.commit()
+        return real_has_table(conn, name)
+
+    monkeypatch.setattr(NotesIndex, "_has_table", staticmethod(interleaved))
+    resolved = reaper._reap_orphan_vectors(connection)
+    monkeypatch.undo()
+    connection.close()
+
+    assert fired, "the reap never reached the point between its read and its deletes"
+    assert resolved == 2
+
+    with contextlib.closing(_connect(db)) as check:
+        pending = [
+            int(row[0])
+            for row in check.execute(
+                "SELECT section_id FROM vec_orphan_sections ORDER BY section_id"
+            )
+        ]
+        stored = [
+            int(row[0])
+            for row in check.execute("SELECT section_id FROM vec_sections ORDER BY section_id")
+        ]
+        hits = NotesIndex(db, embedder=embedder)._vector_search(check, "orphan 7", limit=53)
+
+    assert pending == added_by_b, "B's records between A's ids must survive A's reap"
+    assert stored == added_by_b, "A may only delete the vectors it read, 2 and 53"
+    assert {section_id for section_id, _ in hits} == set(added_by_b)
+    assert not set(read_by_a) & set(pending), "A's records must be resolved"
+    assert not set(read_by_a) & set(stored), "A's vectors must be deleted"
+    assert hits[0][0] == 7, "the surviving vectors must still be searchable"
+
+
+def test_a_reap_resolves_a_record_whose_vector_is_already_gone(tmp_path: Path) -> None:
+    """A recorded id with no vec0 row left must not keep the queue from draining."""
+
+    embedder = HashEmbeddingProvider(dimension=32)
+    db = _index_with_orphan_vectors(tmp_path, embedder, [1])
+
+    reaper = NotesIndex(db, embedder=embedder)
+    with contextlib.closing(reaper._connect()) as connection:
+        assert reaper._load_vec(connection), "sqlite-vec must load: this reap needs vec0"
+        # 900 has no vec0 row at all: a malformed record must still be removed.
+        reaper._defer_vector_deletes(connection, [1, 900])
+        connection.commit()
+
+        assert reaper._reap_orphan_vectors(connection) == 2
+        assert reaper._reap_orphan_vectors(connection) == 0
+        remaining = [
+            int(row[0]) for row in connection.execute("SELECT section_id FROM vec_orphan_sections")
+        ]
+        stored = [
+            int(row[0]) for row in connection.execute("SELECT section_id FROM vec_sections")
+        ]
+
+    assert remaining == []
+    assert stored == []
+
+
+def test_a_run_still_without_sqlite_vec_keeps_the_records_for_the_next_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While the extension is still unavailable, the records stay queued.
+
+    ``_reap_orphan_vectors`` runs at the start of every ``index()``. A second
+    run during the same outage cannot delete the vec0 rows either; resolving
+    the records anyway would drop the only note of which rows are orphans, so
+    they would survive every later run and keep taking candidate slots.
+
+    No sqlite-vec is needed here, so the guard is checked wherever this runs.
+    ``vec_sections`` is an ordinary table: the reaper decides by the name
+    in ``sqlite_master`` and ``vec_enabled``, so the same branch runs. A real
+    vec0 table would turn a missing guard into "no such module: vec0" instead
+    of the failed assertion this test is meant to produce. The outage itself
+    is real: ``sqlite_vec`` cannot be imported, so ``_load_vec`` fails the
+    way it does in production.
+    """
+
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "a.md").write_text("# A\nbody\n", encoding="utf-8")
+    db = tmp_path / "still-out.sqlite"
+    orphans = [900, 901]
+
+    monkeypatch.setitem(sys.modules, "sqlite_vec", None)
+    NotesIndex(db).index(root)
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        connection.execute(
+            "CREATE TABLE vec_sections (section_id INTEGER PRIMARY KEY, embedding BLOB)"
+        )
+        connection.executemany(
+            "INSERT INTO vec_sections(section_id, embedding) VALUES (?, ?)",
+            [(section_id, b"\0" * 4) for section_id in orphans],
+        )
+        NotesIndex(db)._defer_vector_deletes(connection, orphans)
+        connection.commit()
+
+    def queued() -> tuple[list[int], list[int]]:
+        with contextlib.closing(sqlite3.connect(db)) as check:
+            pending = [
+                int(row[0])
+                for row in check.execute(
+                    "SELECT section_id FROM vec_orphan_sections ORDER BY section_id"
+                )
+            ]
+            stored = [
+                int(row[0])
+                for row in check.execute("SELECT section_id FROM vec_sections ORDER BY section_id")
+            ]
+        return pending, stored
+
+    # The next run, still in the outage: the real index() path reaps first.
+    still_out = NotesIndex(db)
+    still_out.index(root)
+    assert still_out.vec_enabled is False, "the outage must reach the reaper"
+    assert queued() == (orphans, orphans), "the records must wait for a run with vec0"
+
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        assert still_out._load_vec(connection) is False
+        assert still_out._reap_orphan_vectors(connection) == 0
+    assert queued() == (orphans, orphans)
+
+    # A later run that can delete the rows still finds every record.
+    monkeypatch.undo()
+    back = NotesIndex(db)
+    back.vec_enabled = True  # the plain stand-in needs no extension to delete from
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        assert back._reap_orphan_vectors(connection) == len(orphans)
+    assert queued() == ([], [])

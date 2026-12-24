@@ -79,6 +79,11 @@ FRONTMATTER_SPLIT_VERSION = "2"
 #: nothing else notices a formula change: an unchanged note would keep its old
 #: hashes and line ranges forever. Bump this whenever ``_chunks`` changes how
 #: a section's ``hash`` is computed.
+#: Known boundary: an index the fence fix's parent commit already upgraded (new
+#: ``notes.title``, old ``sections_fts.title`` and vectors, this version already
+#: recorded) looks current and is not repaired, because nothing compares the
+#: derived rows with the note row. It needs a one-time rebuild; no released
+#: version contains that parent commit.
 SECTION_HASH_VERSION = "2"
 #: ``errors`` code when a search's query was not embedded (an off-host embedder
 #: without the opt-in): the semantic side did not run.
@@ -1186,6 +1191,60 @@ class NotesIndex:
         }
         return any(meta.get(key, value) != value for key, value in expected.items())
 
+    def _defer_vector_deletes(
+        self, connection: sqlite3.Connection, section_ids: Sequence[int]
+    ) -> None:
+        """Record vec0 rows this run cannot delete because sqlite-vec is unavailable.
+
+        ``sections.id`` is ``AUTOINCREMENT``, so an id is never handed out
+        again: once its section row is gone a recorded id can only be an
+        orphan, and deleting it later cannot remove a live vector.
+        """
+
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS vec_orphan_sections (section_id INTEGER PRIMARY KEY)"
+        )
+        connection.executemany(
+            "INSERT OR IGNORE INTO vec_orphan_sections(section_id) VALUES (?)",
+            [(int(section_id),) for section_id in section_ids],
+        )
+
+    def _reap_orphan_vectors(self, connection: sqlite3.Connection) -> int:
+        """Delete the vec0 rows a run without sqlite-vec had to leave behind.
+
+        Only the ids this call read are resolved. Another connection can record
+        new orphans between the read and the deletes, and clearing the whole
+        table would drop those records: their vec0 rows would then survive
+        every later run and keep taking candidate slots away from live
+        sections. A recorded id whose vec0 row is already gone is resolved
+        too, so a record can never keep the queue from draining.
+
+        Returns how many recorded ids were resolved; while the extension is
+        still unavailable the records stay for the next run.
+        """
+
+        if not self._has_table(connection, "vec_orphan_sections"):
+            return 0
+        ids = [
+            int(row[0])
+            for row in connection.execute(
+                "SELECT section_id FROM vec_orphan_sections ORDER BY section_id"
+            )
+        ]
+        if not ids:
+            return 0
+        if self._has_table(connection, "vec_sections"):
+            if not self.vec_enabled:
+                return 0
+            for section_id in ids:
+                connection.execute("DELETE FROM vec_sections WHERE section_id=?", (section_id,))
+        connection.executemany(
+            "DELETE FROM vec_orphan_sections WHERE section_id=?",
+            [(section_id,) for section_id in ids],
+        )
+        connection.commit()
+        return len(ids)
+
     def _drop_vectors(self, connection: sqlite3.Connection) -> None:
         for table in ("vec_sections", "section_vectors"):
             if self._has_table(connection, table):
@@ -1413,14 +1472,21 @@ class NotesIndex:
             row[0]
             for row in connection.execute("SELECT id FROM sections WHERE note_id=?", (note_id,))
         ]
+        # Vector tables exist only when an embedder was configured, and
+        # vec_sections can only be touched with sqlite-vec loaded.
+        vec0 = self._has_table(connection, "vec_sections")
+        portable = self._has_table(connection, "section_vectors")
         for section_id in section_ids:
             connection.execute("DELETE FROM sections_fts WHERE rowid=?", (section_id,))
-            # Vector tables exist only when an embedder was configured, and
-            # vec_sections can only be touched with sqlite-vec loaded.
-            if self.vec_enabled and self._has_table(connection, "vec_sections"):
+            if vec0 and self.vec_enabled:
                 connection.execute("DELETE FROM vec_sections WHERE section_id=?", (section_id,))
-            if self._has_table(connection, "section_vectors"):
+            if portable:
                 connection.execute("DELETE FROM section_vectors WHERE section_id=?", (section_id,))
+        if vec0 and not self.vec_enabled and section_ids:
+            # sqlite-vec is not loaded on this connection, so its rows cannot be
+            # deleted now; leaving them silently would keep orphan vectors that
+            # crowd out live sections in a later vector search.
+            self._defer_vector_deletes(connection, section_ids)
         connection.execute("DELETE FROM links WHERE note_id=?", (note_id,))
         connection.execute("DELETE FROM sections WHERE note_id=?", (note_id,))
         connection.execute("DELETE FROM notes WHERE id=?", (note_id,))
@@ -1452,10 +1518,19 @@ class NotesIndex:
             paths = paths[: max(0, max_files)]
         with self._connect() as connection:
             self._load_vec(connection)
+            # A previous run without sqlite-vec could not delete its vec0 rows.
+            self._reap_orphan_vectors(connection)
             # Frontmatter stored by an older split may be wrong (a ``---``
             # inside a block scalar), and section rows hashed by an older
             # formula keep stale hashes and line ranges: every note is re-read
             # once, and its stored rows replaced, before anything trusts them.
+            # Known boundary (documented, not repaired here): a historical,
+            # partially upgraded index whose version keys already read current
+            # while its derived rows (sections_fts, vectors) are still stale
+            # does not heal itself. Nothing compares those rows with the note
+            # row, so a run repairs only what the version keys and the title
+            # check can see; such an index needs a full rebuild (delete the
+            # database and index again).
             reparse = (
                 self._index_version(connection, "frontmatter_split")
                 != FRONTMATTER_SPLIT_VERSION
@@ -1515,12 +1590,12 @@ class NotesIndex:
                 "SELECT id,content_hash FROM notes WHERE path=?", (note.path,)
             ).fetchone()
             if row is not None and row["content_hash"] == note.content_hash:
-                if reparse and not self._refresh_frontmatter(connection, int(row["id"]), note):
-                    self._delete_note(connection, int(row["id"]))
-                else:
+                if not reparse or self._refresh_frontmatter(connection, int(row["id"]), note):
                     self._refresh_section_lines(connection, int(row["id"]), note)
                     counts["unchanged"] += 1
                     continue
+            # A changed note, or one whose stored rows must be rebuilt: delete
+            # the old note once and index it again below.
             if row is not None:
                 self._delete_note(connection, int(row["id"]))
             cursor = connection.execute(
