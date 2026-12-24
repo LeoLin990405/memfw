@@ -13,7 +13,9 @@ What these tests pin:
 * the automatic evidence span of the real heading is no longer cut at the fence;
 * an explicit real sibling bound keeps its exact meaning;
 * ``SECTION_HASH_VERSION`` is ``"2"`` and an index written by the old parser is
-  re-read because of it, while the same version keeps its stale rows.
+  re-read because of it, while the same version keeps its stale rows;
+* an index whose only stale data is the title (FTS rows and vectors) is
+  rebuilt too, and ends up equal to a fresh one.
 """
 
 from __future__ import annotations
@@ -21,13 +23,14 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import sqlite3
+from array import array
 from pathlib import Path
 
 import pytest
 
 from memfw.notes import NotesIndex
 from memfw.notes import index as notes_index
-from memfw.notes.index import parse_markdown
+from memfw.notes.index import HashEmbeddingProvider, parse_markdown
 from memfw.runtime.evidence import EvidenceSpan, locate_note_span
 from memfw.runtime.section_map import NotesIndexSectionMap
 
@@ -208,3 +211,154 @@ def test_the_same_version_keeps_the_stale_rows_so_the_bump_is_what_repairs(tmp_p
 
     rows = section_map.sections("fence.md", sha256=sha)
     assert rows is not None and any(row.heading == "fake" for row in rows)
+
+
+def _dump(db: Path) -> dict[str, list[tuple[object, ...]]]:
+    """What the index stores, keyed by note path and section ordinal (not by id)."""
+
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        connection.row_factory = sqlite3.Row
+        out: dict[str, list[tuple[object, ...]]] = {}
+        out["notes"] = [
+            tuple(row) for row in connection.execute("SELECT path, title FROM notes ORDER BY path")
+        ]
+        out["sections"] = [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT n.path, s.ordinal, s.heading, s.content, s.hash, "
+                "s.start_line, s.end_line FROM sections s JOIN notes n ON n.id = s.note_id "
+                "ORDER BY n.path, s.ordinal"
+            )
+        ]
+        out["fts"] = [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT n.path, s.ordinal, f.heading, f.title FROM sections_fts f "
+                "JOIN sections s ON s.id = f.rowid JOIN notes n ON n.id = s.note_id "
+                "ORDER BY n.path, s.ordinal"
+            )
+        ]
+        out["fts_orphans"] = [
+            (int(row[0]),)
+            for row in connection.execute(
+                "SELECT rowid FROM sections_fts WHERE rowid NOT IN (SELECT id FROM sections)"
+            )
+        ]
+        table = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name IN ('vec_sections', 'section_vectors')"
+        ).fetchone()
+        out["vectors"] = []
+        out["vector_orphans"] = []
+        if table is not None:
+            name = str(table[0])
+            column = "embedding" if name == "vec_sections" else "data"
+            out["vectors"] = [
+                tuple(row)
+                for row in connection.execute(
+                    f"SELECT n.path, s.ordinal, v.{column} FROM {name} v "
+                    "JOIN sections s ON s.id = v.section_id JOIN notes n ON n.id = s.note_id "
+                    "ORDER BY n.path, s.ordinal"
+                )
+            ]
+            out["vector_orphans"] = [
+                (int(row[0]),)
+                for row in connection.execute(
+                    f"SELECT section_id FROM {name} "
+                    "WHERE section_id NOT IN (SELECT id FROM sections)"
+                )
+            ]
+    return out
+
+
+def _write_title_only_stale_index(
+    db: Path, path: str, *, old_title: str, embedder: HashEmbeddingProvider
+) -> None:
+    """Leave the index the way the old parser's title fallback wrote it.
+
+    The file, its ``content_hash`` and every section row stay current: the old
+    parser split this note into the same sections, so only the title-derived
+    data is old -- ``notes.title``, the ``sections_fts.title`` of each section
+    and the vectors, which were embedded from the old title. ``section_hash``
+    is recorded as ``"1"``, so only the version bump makes ``index()`` re-read
+    the note.
+    """
+
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        connection.row_factory = sqlite3.Row
+        note_id = int(
+            connection.execute("SELECT id FROM notes WHERE path = ?", (path,)).fetchone()["id"]
+        )
+        rows = connection.execute(
+            "SELECT id, heading, content FROM sections WHERE note_id = ? ORDER BY ordinal, id",
+            (note_id,),
+        ).fetchall()
+        connection.execute("UPDATE notes SET title = ? WHERE id = ?", (old_title, note_id))
+        table = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name IN ('vec_sections', 'section_vectors')"
+        ).fetchone()
+        for row in rows:
+            section_id = int(row["id"])
+            connection.execute(
+                "UPDATE sections_fts SET title = ? WHERE rowid = ?", (old_title, section_id)
+            )
+            if table is None:
+                continue
+            name = str(table[0])
+            text = (
+                old_title + "\n" + str(row["heading"]) + "\n" + str(row["content"])
+            )[: notes_index.EMBED_MAX_CHARS]
+            blob = array("f", embedder.embed([text], role="document")[0]).tobytes()
+            # Delete and insert, the way the index itself writes vectors.
+            connection.execute(f"DELETE FROM {name} WHERE section_id = ?", (section_id,))
+            if name == "vec_sections":
+                connection.execute(
+                    "INSERT INTO vec_sections(section_id, embedding) VALUES (?, ?)",
+                    (section_id, blob),
+                )
+            else:
+                connection.execute(
+                    "INSERT INTO section_vectors(section_id, dim, data) VALUES (?, ?, ?)",
+                    (section_id, embedder.dimension, blob),
+                )
+        connection.execute(
+            "INSERT OR REPLACE INTO index_versions(key, value) VALUES ('section_hash', '1')"
+        )
+        connection.commit()
+
+
+def test_a_title_only_change_rebuilds_fts_and_vectors_on_upgrade(tmp_path: Path) -> None:
+    """A stale title must not survive in FTS or in the vectors after the upgrade.
+
+    Two notes: the old parser took the first one's title from a fenced line,
+    the second mentions that file name in its body, so a search for it has to
+    return both -- a single-note fixture would hide a stale FTS row behind
+    the substring fallback.
+    """
+
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "UniqueFilename.md").write_text("#\n```python\nsample\n```\n", encoding="utf-8")
+    (root / "other.md").write_text("# Elsewhere\nUniqueFilename\n", encoding="utf-8")
+    embedder = HashEmbeddingProvider(dimension=32)
+    upgraded = tmp_path / "upgraded.sqlite"
+    fresh = tmp_path / "fresh.sqlite"
+    NotesIndex(upgraded, embedder=embedder).index(root)
+    _write_title_only_stale_index(
+        upgraded, "UniqueFilename.md", old_title="```python", embedder=embedder
+    )
+    NotesIndex(fresh, embedder=embedder).index(root)
+    stale = _dump(upgraded)
+    assert ("UniqueFilename.md", "```python") in stale["notes"]
+    assert stale["fts"] != _dump(fresh)["fts"]
+    assert stale["vectors"] != _dump(fresh)["vectors"]
+
+    counts = NotesIndex(upgraded, embedder=embedder).index(root)
+
+    assert counts["updated"] == 1 and counts["unchanged"] == 1
+    after = _dump(upgraded)
+    assert after == _dump(fresh)
+    assert after["fts_orphans"] == [] and after["vector_orphans"] == []
+    hits = NotesIndex(upgraded, embedder=embedder).search("UniqueFilename", mode="fts", limit=10)
+    assert {hit.path for hit in hits} == {"UniqueFilename.md", "other.md"}

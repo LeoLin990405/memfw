@@ -1639,11 +1639,18 @@ class NotesIndex:
     def _refresh_frontmatter(
         self, connection: sqlite3.Connection, note_id: int, note: ParsedNote
     ) -> bool:
-        """Store ``note``'s freshly split frontmatter; ``False`` when its sections changed too.
+        """Store ``note``'s freshly split frontmatter; ``False`` when it must be re-indexed.
 
         With the same sections (the split moved nothing, the usual case) only
         the note row is rewritten and its vectors are kept; otherwise the
         caller re-indexes the note in full.
+
+        A changed title returns ``False`` too. The title is derived data
+        stored a second time in every ``sections_fts`` row and in every section
+        vector, and a parser change that moves only the title leaves the
+        section hashes untouched: rewriting the note row alone would leave the
+        old title in FTS and in the vectors for good, so the caller deletes
+        the note and indexes it again.
         """
 
         stored = [
@@ -1653,6 +1660,9 @@ class NotesIndex:
             )
         ]
         if stored != [section.hash for section in note.sections]:
+            return False
+        row = connection.execute("SELECT title FROM notes WHERE id=?", (note_id,)).fetchone()
+        if row is not None and str(row[0]) != note.title:
             return False
         connection.execute(
             "UPDATE notes SET title=?, frontmatter=?, tags=?, tags_json=? WHERE id=?",
