@@ -248,13 +248,16 @@ class NoAliasLoader(yaml.SafeLoader):
     the exact surface text for offset validation and conflict comparison.
     """
 
-    def compose_node(self, parent: Node | None, index: Any) -> Node | None:
+    def compose_node(self, parent: Node | None, index: Any) -> Node:
         if self.check_event(AliasEvent):
             raise yaml.YAMLError("YAML aliases are not accepted in OKF frontmatter")
         event = self.peek_event()  # type: ignore[no-untyped-call]
         if getattr(event, "anchor", None) is not None:
             raise yaml.YAMLError("YAML anchors are not accepted in OKF frontmatter")
-        return super().compose_node(parent, index)
+        node = super().compose_node(parent, index)
+        # Composer.compose_node never returns None; narrow for both stub generations.
+        assert node is not None
+        return node
 
 
 def _construct_timestamp_str(loader: yaml.SafeLoader, node: yaml.ScalarNode) -> str:
