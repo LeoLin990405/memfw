@@ -45,8 +45,16 @@ __all__ = [
     "strip_collection",
 ]
 
-#: The heading rule of memfw's notes index (``memfw.notes.index.HEADING_RE``).
+#: The heading rule of memfw's notes index (``memfw.notes.index.HEADING_RE``),
+#: mirrored here because this adapter never imports memfw. The fence rule
+#: below is the same mirror of ``memfw.notes.index._opens_fence`` /
+#: ``_closes_fence``; ``tests/test_notes_fence_headings.py`` pins the two
+#: together on every line of every fixture.
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+#: A fence opens on up to three spaces of indent followed by three or more
+#: `` ` `` or ``~``. A backtick fence's info string may not hold a backtick, so
+#: a one-line ``` ```code``` ``` span does not open a block.
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _EXT_RE = re.compile(r"(\.[a-z0-9]+)$", re.IGNORECASE)
 _LAST_EXT_RE = re.compile(r"\.[^.]+$")
 #: Characters percent-encoded in a ``kh:`` reference part (besides
@@ -193,18 +201,58 @@ def parse_note_ref(ref: str) -> tuple[str, str] | None:
     return unquote(path, errors="strict"), unquote(heading, errors="strict")
 
 
+def _opens_fence(line: str) -> tuple[str, int] | None:
+    """The fence character and length ``line`` opens, or ``None``."""
+
+    match = _FENCE_OPEN_RE.match(line)
+    if match is None:
+        return None
+    run, info = match.group(1), match.group(2)
+    if run[0] == "`" and "`" in info:
+        return None
+    return run[0], len(run)
+
+
+def _closes_fence(line: str, char: str, length: int) -> bool:
+    """True when ``line`` closes a ``char`` fence of at least ``length``."""
+
+    text = line.lstrip(" ")
+    if len(line) - len(text) > 3:
+        return False
+    run = len(text) - len(text.lstrip(char))
+    return run >= length and not text[run:].strip()
+
+
 def heading_at(lines: list[str], line: int, *, body_start: int) -> str:
     """The notes-index heading of 1-based ``line``: the last heading at or above it.
 
     Lines before ``body_start`` (0-based index of the first body line, after
     the frontmatter) are never headings. ``""`` when there is none, or when
     ``line`` is out of range.
+
+    A ``#`` line inside a ``` or ~~~ fence is not a heading, exactly as in
+    ``memfw.notes.index``: a reference to it would name a section the index
+    does not have. Fence state is a prefix property, so the scan runs forwards
+    from ``body_start`` and keeps the last real heading; a fence closes only on
+    its own character, at least as long as the opener, with nothing but
+    whitespace after it, and an unclosed fence runs to the end of the note.
     """
 
     if not 1 <= line <= len(lines):
         return ""
-    for index in range(line - 1, body_start - 1, -1):
-        match = HEADING_RE.match(lines[index].rstrip("\r\n"))
+    heading = ""
+    fence: tuple[str, int] | None = None
+    for index in range(max(body_start, 0), line):
+        text = lines[index].rstrip("\n")
+        if fence is not None:
+            if _closes_fence(text, *fence):
+                fence = None
+            continue
+        opened = _opens_fence(text)
+        if opened is not None:
+            fence = opened
+            continue
+        match = HEADING_RE.match(text)
         if match:
-            return match.group(2).strip()
-    return ""
+            heading = match.group(2).strip()
+    return heading

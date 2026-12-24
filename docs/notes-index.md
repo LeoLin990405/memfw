@@ -25,7 +25,11 @@ notes tree. It is separate from the memory vault and never writes the notes.
   character, so it includes the heading line and any leading blank body lines.
   Trailing blank lines before the next heading are not in the range, and a heading
   with no body text has no row. `sections.level` is always `0`: the index keeps no
-  heading depth, and `#` lines inside code fences are read as headings;
+  heading depth, and a `#` line inside a fenced code block is never a heading: a
+  fence opens on up to three spaces of indent followed by three or more backticks
+  or tildes (a backtick fence's info string may not hold a backtick), closes only
+  on the same character, at least as long as the opener and with nothing but
+  whitespace after it, and an unclosed fence runs to the end of the note;
 - a file whose content hash is unchanged keeps its rows; if the ordered section
   hashes still match the stored ones, only `start_line`/`end_line` are updated in
   place (no text, FTS or vector change), so an index written before the end-line
