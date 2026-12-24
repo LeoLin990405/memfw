@@ -3,9 +3,7 @@
 # ``memfw_recall`` without memfw. It depends on memfw-ports and takes the
 # port names through ``_ports.py``, which picks ``memfw_ports`` here and
 # ``memfw.ports`` inside memfw. ``builtin.py`` (the vault resolver and the
-# built-in providers) reaches memfw internals and is not shipped; neither are
-# ``section_map.py`` (reads the notes index) and ``evidence.py`` (types against
-# ``section_map`` and memfw's reranker), which no shipped module imports. The files
+# built-in providers) reaches memfw internals and is not shipped. The files
 # are listed one by one, so a new recall module is left out until it is
 # added here (tests/test_standalone_ports_wheel.py checks the list).
 #

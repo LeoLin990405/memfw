@@ -1,10 +1,12 @@
 """Evidence contracts for the composed retrieval pipeline (design slice S1).
 
-Only data classes and Protocols live here. They sit in core, not in
-``memfw.ports``, so the ``memfw-ports`` pin and ``tests/test_port_versions.py``
-stay untouched. Nothing here does I/O, imports a provider or changes the wire
-shape of ``Candidate`` / ``RecallHit`` / ``SegmentHit``: an ``EvidencePack`` is
-built *after* fusion from an outcome the kernel already produced.
+Only data classes and Protocols live here. They sit in ``memfw.runtime`` (L4),
+not in ``memfw.ports`` or ``memfw.recall``: they type against recall's own types
+and the reranker, and ``memfw.recall`` may import only ``memfw.ports``, so the
+``memfw-ports`` pin and ``tests/test_port_versions.py`` stay untouched. Nothing
+here does I/O, imports a provider or changes the wire shape of ``Candidate`` /
+``RecallHit`` / ``SegmentHit``: an ``EvidencePack`` is built *after* fusion from
+an outcome the kernel already produced.
 
 Spans are 1-based, inclusive, and carry the hash of the source file read when
 the span was located, so a later reader can tell a stale span from a live one.
@@ -18,10 +20,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol
 
 if TYPE_CHECKING:
+    from ..recall.coordinator import RecallHit, SegmentHit
+    from ..recall.kernel import RecallOutcome, SourceScope, TieredOutcome
+    from ..recall.policy import FilterPolicy
     from ..retrieval.rerank import Reranker
-    from .coordinator import RecallHit, SegmentHit
-    from .kernel import RecallOutcome, SourceScope, TieredOutcome
-    from .policy import FilterPolicy
     from .section_map import SectionMapReader
 
 SpanKind = Literal["lines", "pages", "whole"]

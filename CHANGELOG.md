@@ -5431,7 +5431,7 @@ These documentation updates leave runtime defaults and the vault format unchange
 
 ### Added
 
-- **Sibling-bounded note spans** (`src/memfw/recall/section_map.py`, `evidence.py`):
+- **Sibling-bounded note spans** (`src/memfw/runtime/section_map.py`, `evidence.py`):
   `node_span(..., next_sibling_line=)` gives `[line_num, next_sibling_line - 1]`, and
   `locate_note_span` bounds spans by an explicit sibling line or, failing that, the next indexed
   section start or EOF. Limits: the index has no heading levels (`level` is always `0`), so the

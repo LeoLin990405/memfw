@@ -32,14 +32,14 @@ from pathlib import Path
 import pytest
 
 from memfw.notes.index import NotesIndex, ParsedNote, parse_markdown
-from memfw.recall.evidence import (
+from memfw.runtime.evidence import (
     EvidenceAssembler,
     EvidenceItem,
     EvidencePack,
     EvidenceSpan,
     locate_note_span,
 )
-from memfw.recall.section_map import NotesIndexSectionMap, SectionMapReader, SectionRow
+from memfw.runtime.section_map import NotesIndexSectionMap, SectionMapReader, SectionRow
 
 LONG_BODY = "\n".join(f"line {i} of a long section with enough words to chunk" for i in range(220))
 

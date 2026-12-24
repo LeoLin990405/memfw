@@ -36,9 +36,9 @@ notes tree. It is separate from the memory vault and never writes the notes.
   resume from the last committed batch;
 - writes happen only to the derived SQLite database, never to the source tree.
 
-### Using line ranges as evidence (`memfw.recall`)
+### Using line ranges as evidence (`memfw.runtime`)
 
-`recall.section_map.NotesIndexSectionMap` reads these rows read-only and answers only
+`runtime.section_map.NotesIndexSectionMap` reads these rows read-only and answers only
 while the caller's file hash equals the indexed `notes.content_hash` (otherwise `None`,
 which callers report as a degraded locator, not an error). Because the index has no
 heading levels, a span derived from it ends at the *next indexed section start*, not at

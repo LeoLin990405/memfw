@@ -30,7 +30,7 @@ What a row means (``notes/index.py: _chunks``):
   and ``start_line = 0`` for a preamble. ``NotesIndex.index`` rewrites those
   ranges in place on its next run; until then ``node_span(path, 0, ...)`` returns
   ``None`` for a legacy preamble and any range without ``next_sibling_line``
-  may be short. ``recall.evidence.locate_note_span`` always passes the bound.
+  may be short. ``runtime.evidence.locate_note_span`` always passes the bound.
 
 Limits the caller must know:
 

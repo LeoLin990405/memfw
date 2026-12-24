@@ -45,7 +45,7 @@ do not contain `memfw/__init__.py`, so this does not affect them.
 | Distribution | Import name | Contents | Depends on |
 |---|---|---|---|
 | `memfw-ports` (`packages/memfw-ports`) | `memfw_ports` | all of `src/memfw/ports`, `reference` included | nothing |
-| `memfw-recall` (`packages/memfw-recall`) | `memfw_recall` | `src/memfw/recall` without `builtin.py`, `evidence.py`, `section_map.py` | `memfw-ports` (same version) |
+| `memfw-recall` (`packages/memfw-recall`) | `memfw_recall` | `src/memfw/recall` without `builtin.py` | `memfw-ports` (same version) |
 
 - **One copy of the source.** Each wheel maps memfw's own files to a new top-level name with
   hatch `force-include`; nothing is copied into `packages/`. Every import inside
@@ -591,10 +591,10 @@ a usable heading (no line, an over-long heading), where the section may differ f
 
 ### Evidence spans for notes (`node_span`)
 
-`recall.section_map.NotesIndexSectionMap.node_span(path, line_num, *, sha256,
+`runtime.section_map.NotesIndexSectionMap.node_span(path, line_num, *, sha256,
 next_sibling_line=None)` turns a heading line (for example a PageIndex Markdown node's
 `line_num` locator) into an `EvidenceSpan("lines", start, end, sha256)` over the note's
-absolute 1-based lines (frontmatter counted, heading line included). `recall.evidence.
+absolute 1-based lines (frontmatter counted, heading line included). `runtime.evidence.
 locate_note_span(...)` is the entry the assembler uses; it also checks that the text the
 caller holds hashes to `sha256`.
 
