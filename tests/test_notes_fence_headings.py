@@ -22,6 +22,8 @@ What these tests pin:
   between its read and its deletes keep their records and their vectors, whether
   their ids are larger or smaller than the ones it read, and a record whose
   vector is already gone is still removed;
+* a run that still cannot load sqlite-vec resolves no record, so the queue
+  is intact for the next run that can delete the vec0 rows;
 * an index the parent commit already upgraded with the new title is not
   repaired by this branch (the documented boundary of version ``"2"``).
 """
@@ -752,3 +754,75 @@ def test_a_reap_resolves_a_record_whose_vector_is_already_gone(tmp_path: Path) -
 
     assert remaining == []
     assert stored == []
+
+
+def test_a_run_still_without_sqlite_vec_keeps_the_records_for_the_next_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While the extension is still unavailable, the records stay queued.
+
+    ``_reap_orphan_vectors`` runs at the start of every ``index()``. A second
+    run during the same outage cannot delete the vec0 rows either; resolving
+    the records anyway would drop the only note of which rows are orphans, so
+    they would survive every later run and keep taking candidate slots.
+
+    No sqlite-vec is needed here, so the guard is checked wherever this runs.
+    ``vec_sections`` is an ordinary table: the reaper decides by the name
+    in ``sqlite_master`` and ``vec_enabled``, so the same branch runs. A real
+    vec0 table would turn a missing guard into "no such module: vec0" instead
+    of the failed assertion this test is meant to produce. The outage itself
+    is real: ``sqlite_vec`` cannot be imported, so ``_load_vec`` fails the
+    way it does in production.
+    """
+
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "a.md").write_text("# A\nbody\n", encoding="utf-8")
+    db = tmp_path / "still-out.sqlite"
+    orphans = [900, 901]
+
+    monkeypatch.setitem(sys.modules, "sqlite_vec", None)
+    NotesIndex(db).index(root)
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        connection.execute(
+            "CREATE TABLE vec_sections (section_id INTEGER PRIMARY KEY, embedding BLOB)"
+        )
+        connection.executemany(
+            "INSERT INTO vec_sections(section_id, embedding) VALUES (?, ?)",
+            [(section_id, b"\0" * 4) for section_id in orphans],
+        )
+        NotesIndex(db)._defer_vector_deletes(connection, orphans)
+        connection.commit()
+
+    def queued() -> tuple[list[int], list[int]]:
+        with contextlib.closing(sqlite3.connect(db)) as check:
+            pending = [
+                int(row[0])
+                for row in check.execute(
+                    "SELECT section_id FROM vec_orphan_sections ORDER BY section_id"
+                )
+            ]
+            stored = [
+                int(row[0])
+                for row in check.execute("SELECT section_id FROM vec_sections ORDER BY section_id")
+            ]
+        return pending, stored
+
+    # The next run, still in the outage: the real index() path reaps first.
+    still_out = NotesIndex(db)
+    still_out.index(root)
+    assert still_out.vec_enabled is False, "the outage must reach the reaper"
+    assert queued() == (orphans, orphans), "the records must wait for a run with vec0"
+
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        assert still_out._load_vec(connection) is False
+        assert still_out._reap_orphan_vectors(connection) == 0
+    assert queued() == (orphans, orphans)
+
+    # A later run that can delete the rows still finds every record.
+    monkeypatch.undo()
+    back = NotesIndex(db)
+    back.vec_enabled = True  # the plain stand-in needs no extension to delete from
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        assert back._reap_orphan_vectors(connection) == len(orphans)
+    assert queued() == ([], [])
