@@ -15,22 +15,36 @@ What these tests pin:
 * ``SECTION_HASH_VERSION`` is ``"2"`` and an index written by the old parser is
   re-read because of it, while the same version keeps its stale rows;
 * an index whose only stale data is the title (FTS rows and vectors) is
-  rebuilt too, and ends up equal to a fresh one.
+  rebuilt too, and ends up equal to a fresh one;
+* the QMD adapter's ``heading_at`` -- a mirror of the scan, because the adapter
+  cannot import memfw -- agrees with it on every line, so a
+  ``kh:<path>#<heading>`` reference never names a fenced ``#`` line, which the
+  index has no section for.
 """
 
 from __future__ import annotations
 
 import contextlib
 import hashlib
+import random
 import sqlite3
 from array import array
 from pathlib import Path
 
 import pytest
+from memfw_adapter_qmd import NOTES_SPEC, handelize
+from memfw_adapter_qmd.paths import heading_at
+from memfw_adapter_qmd.provider import _Row, note_level
 
 from memfw.notes import NotesIndex
 from memfw.notes import index as notes_index
-from memfw.notes.index import HashEmbeddingProvider, parse_markdown
+from memfw.notes.index import (
+    HEADING_RE,
+    HashEmbeddingProvider,
+    _heading_lines,
+    parse_markdown,
+    split_frontmatter,
+)
 from memfw.runtime.evidence import EvidenceSpan, locate_note_span
 from memfw.runtime.section_map import NotesIndexSectionMap
 
@@ -362,3 +376,137 @@ def test_a_title_only_change_rebuilds_fts_and_vectors_on_upgrade(tmp_path: Path)
     assert after["fts_orphans"] == [] and after["vector_orphans"] == []
     hits = NotesIndex(upgraded, embedder=embedder).search("UniqueFilename", mode="fts", limit=10)
     assert {hit.path for hit in hits} == {"UniqueFilename.md", "other.md"}
+
+
+# --------------------------------------------------------------------------- QMD
+#
+# ``heading_at`` (``memfw_adapter_qmd.paths``) names the section of a QMD hit in a
+# ``kh:<path>#<heading>`` reference. It claimed to follow the heading rule above
+# but matched ``HEADING_RE`` on every line, so a hit in a code fence produced a
+# reference to a section this index does not have. The adapter ships as a wheel
+# installed without memfw and cannot import this module, so it mirrors the fence
+# rule; the tests below pin the mirror against the real scan.
+
+#: The review's end-to-end repro: ``# install`` is a comment inside a fence.
+QMD_FENCED = "# A\n```bash\n# install\nmake\n```\nafter\n"
+
+#: ``(id, note text)``. Every line of every note is compared with the scan above.
+QMD_CASES = (
+    ("fenced", QMD_FENCED),
+    (
+        "four_backticks",
+        "# Outer\n````python\n# fake one\n~~~\n# fake two\n```\n# fake three\n"
+        "```` trailing text\n# fake four\n````\nafter\n## Next\nend\n",
+    ),
+    ("other_character_same_length", "# Outer\n````\n~~~~\n# fake\n````\nafter\n## Next\nend\n"),
+    ("inline_info_with_backtick", "# Outer\n```code```\n# real\nbody\n"),
+    ("four_space_indent", "# Outer\n    ```\n# real\nbody\n"),
+    ("tilde_info_with_backtick", "# Outer\n~~~ `x`\n# fake\n~~~\n## Next\nend\n"),
+    ("unclosed", "# Outer\nbefore\n```\n# fake\n## Next\nend\n"),
+    ("crlf", "# Outer\r\n```\r\n# fake\r\n```\r\nafter\r\n## Next\r\nend\r\n"),
+    ("frontmatter", "---\ntitle: t\n---\n# A\n```\n# install\n```\nafter\n"),
+)
+
+#: What the sweep composes notes from: real and fake headings, every fence rule
+#: (both characters, longer runs, info strings, up to four spaces of indent,
+#: closing lines with trailing text) and plain body text.
+QMD_SWEEP_LINES = (
+    "# A",
+    "## B",
+    "### C",
+    "###### F",
+    "####### seven",
+    "#NoSpace",
+    "#\tTab H",
+    "  # Indented",
+    "# Trailing   ",
+    "```",
+    "````",
+    "`````",
+    "~~~",
+    "~~~~",
+    "```python",
+    "~~~ text",
+    "``` with `tick`",
+    "~~~ `x`",
+    "   ```",
+    "    ```",
+    "````   ",
+    "```   ",
+    "``` trailing",
+    "~~~ x",
+    "text",
+    "",
+    "    indented",
+    "\ttab",
+)
+
+
+def _notes_heading_at_or_above(text: str, line: int) -> str:
+    """The last real heading at or above 1-based ``line``, by the index's own scan."""
+
+    _, body, offset = split_frontmatter(text)
+    last = ""
+    for index, match in _heading_lines(body.splitlines(keepends=True)):
+        if offset + index + 1 <= line:
+            last = match.group(2).strip()
+    return last
+
+
+def test_qmd_heading_at_never_reads_a_fenced_hash_line() -> None:
+    lines = QMD_FENCED.splitlines(keepends=True)
+    # Lines 3-5 are the fence: a hit there belongs to the heading above it.
+    assert [heading_at(lines, line, body_start=0) for line in (3, 4, 5, 6)] == ["A"] * 4
+    assert heading_at(lines, 1, body_start=0) == "A"
+    assert heading_at(lines, 0, body_start=0) == ""  # out of range: unchanged
+    assert heading_at(lines, 99, body_start=0) == ""
+
+
+@pytest.mark.parametrize(
+    "text", [text for _, text in QMD_CASES], ids=[name for name, _ in QMD_CASES]
+)
+def test_qmd_heading_at_agrees_with_the_notes_scan_on_every_line(text: str) -> None:
+    lines = text.splitlines(keepends=True)
+    body_start = split_frontmatter(text)[2]
+    # The adapter's frontmatter split is a mirror too; it must land on the same body.
+    assert note_level(text, "shared")[1] == body_start
+    for line in range(1, len(lines) + 1):
+        assert heading_at(lines, line, body_start=body_start) == _notes_heading_at_or_above(
+            text, line
+        ), f"line {line}"
+
+
+def test_qmd_heading_at_agrees_with_the_notes_scan_on_random_notes() -> None:
+    """The fixed cases each pin one rule; this one pins their combinations."""
+
+    rng = random.Random(20261224)
+    with_a_fenced_heading = 0
+    for _ in range(300):
+        newline = "\r\n" if rng.random() < 0.3 else "\n"
+        text = newline.join(rng.choices(QMD_SWEEP_LINES, k=rng.randint(1, 14))) + newline
+        lines = text.splitlines(keepends=True)
+        matched = sum(1 for line in lines if HEADING_RE.match(line.rstrip("\n")))
+        with_a_fenced_heading += matched > len(_heading_lines(lines))
+        for line in range(1, len(lines) + 1):
+            assert heading_at(lines, line, body_start=0) == _notes_heading_at_or_above(
+                text, line
+            ), (text, line)
+    # Not a vacuous sweep: most notes have a ``#`` line the index does not read.
+    assert with_a_fenced_heading >= 100
+
+
+@pytest.mark.parametrize("line", [3, 4, 5, 6])
+def test_a_qmd_hit_inside_a_fence_references_the_real_heading(tmp_path: Path, line: int) -> None:
+    """End to end through ``QmdNotesProvider._map``: never ``kh:bash.md#install``."""
+
+    (tmp_path / "bash.md").write_text(QMD_FENCED, encoding="utf-8")
+    provider = NOTES_SPEC.factory(
+        {
+            "endpoint": "http://127.0.0.1:1/mcp",  # _map never calls QMD
+            "collection": "kh",
+            "notes_root": str(tmp_path),
+            "legacy_privacy": "shared",
+        }
+    )
+    row = _Row(file="kh/" + handelize("bash.md"), score=1.0, line=line)
+    assert provider._map(row, tenant="") == ("kh:bash.md#A", "path")
