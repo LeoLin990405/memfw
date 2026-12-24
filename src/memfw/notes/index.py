@@ -643,7 +643,7 @@ def parse_markdown(path: Path, root: Path) -> ParsedNote:
     buffer: list[str] = []
     ordinal = 0
 
-    def flush(end_line: int) -> None:
+    def flush() -> None:
         nonlocal ordinal
         content = "".join(buffer)
         for section in _chunks(content, current_heading, ordinal, current_start, first_body_line):
@@ -653,14 +653,14 @@ def parse_markdown(path: Path, root: Path) -> ParsedNote:
     for index, line in enumerate(lines):
         match = HEADING_RE.match(line.rstrip("\n"))
         if match:
-            flush(index)
+            flush()
             buffer = []
             current_heading = match.group(2).strip()
             current_start = offset + index + 1
             first_body_line = current_start + 1
         else:
             buffer.append(line)
-    flush(len(lines))
+    flush()
     links = [target.strip() for target in WIKILINK_RE.findall(body) if target.strip()]
     return ParsedNote(
         path=relative,
