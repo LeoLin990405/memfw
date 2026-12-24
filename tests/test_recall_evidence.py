@@ -12,12 +12,14 @@ checks that on notes with frontmatter, a preamble and CRLF endings: every
 PageIndex node's ``line_num`` equals the ``start_line`` of the ParsedSection
 with that heading, and that file line is the heading line. The bases agree.
 
-What does NOT line up (documented, not fixed here): ``ParsedSection.end_line`` is
-``start_line + piece.count("\\n")`` of the stripped body, which leaves the heading
-line out, so it can be one line short, and each chunk of a long section restarts
-the count at ``start_line``. Headings inside fenced code are sections for the
-notes index but not nodes for PageIndex. ``node_span`` therefore returns the
-index's own range unless the caller gives ``next_sibling_line``.
+What the index's ``end_line`` means (fixed in S3, see the tests at the end): the
+file line of the last character of a chunk, heading line included; every chunk of
+a long section keeps the section's ``start_line`` and the last chunk ends on the
+section's last text line; a preamble starts on its first body line (older indexes
+stored 0 and a one-line-short end, and are rewritten in place by the next
+``NotesIndex.index`` run). Headings inside fenced code are sections for the notes
+index but not nodes for PageIndex. ``node_span`` without ``next_sibling_line``
+returns the index's own range; the assembler path always passes the bound.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ from memfw.recall.evidence import (
     EvidenceItem,
     EvidencePack,
     EvidenceSpan,
+    locate_note_span,
 )
 from memfw.recall.section_map import NotesIndexSectionMap, SectionMapReader, SectionRow
 
@@ -266,3 +269,187 @@ def test_connection_refuses_writes(indexed: tuple[NotesIndexSectionMap, Path, Pa
             connection.execute("CREATE TABLE leak (x)")
     finally:
         connection.close()
+
+
+# --- S3: end_line, chunk drift, sibling bound, preamble -----------------------------
+
+
+def _last_text_line(lines: list[str], start: int, stop: int) -> int:
+    """1-based number of the last non-blank line in ``lines[start-1:stop]``."""
+    return max(i for i in range(start, stop + 1) if lines[i - 1].strip())
+
+
+def test_end_line_includes_the_heading_line(
+    indexed: tuple[NotesIndexSectionMap, Path, Path],
+) -> None:
+    _, root, _ = indexed
+    for relative in ("course/plain.md", "course/front.md", "course/preamble.md"):
+        lines = (root / relative).read_text(encoding="utf-8").splitlines()
+        sections = _parsed(root, relative).sections
+        starts = sorted({s.start_line for s in sections})
+        for section in sections:
+            later = [x for x in starts if x > section.start_line]
+            stop = (later[0] - 1) if later else len(lines)
+            assert section.end_line == _last_text_line(lines, section.start_line, stop), (
+                relative,
+                section.heading,
+            )
+            # The old rule (start + body newlines) was one short for a one-line body.
+            assert section.end_line > section.start_line or not section.heading
+    plain = {s.heading: (s.start_line, s.end_line) for s in _parsed(root, "course/plain.md").sections}
+    assert plain == {"A": (1, 2), "B": (4, 6), "C": (8, 9)}
+
+
+def test_chunked_section_end_lines_do_not_drift(
+    indexed: tuple[NotesIndexSectionMap, Path, Path],
+) -> None:
+    section_map, root, _ = indexed
+    relative = "course/long.md"
+    lines = (root / relative).read_text(encoding="utf-8").splitlines()
+    big = [s for s in _parsed(root, relative).sections if s.heading == "Big"]
+    assert len(big) > 2 and {s.start_line for s in big} == {1}
+    ends = [s.end_line for s in big]
+    assert ends == sorted(ends) and len(set(ends)) == len(ends)  # grows chunk by chunk
+    after = next(i for i, text in enumerate(lines, 1) if text == "## After")
+    assert ends[-1] == after - 1  # the last chunk ends where the section really ends
+    for section in big:  # every chunk's end is a line holding that chunk's last text
+        assert lines[section.end_line - 1].strip() == section.content.splitlines()[-1].strip()
+    sha = section_map.file_sha256(relative)
+    assert section_map.node_span(relative, 1, sha256=sha) == EvidenceSpan(
+        "lines", 1, after - 1, sha
+    )
+
+
+class _SpyMap:
+    """Wraps a real map and records the ``next_sibling_line`` of every call."""
+
+    def __init__(self, inner: NotesIndexSectionMap) -> None:
+        self.inner = inner
+        self.calls: list[tuple[int, int | None]] = []
+
+    def sections(self, path: str, *, sha256: str):  # noqa: ANN201
+        return self.inner.sections(path, sha256=sha256)
+
+    def node_span(self, path, line_num, *, sha256, next_sibling_line=None):  # noqa: ANN001, ANN201
+        self.calls.append((line_num, next_sibling_line))
+        return self.inner.node_span(
+            path, line_num, sha256=sha256, next_sibling_line=next_sibling_line
+        )
+
+
+def test_assembler_span_path_always_passes_next_sibling_line(
+    indexed: tuple[NotesIndexSectionMap, Path, Path],
+) -> None:
+    section_map, root, db = indexed
+    relative = "course/plain.md"
+    text = (root / relative).read_text(encoding="utf-8")
+    sha = section_map.file_sha256(relative)
+    spy = _SpyMap(section_map)
+    # Derived from the rows: ``## B`` (4) runs to the line before ``## C`` (8).
+    assert locate_note_span(spy, relative, 4, sha256=sha, text=text) == EvidenceSpan(
+        "lines", 4, 7, sha
+    )
+    # Caller's own exact bound wins over the index's rows.
+    assert locate_note_span(
+        spy, relative, 1, sha256=sha, text=text, next_sibling_line=3
+    ) == EvidenceSpan("lines", 1, 2, sha)
+    # Last section: no sibling, bounded by the real end of the file (9 lines).
+    assert locate_note_span(spy, relative, 8, sha256=sha, text=text) == EvidenceSpan(
+        "lines", 8, 9, sha
+    )
+    # A bound past the end is clamped to EOF + 1.
+    assert locate_note_span(
+        spy, relative, 8, sha256=sha, text=text, next_sibling_line=500
+    ) == EvidenceSpan("lines", 8, 9, sha)
+    assert spy.calls == [(4, 8), (1, 3), (8, 10), (8, 10)]
+    assert all(bound is not None for _, bound in spy.calls)
+
+    # The index's end_line is NOT trusted: with a stale (old-rule) range stored,
+    # the sibling bound still yields the true span.
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE sections SET end_line = start_line")
+    assert section_map.node_span(relative, 4, sha256=sha) == EvidenceSpan("lines", 4, 4, sha)
+    assert locate_note_span(spy, relative, 4, sha256=sha, text=text) == EvidenceSpan(
+        "lines", 4, 7, sha
+    )
+    # Wrong text (hash mismatch) or unknown path answers None, never a guess.
+    assert locate_note_span(spy, relative, 4, sha256=sha, text=text + "x") is None
+    assert locate_note_span(spy, "course/missing.md", 1, sha256=sha, text=text) is None
+    assert locate_note_span(spy, relative, 4, sha256="0" * 64, text=text) is None
+
+
+def test_preamble_has_a_real_interval(tmp_path: Path) -> None:
+    root = tmp_path / "notes"
+    root.mkdir()
+    files = {
+        "n/front.md": "---\ntitle: T\n---\nintro one\nintro two\n\n# A\nalpha\n",
+        "n/bare.md": "intro only\nsecond\n",
+        "n/crlf.md": "intro\r\n\r\n# A\r\nalpha\r\n",
+    }
+    for relative, text in files.items():
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (root / relative).write_text(text, encoding="utf-8", newline="")
+    db = tmp_path / "idx" / "notes.sqlite"
+    NotesIndex(db).index(root)
+    section_map = NotesIndexSectionMap(db, root)
+
+    def span(relative: str, line: int, **kw):  # noqa: ANN202
+        return section_map.node_span(
+            relative, line, sha256=section_map.file_sha256(relative), **kw
+        )
+
+    sha = section_map.file_sha256
+    # Frontmatter is lines 1-3, so the preamble is lines 4-5, never line 1.
+    assert [(s.heading, s.start_line, s.end_line) for s in _parsed(root, "n/front.md").sections] == [
+        ("", 4, 5),
+        ("A", 7, 8),
+    ]
+    assert span("n/front.md", 0) == EvidenceSpan("lines", 4, 5, sha("n/front.md"))
+    assert span("n/front.md", 4) == span("n/front.md", 0)
+    assert span("n/front.md", 0, next_sibling_line=7) == EvidenceSpan("lines", 4, 6, sha("n/front.md"))
+    assert span("n/crlf.md", 0) == EvidenceSpan("lines", 1, 1, sha("n/crlf.md"))
+    # No heading at all: no sibling, the real EOF bounds it.
+    text = (root / "n/bare.md").read_text(encoding="utf-8")
+    assert span("n/bare.md", 0) == EvidenceSpan("lines", 1, 2, sha("n/bare.md"))
+    assert locate_note_span(
+        section_map, "n/bare.md", 0, sha256=sha("n/bare.md"), text=text
+    ) == EvidenceSpan("lines", 1, 2, sha("n/bare.md"))
+    front = (root / "n/front.md").read_text(encoding="utf-8")
+    assert locate_note_span(
+        section_map, "n/front.md", 0, sha256=sha("n/front.md"), text=front
+    ) == EvidenceSpan("lines", 4, 6, sha("n/front.md"))
+    # A note with headings but no preamble has nothing at 0.
+    assert span("n/crlf.md", 3) is not None
+    plain = tmp_path / "notes" / "n" / "nohead.md"
+    plain.write_text("# H\nx\n", encoding="utf-8")
+    NotesIndex(db).index(root)
+    assert span("n/nohead.md", 0) is None
+
+
+def test_reindex_rewrites_old_rule_ranges_in_place(tmp_path: Path) -> None:
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "a.md").write_text("pre\n# A\nalpha\nbeta\n## B\ngamma\n", encoding="utf-8")
+    db = tmp_path / "idx" / "notes.sqlite"
+    index = NotesIndex(db)
+    index.index(root)
+    with sqlite3.connect(db) as conn:
+        good = conn.execute(
+            "SELECT id, heading, start_line, end_line, hash FROM sections ORDER BY ordinal"
+        ).fetchall()
+        # What an older index stored: preamble at 0, end = start + body newlines.
+        conn.execute("UPDATE sections SET start_line = 0, end_line = 0 WHERE heading = ''")
+        conn.execute("UPDATE sections SET end_line = start_line + 1 WHERE heading = 'A'")
+        conn.execute("UPDATE sections SET end_line = start_line WHERE heading = 'B'")
+    section_map = NotesIndexSectionMap(db, root)
+    sha = section_map.file_sha256("a.md")
+    assert section_map.node_span("a.md", 0, sha256=sha) is None  # legacy preamble: no range
+    counts = index.index(root)
+    assert counts["unchanged"] == 1 and counts["updated"] == 0
+    with sqlite3.connect(db) as conn:
+        now = conn.execute(
+            "SELECT id, heading, start_line, end_line, hash FROM sections ORDER BY ordinal"
+        ).fetchall()
+    assert now == good  # same rows (ids and hashes untouched), ranges back on the new rule
+    assert [(r[1], r[2], r[3]) for r in now] == [("", 1, 1), ("A", 2, 4), ("B", 5, 6)]
+    assert section_map.node_span("a.md", 0, sha256=sha) == EvidenceSpan("lines", 1, 1, sha)

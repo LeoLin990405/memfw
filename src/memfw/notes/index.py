@@ -544,13 +544,41 @@ def _tags(frontmatter: dict[str, Any]) -> list[str]:
     return []
 
 
-def _chunks(content: str, heading: str, ordinal: int, start_line: int) -> list[ParsedSection]:
+#: Every character ``str.splitlines`` treats as a line terminator. Heading lines are
+#: numbered with ``splitlines`` (``parse_markdown``), so section ends are counted with it too.
+_LINE_BREAKS = "\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+def _line_breaks(text: str) -> int:
+    """How many line terminators ``str.splitlines`` finds in ``text``."""
+
+    return sum(1 for segment in text.splitlines(keepends=True) if segment[-1] in _LINE_BREAKS)
+
+
+def _chunks(
+    content: str, heading: str, ordinal: int, start_line: int, first_body_line: int
+) -> list[ParsedSection]:
+    """Split one section's body into indexed chunks.
+
+    Line numbers are the file's absolute, 1-based lines (frontmatter included).
+    ``start_line`` is the section's anchor and is the same for every chunk of the
+    section: the heading line, or the first body line for a preamble.
+    ``first_body_line`` is the line ``content`` begins on. ``end_line`` is the line
+    holding the *last character of this chunk*, so it counts the body's leading
+    blank lines and the heading line itself, and for a section cut into chunks
+    the last chunk ends on the section's last text line instead of every chunk
+    restarting the count at ``start_line``.
+    """
+
     text = content.strip("\n")
     if not text.strip():
         return []
-    pieces: list[str] = []
+    lead_blank_lines = len(content) - len(content.lstrip("\n"))
+    # (start, end) character offsets of each piece inside ``text``. A section that
+    # fits is kept whole, as it always was (only ``\n`` trimmed); chunks are stripped.
+    spans: list[tuple[int, int]] = []
     if len(text) <= MAX_SECTION_CHARS:
-        pieces = [text]
+        spans.append((0, len(text)))
     else:
         offset = 0
         while offset < len(text):
@@ -559,23 +587,27 @@ def _chunks(content: str, heading: str, ordinal: int, start_line: int) -> list[P
                 newline = text.rfind("\n", offset + MAX_SECTION_CHARS // 2, end)
                 if newline > offset:
                     end = newline
-            piece = text[offset:end].strip()
+            raw = text[offset:end]
+            piece = raw.strip()
             if piece:
-                pieces.append(piece)
+                left = offset + len(raw) - len(raw.lstrip())
+                spans.append((left, left + len(piece)))
             if end >= len(text):
                 break
             offset = max(offset + 1, end - SECTION_OVERLAP)
+    base = first_body_line + lead_blank_lines
     return [
         ParsedSection(
             heading=heading,
             level=0,
             ordinal=ordinal + index,
-            content=piece,
+            content=text[left:right],
             start_line=start_line,
-            end_line=start_line + piece.count("\n"),
-            hash=_sha256(heading + "\n" + piece),
+            # The line of the last non-blank character of the piece.
+            end_line=base + _line_breaks(text[: left + len(text[left:right].rstrip()) - 1]),
+            hash=_sha256(heading + "\n" + text[left:right]),
         )
-        for index, piece in enumerate(pieces)
+        for index, (left, right) in enumerate(spans)
     ]
 
 
@@ -596,14 +628,17 @@ def parse_markdown(path: Path, root: Path) -> ParsedNote:
     lines = body.splitlines(keepends=True)
     sections: list[ParsedSection] = []
     current_heading = ""
-    current_start = 0
+    # Text before the first heading (the preamble) is anchored on the first body
+    # line, so it has a real line like every other section (older indexes stored 0).
+    current_start = offset + 1
+    first_body_line = offset + 1
     buffer: list[str] = []
     ordinal = 0
 
     def flush(end_line: int) -> None:
         nonlocal ordinal
         content = "".join(buffer)
-        for section in _chunks(content, current_heading, ordinal, current_start):
+        for section in _chunks(content, current_heading, ordinal, current_start, first_body_line):
             sections.append(section)
             ordinal += 1
 
@@ -614,6 +649,7 @@ def parse_markdown(path: Path, root: Path) -> ParsedNote:
             buffer = []
             current_heading = match.group(2).strip()
             current_start = offset + index + 1
+            first_body_line = current_start + 1
         else:
             buffer.append(line)
     flush(len(lines))
@@ -1401,6 +1437,7 @@ class NotesIndex:
                 if reparse and not self._refresh_frontmatter(connection, int(row["id"]), note):
                     self._delete_note(connection, int(row["id"]))
                 else:
+                    self._refresh_section_lines(connection, int(row["id"]), note)
                     counts["unchanged"] += 1
                     continue
             if row is not None:
@@ -1537,6 +1574,33 @@ class NotesIndex:
             ),
         )
         return True
+
+    def _refresh_section_lines(
+        self, connection: sqlite3.Connection, note_id: int, note: ParsedNote
+    ) -> None:
+        """Bring the stored line ranges of an unchanged note to the current rule.
+
+        Rows written before ``end_line`` counted the heading line (and before a
+        preamble had a real start line) keep their old ranges as long as the file
+        does not change. The section ``hash`` covers heading and text only, so when
+        the stored hashes equal the parsed ones the same rows are updated in place:
+        no text, FTS row or vector is touched, and a note already on the current
+        rule costs one SELECT.
+        """
+
+        stored = connection.execute(
+            "SELECT id, hash, start_line, end_line FROM sections "
+            "WHERE note_id=? ORDER BY ordinal, id",
+            (note_id,),
+        ).fetchall()
+        if [str(row[1]) for row in stored] != [section.hash for section in note.sections]:
+            return
+        for row, section in zip(stored, note.sections, strict=True):
+            if (int(row[2]), int(row[3])) != (section.start_line, section.end_line):
+                connection.execute(
+                    "UPDATE sections SET start_line=?, end_line=? WHERE id=?",
+                    (section.start_line, section.end_line, int(row[0])),
+                )
 
     def _withhold_vectors(self, connection: sqlite3.Connection) -> int:
         """Drop stored vectors of notes ``embed_filter`` refuses; how many notes it refuses.

@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import sys
 import tomllib
 from collections.abc import Mapping
@@ -21,6 +22,7 @@ from typing import Any
 import pytest
 
 from memfw.ports import (
+    ALLOWED_EXTRA_KEYS,
     AdapterRegistry,
     AdaptersConfig,
     BackendBudgetExhausted,
@@ -689,8 +691,19 @@ def test_titles_mode_passes_the_contract_kit(tmp_path: Path) -> None:
     assert f"att:{ATT}#page=3" in refs
     assert seen["nothing matches here"] == []
     for candidate in seen["sensor drift"]:
-        assert set(candidate.extra) <= {"kind", "page", "why"}
+        # The kernel's own allowlist is the authority (``locator`` is on it since
+        # ports 0.3); this adapter uses a narrower subset and never a body key.
+        assert set(candidate.extra) <= ALLOWED_EXTRA_KEYS
+        assert set(candidate.extra) <= {"kind", "page", "locator", "why"}
+        if candidate.ref.startswith("att:"):
+            # PDF candidates carry a page, never a Markdown line locator.
+            assert "page" in candidate.extra and "locator" not in candidate.extra
+        else:
+            # Markdown candidates carry ``n<node>@L<line>`` and no page.
+            assert re.fullmatch(r"n\w+@L[1-9]\d*", str(candidate.extra["locator"]))
+            assert "page" not in candidate.extra
         assert "BODY" not in candidate.ref
+        assert "BODY" not in json.dumps(candidate.extra)
 
 
 def test_reasoning_mode_follows_the_recorded_reply(tmp_path: Path) -> None:

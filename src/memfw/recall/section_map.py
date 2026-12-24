@@ -12,14 +12,25 @@ Line numbers are the file's absolute 1-based lines, frontmatter included
 ``start_line`` is the heading line itself, which is the ``line_num`` a
 PageIndex markdown node records (``tree.py: markdown_structure``).
 
-Known index quirks, kept visible instead of hidden (see the S1 report):
+What a row means (``notes/index.py: _chunks``):
 
-* ``end_line`` is ``start_line + piece.count("\\n")`` of the *stripped body*,
-  which excludes the heading line, so it can sit one line short of the last body
-  line, and for a section split into several chunks every chunk restarts the
-  count at ``start_line``. ``node_span`` without ``next_sibling_line`` returns the
-  index's own range; pass ``next_sibling_line`` for an exact upper bound.
-* A heading with no body text has no row at all.
+* ``start_line`` is the section's anchor and the same for every chunk of one
+  section: the heading line, or, for the text before the first heading (the
+  preamble, ``heading == ""``), its first body line.
+* ``end_line`` is the file line holding the last character of that chunk. It
+  includes the heading line and the body's leading blank lines, and the last
+  chunk of a section ends on the section's last text line, so
+  ``max(end_line)`` over the rows sharing a ``start_line`` is the section's end.
+  Trailing blank lines before the next heading are not part of the range.
+* A heading with no body text has no row at all, and a range ends at its last
+  text line, so the ranges of its neighbours do not cover it; the heading-to-
+  heading extent of a node is what ``next_sibling_line`` gives.
+* Indexes written before this rule stored ``end_line = start_line + body
+  newlines`` (one line short, and restarting at ``start_line`` in every chunk)
+  and ``start_line = 0`` for a preamble. ``NotesIndex.index`` rewrites those
+  ranges in place on its next run; until then ``node_span(path, 0, ...)`` returns
+  ``None`` for a legacy preamble and any range without ``next_sibling_line``
+  may be short. ``recall.evidence.locate_note_span`` always passes the bound.
 """
 
 from __future__ import annotations
@@ -116,8 +127,16 @@ class NotesIndexSectionMap:
         next_sibling_line: int | None = None,
     ) -> EvidenceSpan | None:
         rows = self.sections(path, sha256=sha256)
-        if rows is None or line_num < 1:
+        if rows is None or line_num < 0:
             return None
+        if line_num == 0:
+            # ``0`` names the preamble: the unnamed section before the first
+            # heading. An index that still stores ``start_line = 0`` for it has
+            # no real range yet (re-run ``memfw notes index``).
+            preamble = [row for row in rows if not row.heading]
+            if not preamble or min(row.start_line for row in preamble) < 1:
+                return None
+            line_num = min(row.start_line for row in preamble)
         if next_sibling_line is not None:
             # The caller's sibling bound is exact, and a bodiless heading has no
             # row, so the bound alone defines the span.
