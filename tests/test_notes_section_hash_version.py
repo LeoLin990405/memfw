@@ -222,3 +222,53 @@ def test_an_interrupted_run_leaves_the_version_unset_and_the_rest_rebuilt(
         assert [str(row["hash"]) for row in _section_rows(db, f"n{number}.md")] == [
             section.hash for section in parsed.sections
         ]
+
+
+def test_an_index_on_the_current_formula_rereads_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The half of the zero-update guard the counts cannot show.
+
+    With both version keys current ``reparse`` is false, so an unchanged note
+    takes the early return: no stored-hash ``SELECT`` and no ``UPDATE notes``.
+    ``updated`` / ``unchanged`` and the stored rows read the same either way, so
+    the re-read itself is counted here; without that, a mutant that always
+    reparses survives every other test in this file.
+    """
+
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "a.md").write_text(NOTE, encoding="utf-8")
+    db = tmp_path / "n.sqlite"
+    NotesIndex(db).index(root)
+    before = _section_rows(db, "a.md")
+    real = NotesIndex._refresh_frontmatter
+    calls = {"n": 0}
+
+    def counting(self: NotesIndex, *args: Any) -> bool:
+        calls["n"] += 1
+        return real(self, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(NotesIndex, "_refresh_frontmatter", counting)
+        counts = NotesIndex(db).index(root)
+
+    assert counts["updated"] == 0
+    assert counts["unchanged"] == 1
+    assert calls["n"] == 0
+    assert _section_rows(db, "a.md") == before
+    assert _version(db, "section_hash") == notes_index.SECTION_HASH_VERSION
+
+    # The counter is not vacuous: drop the key and the same run does re-read.
+    with contextlib.closing(_connect(db)) as connection:
+        connection.execute("DELETE FROM index_versions WHERE key = 'section_hash'")
+        connection.commit()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(NotesIndex, "_refresh_frontmatter", counting)
+        again = NotesIndex(db).index(root)
+
+    assert again["updated"] == 0
+    assert again["unchanged"] == 1
+    assert calls["n"] == 1
+    assert _version(db, "section_hash") == notes_index.SECTION_HASH_VERSION
