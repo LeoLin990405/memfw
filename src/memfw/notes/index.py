@@ -74,6 +74,12 @@ EmbedFilter = Callable[[str, Mapping[str, Any]], bool]
 #: Version of the frontmatter split the stored frontmatter came from
 #: (``index_versions``); an index from another version is re-read once.
 FRONTMATTER_SPLIT_VERSION = "2"
+#: Version of the section hash formula (``_chunks``); an index whose stored
+#: ``sections.hash`` rows come from another formula is rebuilt once, because
+#: nothing else notices a formula change: an unchanged note would keep its old
+#: hashes and line ranges forever. Bump this whenever ``_chunks`` changes how
+#: a section's ``hash`` is computed.
+SECTION_HASH_VERSION = "1"
 #: ``errors`` code when a search's query was not embedded (an off-host embedder
 #: without the opt-in): the semantic side did not run.
 SEMANTIC_QUERY_WITHHELD = "semantic_query_withheld"
@@ -1385,9 +1391,14 @@ class NotesIndex:
         with self._connect() as connection:
             self._load_vec(connection)
             # Frontmatter stored by an older split may be wrong (a ``---``
-            # inside a block scalar): every note is re-read once, and its
-            # stored frontmatter replaced, before anything trusts it.
-            reparse = self._split_version(connection) != FRONTMATTER_SPLIT_VERSION
+            # inside a block scalar), and section rows hashed by an older
+            # formula keep stale hashes and line ranges: every note is re-read
+            # once, and its stored rows replaced, before anything trusts them.
+            reparse = (
+                self._index_version(connection, "frontmatter_split")
+                != FRONTMATTER_SPLIT_VERSION
+                or self._index_version(connection, "section_hash") != SECTION_HASH_VERSION
+            )
             # Until every note has been re-read, only a note re-read in this run
             # may be embedded (the stored frontmatter of the others is stale):
             # this covers the backfill and the withholding below as well.
@@ -1522,8 +1533,16 @@ class NotesIndex:
                     self._delete_note(connection, int(row["id"]))
                     counts["deleted"] += 1
         connection.commit()
-        if reparse and max_files is None:
-            self._set_split_version(connection)
+        if max_files is None:
+            # Only a complete run that got this far records the versions: a
+            # partial or interrupted run has not re-read every note, and a key
+            # written early would make the next run treat the notes still
+            # stale as current, for good.
+            if reparse:
+                self._set_index_version(
+                    connection, "frontmatter_split", FRONTMATTER_SPLIT_VERSION
+                )
+            self._set_index_version(connection, "section_hash", SECTION_HASH_VERSION)
         if self.embed_filter is not None and self.embedder is not None:
             counts["embedding_withheld"] = self._withhold_vectors(connection)
         if not (reparse and max_files is not None):
@@ -1533,23 +1552,25 @@ class NotesIndex:
         connection.commit()
         return counts
 
-    def _split_version(self, connection: sqlite3.Connection) -> str:
-        """The frontmatter split the stored frontmatter came from (``""``: before versions)."""
+    def _index_version(self, connection: sqlite3.Connection, key: str) -> str:
+        """The version stored under ``key`` (``""``: no table or no such key yet)."""
 
         if not self._has_table(connection, "index_versions"):
             return ""
         row = connection.execute(
-            "SELECT value FROM index_versions WHERE key='frontmatter_split'"
+            "SELECT value FROM index_versions WHERE key=?", (key,)
         ).fetchone()
         return str(row[0]) if row is not None else ""
 
-    def _set_split_version(self, connection: sqlite3.Connection) -> None:
+    def _set_index_version(
+        self, connection: sqlite3.Connection, key: str, value: str
+    ) -> None:
         connection.execute(
             "CREATE TABLE IF NOT EXISTS index_versions (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
         )
         connection.execute(
-            "INSERT OR REPLACE INTO index_versions(key,value) VALUES ('frontmatter_split',?)",
-            (FRONTMATTER_SPLIT_VERSION,),
+            "INSERT OR REPLACE INTO index_versions(key,value) VALUES (?,?)",
+            (key, value),
         )
         connection.commit()
 

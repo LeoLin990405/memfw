@@ -5428,6 +5428,18 @@ These documentation updates leave runtime defaults and the vault format unchange
   instead of `0`. An unchanged file whose ordered section hashes still match is updated in place
   on the next `memfw notes index`; nothing else about the index changes. Trailing blank lines
   before the next heading are not in the range.
+- **Notes index section hash version** (`src/memfw/notes/index.py`): `index_versions` now
+  records the section hash formula next to the frontmatter split (`section_hash` →
+  `SECTION_HASH_VERSION`, `"1"`). Nothing else notices a change to the `_chunks` hash: an
+  unchanged note keeps its `content_hash`, takes the early return, and keeps the hashes and line
+  ranges the old formula wrote, so a section span reads `None` or the wrong lines for good. The
+  first complete `memfw notes index` after upgrading re-reads every note once through the
+  existing reparse path: notes whose stored hashes already match the current formula are updated
+  in place (same section ids, vectors kept), the others are re-indexed in full (new note and
+  section ids, re-embedded when an embedder is configured). The key is written only when a
+  complete run finishes, so a partial or interrupted run leaves the notes it did not reach to be
+  rebuilt next time. **Changing how `_chunks` computes a section `hash` requires bumping
+  `SECTION_HASH_VERSION`**; without the bump an existing index keeps the old rows.
 
 ### Added
 
