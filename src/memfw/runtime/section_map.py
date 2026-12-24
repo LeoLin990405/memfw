@@ -39,10 +39,11 @@ Limits the caller must know:
   derived from the rows is therefore "the smallest later ``start_line``", not
   "the next true sibling". A child heading *with* body text ends its parent's
   automatic range early; a heading *without* body text has no row and is
-  stepped over (its lines fall inside the previous range). Fenced ``# lines``
-  are also read as headings by the index, unlike PageIndex's tree parser. Pass
-  the tree's real next-sibling ``line_num`` as ``next_sibling_line`` when the
-  true sibling extent matters.
+  stepped over (its lines fall inside the previous range). A ``#`` line inside
+  a fence is body text for the index as well, but the two parsers still differ
+  on complex fences (one that never closes, or that closes only on its own
+  character and length). Pass the tree's real next-sibling ``line_num`` as
+  ``next_sibling_line`` when the true sibling extent matters.
 * **Explicit bounds are trusted, not verified.** With ``next_sibling_line`` the
   only checks are ``next_sibling_line > line_num`` (and, for ``0``, that a
   preamble row exists). ``line_num`` is not checked against any row or heading,

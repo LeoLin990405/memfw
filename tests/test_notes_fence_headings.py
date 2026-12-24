@@ -15,7 +15,11 @@ What these tests pin:
 * ``SECTION_HASH_VERSION`` is ``"2"`` and an index written by the old parser is
   re-read because of it, while the same version keeps its stale rows;
 * an index whose only stale data is the title (FTS rows and vectors) is
-  rebuilt too, and ends up equal to a fresh one.
+  rebuilt too, and ends up equal to a fresh one;
+* a rebuild during a sqlite-vec outage records the vec0 rows it cannot
+  delete, and the next run that can load the extension reaps them;
+* an index the parent commit already upgraded with the new title is not
+  repaired by this branch (the documented boundary of version ``"2"``).
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import sqlite3
+import sys
 from array import array
 from pathlib import Path
 
@@ -213,11 +218,31 @@ def test_the_same_version_keeps_the_stale_rows_so_the_bump_is_what_repairs(tmp_p
     assert rows is not None and any(row.heading == "fake" for row in rows)
 
 
+def _connect(db: Path) -> sqlite3.Connection:
+    """A connection that can touch ``vec_sections``, the way the index opens one.
+
+    SQLite registers an extension per connection: a ``vec0`` table written by
+    ``NotesIndex`` is unusable from a connection that never loaded sqlite-vec,
+    so every helper that reads or rewrites vectors loads it the way production
+    does. A ``vec_sections`` table on a connection that failed to load it is a
+    broken fixture, not something to skip.
+    """
+
+    connection = sqlite3.connect(db)
+    connection.row_factory = sqlite3.Row
+    loaded = NotesIndex(db)._load_vec(connection)
+    if not loaded and connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_sections'"
+    ).fetchone():
+        connection.close()
+        pytest.fail("vec_sections exists but sqlite-vec could not be loaded here")
+    return connection
+
+
 def _dump(db: Path) -> dict[str, list[tuple[object, ...]]]:
     """What the index stores, keyed by note path and section ordinal (not by id)."""
 
-    with contextlib.closing(sqlite3.connect(db)) as connection:
-        connection.row_factory = sqlite3.Row
+    with contextlib.closing(_connect(db)) as connection:
         out: dict[str, list[tuple[object, ...]]] = {}
         out["notes"] = [
             tuple(row) for row in connection.execute("SELECT path, title FROM notes ORDER BY path")
@@ -284,8 +309,7 @@ def _write_title_only_stale_index(
     the note.
     """
 
-    with contextlib.closing(sqlite3.connect(db)) as connection:
-        connection.row_factory = sqlite3.Row
+    with contextlib.closing(_connect(db)) as connection:
         note_id = int(
             connection.execute("SELECT id FROM notes WHERE path = ?", (path,)).fetchone()["id"]
         )
@@ -362,3 +386,111 @@ def test_a_title_only_change_rebuilds_fts_and_vectors_on_upgrade(tmp_path: Path)
     assert after["fts_orphans"] == [] and after["vector_orphans"] == []
     hits = NotesIndex(upgraded, embedder=embedder).search("UniqueFilename", mode="fts", limit=10)
     assert {hit.path for hit in hits} == {"UniqueFilename.md", "other.md"}
+
+def test_a_rebuild_without_sqlite_vec_leaves_no_orphan_vectors_once_it_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rebuild that cannot load sqlite-vec must not leave orphan vectors behind.
+
+    ``vec_sections`` can only be touched by a connection that loaded the
+    extension. A rebuild during an outage deletes the ``sections`` rows while
+    their vec0 rows survive, and nothing else ever removes them: once the
+    extension is back they still take candidate slots away from live sections.
+    The ids the outage could not delete are recorded and reaped by the next
+    run that can load the extension.
+    """
+
+    pytest.importorskip("sqlite_vec")
+
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "UniqueFilename.md").write_text("#\n```python\nsample\n```\n", encoding="utf-8")
+    (root / "other.md").write_text("# Elsewhere\nUniqueFilename\n", encoding="utf-8")
+    embedder = HashEmbeddingProvider(dimension=32)
+    db = tmp_path / "outage.sqlite"
+    fresh = tmp_path / "fresh.sqlite"
+    NotesIndex(db, embedder=embedder).index(root)
+    _write_title_only_stale_index(
+        db, "UniqueFilename.md", old_title="```python", embedder=embedder
+    )
+    NotesIndex(fresh, embedder=embedder).index(root)
+
+    with contextlib.closing(_connect(db)) as connection:
+        row = connection.execute(
+            "SELECT s.heading, s.content FROM sections s JOIN notes n ON n.id = s.note_id "
+            "WHERE n.path = ? ORDER BY s.ordinal, s.id LIMIT 1",
+            ("UniqueFilename.md",),
+        ).fetchone()
+    assert row is not None
+    # The text the stale vector was embedded from: it stays the nearest
+    # neighbour of itself, so it wins the single candidate slot below.
+    stale_text = ("```python\n" + str(row["heading"]) + "\n" + str(row["content"]))[
+        : notes_index.EMBED_MAX_CHARS
+    ]
+
+    # The outage: sqlite-vec cannot be imported and no embedder is configured,
+    # so this run writes no vector at all while it rebuilds the note.
+    monkeypatch.setitem(sys.modules, "sqlite_vec", None)
+    NotesIndex(db).index(root)
+    monkeypatch.undo()
+
+    assert _dump(db)["vector_orphans"], "the outage must leave the stale vec0 rows"
+    with contextlib.closing(_connect(db)) as connection:
+        pending = [
+            int(row[0]) for row in connection.execute("SELECT section_id FROM vec_orphan_sections")
+        ]
+    assert pending, "the outage run must record what it could not delete"
+
+    NotesIndex(db, embedder=embedder).index(root)
+
+    after = _dump(db)
+    assert after == _dump(fresh)
+    assert after["vector_orphans"] == [] and after["fts_orphans"] == []
+    with contextlib.closing(_connect(db)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM vec_orphan_sections").fetchone()[0] == 0
+    hits = NotesIndex(db, embedder=embedder).search(
+        stale_text, mode="vector", limit=1, candidates=1
+    )
+    assert hits, "an orphan vector must not take the only candidate slot"
+
+
+def test_an_index_already_upgraded_with_the_new_title_is_not_repaired(tmp_path: Path) -> None:
+    """The documented boundary of ``SECTION_HASH_VERSION = "2"``, not a promise.
+
+    The parent commit wrote the new ``notes.title`` while ``sections_fts`` and
+    the vectors kept the old one. This branch re-reads a note only when the
+    stored version differs or ``notes.title`` disagrees with the parsed title,
+    so such an index looks current and keeps its stale derived rows: it needs
+    a one-time rebuild (delete the database and index again). No released
+    version contains that parent commit.
+    """
+
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "UniqueFilename.md").write_text("#\n```python\nsample\n```\n", encoding="utf-8")
+    embedder = HashEmbeddingProvider(dimension=32)
+    db = tmp_path / "already.sqlite"
+    fresh = tmp_path / "fresh.sqlite"
+    NotesIndex(db, embedder=embedder).index(root)
+    NotesIndex(fresh, embedder=embedder).index(root)
+    with contextlib.closing(_connect(db)) as connection:
+        note_id = int(
+            connection.execute(
+                "SELECT id FROM notes WHERE path = ?", ("UniqueFilename.md",)
+            ).fetchone()["id"]
+        )
+        for row in connection.execute(
+            "SELECT id FROM sections WHERE note_id = ? ORDER BY ordinal, id", (note_id,)
+        ).fetchall():
+            connection.execute(
+                "UPDATE sections_fts SET title = ? WHERE rowid = ?",
+                ("```python", int(row["id"])),
+            )
+        connection.commit()
+
+    before = _dump(db)["fts"]
+    counts = NotesIndex(db, embedder=embedder).index(root)
+
+    assert counts["updated"] == 0 and counts["unchanged"] == 1
+    assert _dump(db)["fts"] == before
+    assert _dump(db)["fts"] != _dump(fresh)["fts"]
