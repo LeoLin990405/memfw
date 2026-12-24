@@ -45,7 +45,7 @@ do not contain `memfw/__init__.py`, so this does not affect them.
 | Distribution | Import name | Contents | Depends on |
 |---|---|---|---|
 | `memfw-ports` (`packages/memfw-ports`) | `memfw_ports` | all of `src/memfw/ports`, `reference` included | nothing |
-| `memfw-recall` (`packages/memfw-recall`) | `memfw_recall` | `src/memfw/recall` without `builtin.py` | `memfw-ports` (same version) |
+| `memfw-recall` (`packages/memfw-recall`) | `memfw_recall` | `src/memfw/recall` without `builtin.py`, `evidence.py`, `section_map.py` | `memfw-ports` (same version) |
 
 - **One copy of the source.** Each wheel maps memfw's own files to a new top-level name with
   hatch `force-include`; nothing is copied into `packages/`. Every import inside

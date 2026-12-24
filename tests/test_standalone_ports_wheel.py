@@ -28,8 +28,11 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "memfw"
 PACKAGES = ROOT / "packages"
 SMOKE = ROOT / "tests" / "standalone" / "wheel_smoke.py"
-#: memfw-internal: reaches the vault, repository and retrievers.
-RECALL_EXCLUDED = {"builtin.py"}
+#: memfw-internal, not shipped in the recall wheel: ``builtin.py`` reaches the
+#: vault, repository and retrievers; ``section_map.py`` reads the notes index
+#: (``..notes.index``); ``evidence.py`` types against ``..retrieval.rerank`` and
+#: ``section_map``. No shipped recall module imports the last two.
+RECALL_EXCLUDED = {"builtin.py", "evidence.py", "section_map.py"}
 
 
 def _force_include(package: str) -> dict[str, str]:
