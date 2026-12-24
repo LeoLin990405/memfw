@@ -107,7 +107,7 @@ memfw-pageindex list --index-dir DIR
 ranking all nodes at once: it keeps the best `walk_beam` nodes per level (default `3`) and
 descends into their children up to `walk_max_depth` levels (default `6`). `walk_scorer` is
 `titles` (default; no model, shared query terms) or `model` (needs a `backend` serving the
-`pageindex_tree_search` walk task, with the same `cloud` / `local-private` / budget gates as
+`pageindex_tree_walk` task, with the same `cloud` / `local-private` / budget gates as
 `reasoning`). By default only trees produced by `memfw-adapter-pageindex` are accepted
 (`accept_producers`), so externally built PDF trees must be allowed explicitly. Markdown
 candidates now carry a line locator (the node's heading `line_num`) next to the reference.
@@ -122,7 +122,8 @@ Gates, all fail closed:
 - a backend whose `local` is not `True` needs `cloud: true`; otherwise the
   provider is unavailable (`cloud_not_allowed`);
 - a `local-private` tree is never put in a request to a non-local backend;
-- a backend that lists `tasks` without `pageindex_tree_search` is unavailable
+- a backend that lists `tasks` without the mode's task (`pageindex_tree_search` for
+  `reasoning`, `pageindex_tree_walk` for `walk` with `walk_scorer: model`) is unavailable
   (`backend_task_unsupported`). The DeepSeek adapter (0.1.0) only answers the
   conversation tag tasks, so it cannot serve this adapter yet;
 - per-run budget: estimated prompt plus `max_output_tokens` must fit
