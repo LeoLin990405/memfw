@@ -59,6 +59,15 @@ PDF_TREE = json.loads((FIXTURES / "pdf_tree_v0.7.0.json").read_text(encoding="ut
 REPLY = (FIXTURES / "tree_search_reply.json").read_text(encoding="utf-8")
 SHA = "ab" * 32
 ATT = "att-01a1e931-1818-772b-8713-76e6bea4a716"
+#: The id half of a Markdown locator ``n<node_id>@L<line>``
+#: (``provider._locator``) is the adapter's node-id rule
+#: ``[A-Za-z0-9_.-]{1,32}`` (``tree._NODE_ID``). ``\w`` alone neither covers
+#: ``.``/``-`` nor bounds the length: it refuses ids the loader keeps and
+#: accepts ids the loader refuses.
+NODE_ID_PATTERN = r"[A-Za-z0-9_.-]{1,32}"
+#: ``_locator`` drops a value longer than 64 characters, so one that reaches a
+#: candidate is short.
+LOCATOR_RE = re.compile(rf"n{NODE_ID_PATTERN}@L[1-9]\d*")
 NOTE = """---
 title: Field notes
 privacy: shared
@@ -626,6 +635,34 @@ def test_load_applies_the_import_rules(mutate: Any, code: str) -> None:
     assert raised.value.code == code
 
 
+def _hand_written_markdown_tree(*node_ids: str) -> dict[str, Any]:
+    """A stored Markdown tree written by hand: no builder, no importer.
+
+    Only the node ids vary; every other key is what ``validate_tree`` requires
+    of a stored tree.
+    """
+
+    return {
+        "schema": "memfw-pageindex-tree/1",
+        "source": "kh:notes/hand written.md",
+        "media": "markdown",
+        "tenant": "",
+        "privacy": "shared",
+        "source_sha256": SHA,
+        "producer": {"tool": "memfw-adapter-pageindex", "version": "0.1.2"},
+        "built_at": "2026-01-01T00:00:00+00:00",
+        "structure": [
+            {
+                "title": f"Section {number} with id {node_id}",
+                "node_id": node_id,
+                "line_num": number,
+                "nodes": [],
+            }
+            for number, node_id in enumerate(node_ids, 1)
+        ],
+    }
+
+
 def test_load_checks_markdown_line_numbers(tmp_path: Path) -> None:
     from memfw_adapter_pageindex.tree import validate_tree
 
@@ -673,6 +710,37 @@ def test_refs_are_valid_path_refs_and_encode_unsafe_characters() -> None:
     assert parse_source("kh:notes/a.pdf").media == "pdf"
 
 
+def test_locator_follows_the_node_id_rule_on_a_hand_written_tree(tmp_path: Path) -> None:
+    """A locator's id half is the adapter's node-id rule, not ``\\w``.
+
+    A hand-written tree (no builder) shows both halves of the rule: ids holding
+    a dot or a hyphen are legal and reach a candidate's ``locator``, while an id
+    longer than 32 characters is refused by the loader, so no locator can
+    carry one.
+    """
+
+    from memfw_adapter_pageindex.tree import validate_tree
+
+    tree = _hand_written_markdown_tree("a.b", "s-1")
+    assert validate_tree(tree) == tree
+    index = tmp_path / "index"
+    write_tree(index, tree)
+    provider = _provider(index, mode="titles")
+    seen = check_recall_provider(provider, queries=["section"], limit=5, vault=index)
+    locators = [str(candidate.extra["locator"]) for candidate in seen["section"]]
+    assert locators == ["na.b@L1", "ns-1@L2"]
+    for locator in locators:
+        assert LOCATOR_RE.fullmatch(locator) and len(locator) <= 64
+
+    # 32 characters is the longest id the loader keeps; 33 is refused.
+    assert validate_tree(_hand_written_markdown_tree("x" * 32))
+    with pytest.raises(TreeError) as raised:
+        validate_tree(_hand_written_markdown_tree("x" * 33))
+    assert raised.value.code == "bad_node_id"
+    assert LOCATOR_RE.fullmatch("n" + "x" * 32 + "@L1")
+    assert LOCATOR_RE.fullmatch("n" + "x" * 33 + "@L1") is None
+
+
 # -- search -------------------------------------------------------------------------
 
 
@@ -701,6 +769,9 @@ def test_titles_mode_passes_the_contract_kit(tmp_path: Path) -> None:
         else:
             # Markdown candidates carry ``n<node>@L<line>`` and no page.
             assert re.fullmatch(r"n\w+@L[1-9]\d*", str(candidate.extra["locator"]))
+            # Stricter: the id half follows the adapter's node-id rule
+            # (``.``/``-`` allowed, at most 32 characters; see ``LOCATOR_RE``).
+            assert LOCATOR_RE.fullmatch(str(candidate.extra["locator"]))
             assert "page" not in candidate.extra
         assert "BODY" not in candidate.ref
         assert "BODY" not in json.dumps(candidate.extra)
