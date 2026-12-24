@@ -1,4 +1,4 @@
-"""``memfw-pageindex``: build, import and list document trees (offline, explicit).
+"""``memfw-pageindex``: build, import, list and walk document trees.
 
     memfw-pageindex build-md --root KH_ROOT --source kh:notes/a.md --index-dir DIR
                              [--privacy LEVEL] [--tenant T]
@@ -7,10 +7,12 @@
                                 [--privacy LEVEL] [--tenant T] [--keep-summaries]
                                 [--pageindex-version V]
     memfw-pageindex list --index-dir DIR
+    memfw-pageindex walk QUERY --index-dir DIR [--beam 3] [--scorer titles|model] --json
 
-Nothing here calls a model or the network. ``import-tree`` reads a tree that
-PageIndex produced outside memfw. Each command prints one JSON line per tree
-(source, privacy, node count, file name); titles are never printed.
+Only ``walk`` with an explicit local backend calls a model. It prints hits
+including heading paths. The offline build, import and list commands print
+one JSON line per tree without titles. ``import-tree`` reads a tree that
+PageIndex produced outside memfw.
 Errors print ``{"error": "<code>"}`` and exit 1.
 """
 
@@ -20,9 +22,12 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from ._ports import ProviderUnavailable
+from .provider import SettingsError, factory
 from .tree import (
     MAX_TREE_BYTES,
     TreeError,
@@ -66,12 +71,47 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--tenant", default="")
     listing = sub.add_parser("list", help="list stored trees (no titles)")
     listing.add_argument("--index-dir", required=True, type=Path)
+    walk = sub.add_parser("walk", help="search document trees level by level")
+    walk.add_argument("query")
+    walk.add_argument("--index-dir", required=True, type=Path)
+    walk.add_argument("--tenant", default="")
+    walk.add_argument("--beam", type=int, default=3)
+    walk.add_argument("--max-depth", type=int, default=6)
+    walk.add_argument("--scorer", choices=("titles", "model"), default="titles")
+    walk.add_argument("--backend", default="", help="local model backend module:factory")
+    walk.add_argument("--accept-producer", action="append", dest="producers")
+    walk.add_argument(
+        "--json", action="store_true", help="emit one JSON array instead of JSON lines"
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
+        if args.command == "walk":
+            options = {
+                "mode": "walk",
+                "index_dir": str(args.index_dir.absolute()),
+                "walk_beam": args.beam,
+                "walk_max_depth": args.max_depth,
+                "walk_scorer": args.scorer,
+                "backend": args.backend,
+            }
+            if args.producers is not None:
+                options["accept_producers"] = args.producers
+            try:
+                provider = factory(options)
+            except (ImportError, AttributeError):
+                print(json.dumps({"error": "bad_backend"}))
+                return 1
+            hits = provider.walk_hits(args.query, tenant=args.tenant)
+            if args.json:
+                print(json.dumps([asdict(hit) for hit in hits], ensure_ascii=False))
+            else:
+                for hit in hits:
+                    print(json.dumps(asdict(hit), ensure_ascii=False))
+            return 0
         if args.command == "list":
             index = load_index(args.index_dir.absolute())
             for tree in index.trees:
@@ -103,7 +143,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         write_tree(args.index_dir.absolute(), tree)
         print(json.dumps(_summary(tree), ensure_ascii=False))
         return 0
-    except TreeError as exc:
+    except ProviderUnavailable as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 1
+    except (TreeError, SettingsError) as exc:
         print(json.dumps({"error": exc.code}))
         return 1
     except (OSError, ValueError, RecursionError):
