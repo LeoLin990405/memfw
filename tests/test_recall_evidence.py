@@ -462,3 +462,138 @@ def test_reindex_rewrites_old_rule_ranges_in_place(tmp_path: Path) -> None:
     assert now == good  # same rows (ids and hashes untouched), ranges back on the new rule
     assert [(r[1], r[2], r[3]) for r in now] == [("", 1, 1), ("A", 2, 4), ("B", 5, 6)]
     assert section_map.node_span("a.md", 0, sha256=sha) == EvidenceSpan("lines", 1, 1, sha)
+
+
+# --- guards: real EOF, pinned chunk hashes, zero updates, legacy preamble -----------
+
+
+@pytest.mark.parametrize(
+    ("text", "anchor", "index_end", "eof"),
+    [
+        ("# A\nalpha\n\n## B\nbeta\n\n\n", 4, 5, 7),  # last section after another one
+        ("---\ntitle: T\n---\n# A\nalpha\n \n\t\n\n", 4, 5, 8),  # frontmatter, blank-ish lines
+        ("# A\r\nalpha\r\n\r\n\r\n", 1, 2, 4),  # CRLF
+        ("intro\n\n\n", 0, 1, 3),  # a preamble is the last section too
+        ("# A\nalpha", 1, 2, 2),  # nothing trails: both ends coincide
+    ],
+)
+def test_last_section_runs_to_the_real_eof_with_trailing_blank_lines(
+    tmp_path: Path, text: str, anchor: int, index_end: int, eof: int
+) -> None:
+    """Contract: the automatic EOF bound keeps trailing blank lines, ``end_line`` does not."""
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "a.md").write_text(text, encoding="utf-8", newline="")
+    db = tmp_path / "idx" / "notes.sqlite"
+    NotesIndex(db).index(root)
+    section_map = NotesIndexSectionMap(db, root)
+    sha = section_map.file_sha256("a.md")
+    read = (root / "a.md").read_text(encoding="utf-8")
+    assert len(read.splitlines()) == eof  # the fixture really has that many lines
+    start = anchor or 1
+    assert section_map.node_span("a.md", anchor, sha256=sha) == EvidenceSpan(
+        "lines", start, index_end, sha
+    )
+    assert locate_note_span(section_map, "a.md", anchor, sha256=sha, text=read) == EvidenceSpan(
+        "lines", start, eof, sha
+    )
+
+
+def test_section_hashes_are_pinned(tmp_path: Path) -> None:
+    """The hash recipe is stored data: changing it stops old rows from being refreshed.
+
+    The three literals are ``printf '<heading>\\n<text>' | shasum -a 256``, computed
+    outside memfw. ``text`` has its outer newlines trimmed and inner ones kept.
+    """
+    (tmp_path / "a.md").write_text(
+        "pre\n\n# A\n\nalpha\n\nbeta\n\n\n## B\ngamma\n", encoding="utf-8"
+    )
+    assert [(s.heading, s.hash) for s in _parsed(tmp_path, "a.md").sections] == [
+        ("", "fd047c4f05ef2a6a3e828f3abb9d4703f6af598cc032de665855fbcaf619202e"),
+        ("A", "9241cecb5c9dd000723e60936276d2e52cab95f0884585c6f1689b51bcaf8e9d"),
+        ("B", "1c49b52063d33f40827d346328faf6236e9f91ddb0ab5039f30168fb25a5b7f4"),
+    ]
+    # Every chunk of a long section hashes the heading plus that chunk's own text.
+    (tmp_path / "long.md").write_text(f"# Big\n{LONG_BODY}\n", encoding="utf-8")
+    chunks = _parsed(tmp_path, "long.md").sections
+    assert len(chunks) > 1
+    assert [s.hash for s in chunks] == [
+        hashlib.sha256(f"Big\n{s.content}".encode()).hexdigest() for s in chunks
+    ]
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        pytest.param(
+            "UPDATE sections SET hash = 'other' WHERE heading = 'B'", id="last-hash-differs"
+        ),
+        pytest.param("DELETE FROM sections WHERE heading = 'B'", id="stored-row-missing"),
+        pytest.param(
+            "INSERT INTO sections(note_id,heading,level,ordinal,content,hash,start_line,end_line)"
+            " SELECT note_id,'C',0,99,'c','extra',9,9 FROM sections WHERE heading = 'B'",
+            id="stored-row-extra",
+        ),
+        pytest.param("UPDATE sections SET ordinal = 2 - ordinal", id="same-hashes-other-order"),
+        pytest.param(None, id="control-hashes-match"),
+    ],
+)
+def test_hash_sequence_mismatch_updates_nothing(tmp_path: Path, tamper: str | None) -> None:
+    """All or nothing: one differing hash and no row is touched, not even the matching ones."""
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "a.md").write_text("pre\n# A\nalpha\n## B\ngamma\n", encoding="utf-8")
+    db = tmp_path / "idx" / "notes.sqlite"
+    index = NotesIndex(db)
+    index.index(root)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE sections SET start_line = 0, end_line = 0")  # all ranges are old
+        if tamper is not None:
+            conn.execute(tamper)
+        # Installed last, so the log holds only what the next index run does.
+        conn.execute("CREATE TABLE write_log (op TEXT, row_id INTEGER)")
+        for table in ("notes", "sections"):
+            for op, row in (("INSERT", "NEW"), ("UPDATE", "OLD"), ("DELETE", "OLD")):
+                conn.execute(
+                    f"CREATE TRIGGER log_{table}_{op} AFTER {op} ON {table} BEGIN "
+                    f"INSERT INTO write_log VALUES ('{op} {table}', {row}.id); END"
+                )
+        before = conn.execute("SELECT * FROM sections ORDER BY id").fetchall()
+    conn.close()
+    counts = index.index(root)
+    assert counts["unchanged"] == 1 and counts["updated"] == 0
+    with sqlite3.connect(db) as conn:
+        log = conn.execute("SELECT op FROM write_log").fetchall()
+        after = conn.execute("SELECT * FROM sections ORDER BY id").fetchall()
+    conn.close()
+    if tamper is None:  # the triggers do see the refresh when it is allowed
+        assert log == [("UPDATE sections",)] * 3 and after != before
+    else:
+        assert log == [] and after == before
+
+
+def test_legacy_preamble_is_none_through_locate_note_span(tmp_path: Path) -> None:
+    """An index that stores ``start_line = 0`` has no real preamble range to give."""
+    root = tmp_path / "notes"
+    root.mkdir()
+    text = "pre\n\n# A\nalpha\n"
+    (root / "a.md").write_text(text, encoding="utf-8")
+    db = tmp_path / "idx" / "notes.sqlite"
+    index = NotesIndex(db)
+    index.index(root)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE sections SET start_line = 0, end_line = 0 WHERE heading = ''")
+    conn.close()
+    section_map = NotesIndexSectionMap(db, root)
+    sha = section_map.file_sha256("a.md")
+
+    def locate(line: int, bound: int | None = None) -> EvidenceSpan | None:
+        return locate_note_span(
+            section_map, "a.md", line, sha256=sha, text=text, next_sibling_line=bound
+        )
+
+    assert locate(0) is None
+    assert locate(0, 3) is None  # an explicit bound does not make up a start
+    assert locate(3) == EvidenceSpan("lines", 3, 4, sha)  # headings are not affected
+    index.index(root)
+    assert locate(0) == EvidenceSpan("lines", 1, 2, sha)  # repaired by the next run
