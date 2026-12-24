@@ -19,8 +19,9 @@ What these tests pin:
 * a rebuild during a sqlite-vec outage records the vec0 rows it cannot
   delete, and the next run that can load the extension reaps them;
 * a reap resolves only the ids it read, so orphans another connection records
-  between its read and its deletes keep their records and their vectors, and a
-  record whose vector is already gone is still removed;
+  between its read and its deletes keep their records and their vectors, whether
+  their ids are larger or smaller than the ones it read, and a record whose
+  vector is already gone is still removed;
 * an index the parent commit already upgraded with the new title is not
   repaired by this branch (the documented boundary of version ``"2"``).
 """
@@ -589,6 +590,73 @@ def test_a_reap_keeps_the_records_another_connection_added_after_its_read(
     assert pending == list(range(2, 54)), "B's records must survive A's reap"
     assert stored == list(range(2, 54)), "A may only delete the vector it read"
     assert {section_id for section_id, _ in hits} == set(range(2, 54))
+    assert hits[0][0] == 7, "the surviving vectors must still be searchable"
+
+
+def test_a_reap_keeps_smaller_ids_another_connection_added_after_its_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reverse order: the ids B records are all smaller than the one A read.
+
+    The test above has A read the smallest id and B add larger ones, so a reap
+    that deletes ``section_id <= max(ids read)`` instead of the exact ids would
+    still pass it. Here A reads 53 and B then records 1..52, which is a real
+    order: an orphan id belongs to whichever section was deleted, and a note
+    indexed long ago has smaller ids than one indexed yesterday. A range
+    delete up to 53 would take B's records and their vec0 rows with it.
+
+    The fixture writes the vec0 rows with explicit ids and no ``sections``
+    rows, so ``AUTOINCREMENT`` does not limit the ids this test can choose.
+    """
+
+    embedder = HashEmbeddingProvider(dimension=32)
+    db = _index_with_orphan_vectors(tmp_path, embedder, list(range(1, 54)))
+
+    reaper = NotesIndex(db, embedder=embedder)
+    connection = reaper._connect()
+    assert reaper._load_vec(connection), "sqlite-vec must load: this reap needs vec0"
+    reaper._defer_vector_deletes(connection, [53])
+    connection.commit()
+
+    fired: list[str] = []
+    real_has_table = NotesIndex._has_table
+
+    def interleaved(conn: sqlite3.Connection, name: str) -> bool:
+        if name == "vec_sections" and not fired:
+            # The pause point: A has read [53] and has deleted nothing yet.
+            fired.append(name)
+            with contextlib.closing(_connect(db)) as other:
+                other.executemany(
+                    "INSERT OR IGNORE INTO vec_orphan_sections(section_id) VALUES (?)",
+                    [(section_id,) for section_id in range(1, 53)],
+                )
+                other.commit()
+        return real_has_table(conn, name)
+
+    monkeypatch.setattr(NotesIndex, "_has_table", staticmethod(interleaved))
+    resolved = reaper._reap_orphan_vectors(connection)
+    monkeypatch.undo()
+    connection.close()
+
+    assert fired, "the reap never reached the point between its read and its deletes"
+    assert resolved == 1
+
+    with contextlib.closing(_connect(db)) as check:
+        pending = [
+            int(row[0])
+            for row in check.execute(
+                "SELECT section_id FROM vec_orphan_sections ORDER BY section_id"
+            )
+        ]
+        stored = [
+            int(row[0])
+            for row in check.execute("SELECT section_id FROM vec_sections ORDER BY section_id")
+        ]
+        hits = NotesIndex(db, embedder=embedder)._vector_search(check, "orphan 7", limit=53)
+
+    assert pending == list(range(1, 53)), "B's smaller records must survive A's reap"
+    assert stored == list(range(1, 53)), "A may only delete the vector it read, 53"
+    assert {section_id for section_id, _ in hits} == set(range(1, 53))
     assert hits[0][0] == 7, "the surviving vectors must still be searchable"
 
 
