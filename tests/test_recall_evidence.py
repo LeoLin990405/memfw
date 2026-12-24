@@ -296,7 +296,9 @@ def test_end_line_includes_the_heading_line(
             )
             # The old rule (start + body newlines) was one short for a one-line body.
             assert section.end_line > section.start_line or not section.heading
-    plain = {s.heading: (s.start_line, s.end_line) for s in _parsed(root, "course/plain.md").sections}
+    plain = {
+        s.heading: (s.start_line, s.end_line) for s in _parsed(root, "course/plain.md").sections
+    }
     assert plain == {"A": (1, 2), "B": (4, 6), "C": (8, 9)}
 
 
@@ -403,13 +405,17 @@ def test_preamble_has_a_real_interval(tmp_path: Path) -> None:
 
     sha = section_map.file_sha256
     # Frontmatter is lines 1-3, so the preamble is lines 4-5, never line 1.
-    assert [(s.heading, s.start_line, s.end_line) for s in _parsed(root, "n/front.md").sections] == [
+    assert [
+        (s.heading, s.start_line, s.end_line) for s in _parsed(root, "n/front.md").sections
+    ] == [
         ("", 4, 5),
         ("A", 7, 8),
     ]
     assert span("n/front.md", 0) == EvidenceSpan("lines", 4, 5, sha("n/front.md"))
     assert span("n/front.md", 4) == span("n/front.md", 0)
-    assert span("n/front.md", 0, next_sibling_line=7) == EvidenceSpan("lines", 4, 6, sha("n/front.md"))
+    assert span("n/front.md", 0, next_sibling_line=7) == EvidenceSpan(
+        "lines", 4, 6, sha("n/front.md")
+    )
     assert span("n/crlf.md", 0) == EvidenceSpan("lines", 1, 1, sha("n/crlf.md"))
     # No heading at all: no sibling, the real EOF bounds it.
     text = (root / "n/bare.md").read_text(encoding="utf-8")
