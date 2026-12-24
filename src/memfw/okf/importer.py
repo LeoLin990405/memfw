@@ -319,13 +319,16 @@ def check_bundle_paths(bundle: Path | str) -> list[str]:
 class _LegacyNoAliasLoader(yaml.SafeLoader):
     """Unversioned bundles keep the v0.8.0 scalar rendering, including timestamps."""
 
-    def compose_node(self, parent: Node | None, index: Any) -> Node | None:
+    def compose_node(self, parent: Node | None, index: Any) -> Node:
         if self.check_event(AliasEvent):
             raise yaml.YAMLError("YAML aliases are not accepted in OKF frontmatter")
         event = self.peek_event()  # type: ignore[no-untyped-call]
         if getattr(event, "anchor", None) is not None:
             raise yaml.YAMLError("YAML anchors are not accepted in OKF frontmatter")
-        return super().compose_node(parent, index)
+        node = super().compose_node(parent, index)
+        # Composer.compose_node never returns None; narrow for both stub generations.
+        assert node is not None
+        return node
 
 
 def _parse_concept(
