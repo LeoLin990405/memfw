@@ -660,6 +660,74 @@ def test_a_reap_keeps_smaller_ids_another_connection_added_after_its_read(
     assert hits[0][0] == 7, "the surviving vectors must still be searchable"
 
 
+def test_a_reap_keeps_ids_another_connection_added_between_the_ids_it_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scattered ids: A reads 2 and 53, B then records 1 and 3..52.
+
+    Both tests above have A read a single id, so ``min(ids) == max(ids)`` and a
+    reap that deletes the whole range ``min(ids) <= section_id <= max(ids)``
+    behaves exactly like one that deletes the exact ids: neither test can tell
+    them apart. Here the ids A read are not contiguous, B's ids sit below, in
+    between and nowhere above them, and only an exact-id delete keeps every
+    one of B's records and vectors.
+    """
+
+    embedder = HashEmbeddingProvider(dimension=32)
+    db = _index_with_orphan_vectors(tmp_path, embedder, list(range(1, 54)))
+    read_by_a = [2, 53]
+    added_by_b = [1, *range(3, 53)]
+
+    reaper = NotesIndex(db, embedder=embedder)
+    connection = reaper._connect()
+    assert reaper._load_vec(connection), "sqlite-vec must load: this reap needs vec0"
+    reaper._defer_vector_deletes(connection, read_by_a)
+    connection.commit()
+
+    fired: list[str] = []
+    real_has_table = NotesIndex._has_table
+
+    def interleaved(conn: sqlite3.Connection, name: str) -> bool:
+        if name == "vec_sections" and not fired:
+            # The pause point: A has read [2, 53] and has deleted nothing yet.
+            fired.append(name)
+            with contextlib.closing(_connect(db)) as other:
+                other.executemany(
+                    "INSERT OR IGNORE INTO vec_orphan_sections(section_id) VALUES (?)",
+                    [(section_id,) for section_id in added_by_b],
+                )
+                other.commit()
+        return real_has_table(conn, name)
+
+    monkeypatch.setattr(NotesIndex, "_has_table", staticmethod(interleaved))
+    resolved = reaper._reap_orphan_vectors(connection)
+    monkeypatch.undo()
+    connection.close()
+
+    assert fired, "the reap never reached the point between its read and its deletes"
+    assert resolved == 2
+
+    with contextlib.closing(_connect(db)) as check:
+        pending = [
+            int(row[0])
+            for row in check.execute(
+                "SELECT section_id FROM vec_orphan_sections ORDER BY section_id"
+            )
+        ]
+        stored = [
+            int(row[0])
+            for row in check.execute("SELECT section_id FROM vec_sections ORDER BY section_id")
+        ]
+        hits = NotesIndex(db, embedder=embedder)._vector_search(check, "orphan 7", limit=53)
+
+    assert pending == added_by_b, "B's records between A's ids must survive A's reap"
+    assert stored == added_by_b, "A may only delete the vectors it read, 2 and 53"
+    assert {section_id for section_id, _ in hits} == set(added_by_b)
+    assert not set(read_by_a) & set(pending), "A's records must be resolved"
+    assert not set(read_by_a) & set(stored), "A's vectors must be deleted"
+    assert hits[0][0] == 7, "the surviving vectors must still be searchable"
+
+
 def test_a_reap_resolves_a_record_whose_vector_is_already_gone(tmp_path: Path) -> None:
     """A recorded id with no vec0 row left must not keep the queue from draining."""
 
