@@ -79,7 +79,7 @@ FRONTMATTER_SPLIT_VERSION = "2"
 #: nothing else notices a formula change: an unchanged note would keep its old
 #: hashes and line ranges forever. Bump this whenever ``_chunks`` changes how
 #: a section's ``hash`` is computed.
-SECTION_HASH_VERSION = "1"
+SECTION_HASH_VERSION = "2"
 #: ``errors`` code when a search's query was not embedded (an off-host embedder
 #: without the opt-in): the semantic side did not run.
 SEMANTIC_QUERY_WITHHELD = "semantic_query_withheld"
@@ -625,6 +625,62 @@ def _chunks(
     ]
 
 
+#: A fence opens on up to three spaces of indent followed by three or more
+#: `` ` `` or ``~``. A backtick fence's info string may not hold a backtick, so
+#: a one-line ``` ```code``` ``` span does not open a block.
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _opens_fence(line: str) -> tuple[str, int] | None:
+    """The fence character and length ``line`` opens, or ``None``."""
+
+    match = _FENCE_OPEN_RE.match(line)
+    if match is None:
+        return None
+    run, info = match.group(1), match.group(2)
+    if run[0] == "`" and "`" in info:
+        return None
+    return run[0], len(run)
+
+
+def _closes_fence(line: str, char: str, length: int) -> bool:
+    """True when ``line`` closes a ``char`` fence of at least ``length``."""
+
+    text = line.lstrip(" ")
+    if len(line) - len(text) > 3:
+        return False
+    run = len(text) - len(text.lstrip(char))
+    return run >= length and not text[run:].strip()
+
+
+def _heading_lines(lines: list[str]) -> list[tuple[int, re.Match[str]]]:
+    """``(index, match)`` of every real heading line; fenced ones are skipped.
+
+    One scan answers both the section split and the title fallback, so a ``#``
+    line inside a ``` or ~~~ fence is never read as a heading by either. A fence
+    closes only on the same character, at least as long as the one that opened
+    it and with nothing but whitespace after it; an unclosed fence runs to the
+    end of the note.
+    """
+
+    headings: list[tuple[int, re.Match[str]]] = []
+    fence: tuple[str, int] | None = None
+    for index, line in enumerate(lines):
+        text = line.rstrip("\n")
+        if fence is not None:
+            if _closes_fence(text, *fence):
+                fence = None
+            continue
+        opened = _opens_fence(text)
+        if opened is not None:
+            fence = opened
+            continue
+        match = HEADING_RE.match(text)
+        if match:
+            headings.append((index, match))
+    return headings
+
+
 def parse_markdown(path: Path, root: Path) -> ParsedNote:
     """Parse one Markdown note into heading sections without writing it."""
 
@@ -634,12 +690,17 @@ def parse_markdown(path: Path, root: Path) -> ParsedNote:
         raise NoteParseError(str(exc)) from exc
     relative = path.relative_to(root).as_posix()
     frontmatter, body, offset = split_frontmatter(text)
+    lines = body.splitlines(keepends=True)
+    heading_lines = _heading_lines(lines)
     title = str(frontmatter.get("title") or "").strip()
     if not title:
-        match = re.search(r"^#\s+(.+?)\s*$", body, re.MULTILINE)
-        title = match.group(1).strip() if match else path.stem
+        # The first level-one heading outside a fence, from the same scan the
+        # sections use: a fenced ``#`` line is not a title either.
+        title = next(
+            (m.group(2).strip() for _, m in heading_lines if m.group(1) == "#"),
+            path.stem,
+        )
     course = relative.split("/", 1)[0] if "/" in relative else ""
-    lines = body.splitlines(keepends=True)
     sections: list[ParsedSection] = []
     current_heading = ""
     # Text before the first heading (the preamble) is anchored on the first body
@@ -656,8 +717,9 @@ def parse_markdown(path: Path, root: Path) -> ParsedNote:
             sections.append(section)
             ordinal += 1
 
+    real_headings = dict(heading_lines)
     for index, line in enumerate(lines):
-        match = HEADING_RE.match(line.rstrip("\n"))
+        match = real_headings.get(index)
         if match:
             flush()
             buffer = []
