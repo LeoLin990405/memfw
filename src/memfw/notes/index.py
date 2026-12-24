@@ -1212,8 +1212,15 @@ class NotesIndex:
     def _reap_orphan_vectors(self, connection: sqlite3.Connection) -> int:
         """Delete the vec0 rows a run without sqlite-vec had to leave behind.
 
+        Only the ids this call read are resolved. Another connection can record
+        new orphans between the read and the deletes, and clearing the whole
+        table would drop those records: their vec0 rows would then survive
+        every later run and keep taking candidate slots away from live
+        sections. A recorded id whose vec0 row is already gone is resolved
+        too, so a record can never keep the queue from draining.
+
         Returns how many recorded ids were resolved; while the extension is
-        still unavailable the record stays for the next run.
+        still unavailable the records stay for the next run.
         """
 
         if not self._has_table(connection, "vec_orphan_sections"):
@@ -1231,7 +1238,10 @@ class NotesIndex:
                 return 0
             for section_id in ids:
                 connection.execute("DELETE FROM vec_sections WHERE section_id=?", (section_id,))
-        connection.execute("DELETE FROM vec_orphan_sections")
+        connection.executemany(
+            "DELETE FROM vec_orphan_sections WHERE section_id=?",
+            [(section_id,) for section_id in ids],
+        )
         connection.commit()
         return len(ids)
 
@@ -1514,6 +1524,13 @@ class NotesIndex:
             # inside a block scalar), and section rows hashed by an older
             # formula keep stale hashes and line ranges: every note is re-read
             # once, and its stored rows replaced, before anything trusts them.
+            # Known boundary (documented, not repaired here): a historical,
+            # partially upgraded index whose version keys already read current
+            # while its derived rows (sections_fts, vectors) are still stale
+            # does not heal itself. Nothing compares those rows with the note
+            # row, so a run repairs only what the version keys and the title
+            # check can see; such an index needs a full rebuild (delete the
+            # database and index again).
             reparse = (
                 self._index_version(connection, "frontmatter_split")
                 != FRONTMATTER_SPLIT_VERSION
