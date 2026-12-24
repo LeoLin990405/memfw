@@ -2,7 +2,7 @@
 
 Line-number basis (measured, not assumed)
 -----------------------------------------
-``notes/index.py:616`` stores ``start_line = offset + index + 1`` where ``offset``
+``notes/index.py:727`` stores ``start_line = offset + index + 1`` where ``offset``
 is the number of frontmatter lines and ``index`` the 0-based line within the
 body: the file's absolute, 1-based line of the heading, frontmatter included.
 PageIndex ``tree.py`` ``markdown_structure`` enumerates ``lines[start:]`` from
@@ -17,8 +17,9 @@ file line of the last character of a chunk, heading line included; every chunk o
 a long section keeps the section's ``start_line`` and the last chunk ends on the
 section's last text line; a preamble starts on its first body line (older indexes
 stored 0 and a one-line-short end, and are rewritten in place by the next
-``NotesIndex.index`` run). Headings inside fenced code are sections for the notes
-index but not nodes for PageIndex. ``node_span`` without ``next_sibling_line``
+``NotesIndex.index`` run). A ``#`` line inside a code fence is neither a section
+for the notes index nor a node for PageIndex; on harder fences than the fixture
+below the two parsers still disagree. ``node_span`` without ``next_sibling_line``
 returns the index's own range; the assembler path always passes the bound.
 """
 
@@ -154,17 +155,21 @@ def test_pageindex_line_num_is_notes_index_start_line(
     assert compared >= 8
 
 
-def test_pageindex_and_notes_index_differ_only_on_fenced_headings(
+def test_pageindex_and_notes_index_agree_on_this_simple_fenced_fixture(
     indexed: tuple[NotesIndexSectionMap, Path, Path],
 ) -> None:
-    """G9 in the design: a ``#`` line inside a code fence is a section, not a node."""
+    """The notes index stopped reading a ``#`` line inside a fence as a heading.
+
+    Only this fixture is pinned: on harder fences (a four-backtick opener, a
+    one-line code span) the two parsers still disagree, which is a separate
+    change for PageIndex.
+    """
     tree = pytest.importorskip("memfw_adapter_pageindex.tree")
     _, root, _ = indexed
     text = (root / "course/fence.md").read_text(encoding="utf-8")
     node_lines = {n["line_num"] for n in _flat(tree.markdown_structure(text))}
     section_lines = {s.start_line for s in _parsed(root, "course/fence.md").sections}
-    assert node_lines == {1, 6}
-    assert section_lines - node_lines == {3}  # the fenced ``# not heading``
+    assert section_lines == node_lines == {1, 6}
 
 
 def test_next_sibling_line_gives_the_exact_upper_bound(

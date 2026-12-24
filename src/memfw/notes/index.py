@@ -79,7 +79,12 @@ FRONTMATTER_SPLIT_VERSION = "2"
 #: nothing else notices a formula change: an unchanged note would keep its old
 #: hashes and line ranges forever. Bump this whenever ``_chunks`` changes how
 #: a section's ``hash`` is computed.
-SECTION_HASH_VERSION = "1"
+#: Known boundary: an index the fence fix's parent commit already upgraded (new
+#: ``notes.title``, old ``sections_fts.title`` and vectors, this version already
+#: recorded) looks current and is not repaired, because nothing compares the
+#: derived rows with the note row. It needs a one-time rebuild; no released
+#: version contains that parent commit.
+SECTION_HASH_VERSION = "2"
 #: ``errors`` code when a search's query was not embedded (an off-host embedder
 #: without the opt-in): the semantic side did not run.
 SEMANTIC_QUERY_WITHHELD = "semantic_query_withheld"
@@ -625,6 +630,62 @@ def _chunks(
     ]
 
 
+#: A fence opens on up to three spaces of indent followed by three or more
+#: `` ` `` or ``~``. A backtick fence's info string may not hold a backtick, so
+#: a one-line ``` ```code``` ``` span does not open a block.
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _opens_fence(line: str) -> tuple[str, int] | None:
+    """The fence character and length ``line`` opens, or ``None``."""
+
+    match = _FENCE_OPEN_RE.match(line)
+    if match is None:
+        return None
+    run, info = match.group(1), match.group(2)
+    if run[0] == "`" and "`" in info:
+        return None
+    return run[0], len(run)
+
+
+def _closes_fence(line: str, char: str, length: int) -> bool:
+    """True when ``line`` closes a ``char`` fence of at least ``length``."""
+
+    text = line.lstrip(" ")
+    if len(line) - len(text) > 3:
+        return False
+    run = len(text) - len(text.lstrip(char))
+    return run >= length and not text[run:].strip()
+
+
+def _heading_lines(lines: list[str]) -> list[tuple[int, re.Match[str]]]:
+    """``(index, match)`` of every real heading line; fenced ones are skipped.
+
+    One scan answers both the section split and the title fallback, so a ``#``
+    line inside a ``` or ~~~ fence is never read as a heading by either. A fence
+    closes only on the same character, at least as long as the one that opened
+    it and with nothing but whitespace after it; an unclosed fence runs to the
+    end of the note.
+    """
+
+    headings: list[tuple[int, re.Match[str]]] = []
+    fence: tuple[str, int] | None = None
+    for index, line in enumerate(lines):
+        text = line.rstrip("\n")
+        if fence is not None:
+            if _closes_fence(text, *fence):
+                fence = None
+            continue
+        opened = _opens_fence(text)
+        if opened is not None:
+            fence = opened
+            continue
+        match = HEADING_RE.match(text)
+        if match:
+            headings.append((index, match))
+    return headings
+
+
 def parse_markdown(path: Path, root: Path) -> ParsedNote:
     """Parse one Markdown note into heading sections without writing it."""
 
@@ -634,12 +695,17 @@ def parse_markdown(path: Path, root: Path) -> ParsedNote:
         raise NoteParseError(str(exc)) from exc
     relative = path.relative_to(root).as_posix()
     frontmatter, body, offset = split_frontmatter(text)
+    lines = body.splitlines(keepends=True)
+    heading_lines = _heading_lines(lines)
     title = str(frontmatter.get("title") or "").strip()
     if not title:
-        match = re.search(r"^#\s+(.+?)\s*$", body, re.MULTILINE)
-        title = match.group(1).strip() if match else path.stem
+        # The first level-one heading outside a fence, from the same scan the
+        # sections use: a fenced ``#`` line is not a title either.
+        title = next(
+            (m.group(2).strip() for _, m in heading_lines if m.group(1) == "#"),
+            path.stem,
+        )
     course = relative.split("/", 1)[0] if "/" in relative else ""
-    lines = body.splitlines(keepends=True)
     sections: list[ParsedSection] = []
     current_heading = ""
     # Text before the first heading (the preamble) is anchored on the first body
@@ -656,8 +722,9 @@ def parse_markdown(path: Path, root: Path) -> ParsedNote:
             sections.append(section)
             ordinal += 1
 
+    real_headings = dict(heading_lines)
     for index, line in enumerate(lines):
-        match = HEADING_RE.match(line.rstrip("\n"))
+        match = real_headings.get(index)
         if match:
             flush()
             buffer = []
@@ -1124,6 +1191,60 @@ class NotesIndex:
         }
         return any(meta.get(key, value) != value for key, value in expected.items())
 
+    def _defer_vector_deletes(
+        self, connection: sqlite3.Connection, section_ids: Sequence[int]
+    ) -> None:
+        """Record vec0 rows this run cannot delete because sqlite-vec is unavailable.
+
+        ``sections.id`` is ``AUTOINCREMENT``, so an id is never handed out
+        again: once its section row is gone a recorded id can only be an
+        orphan, and deleting it later cannot remove a live vector.
+        """
+
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS vec_orphan_sections (section_id INTEGER PRIMARY KEY)"
+        )
+        connection.executemany(
+            "INSERT OR IGNORE INTO vec_orphan_sections(section_id) VALUES (?)",
+            [(int(section_id),) for section_id in section_ids],
+        )
+
+    def _reap_orphan_vectors(self, connection: sqlite3.Connection) -> int:
+        """Delete the vec0 rows a run without sqlite-vec had to leave behind.
+
+        Only the ids this call read are resolved. Another connection can record
+        new orphans between the read and the deletes, and clearing the whole
+        table would drop those records: their vec0 rows would then survive
+        every later run and keep taking candidate slots away from live
+        sections. A recorded id whose vec0 row is already gone is resolved
+        too, so a record can never keep the queue from draining.
+
+        Returns how many recorded ids were resolved; while the extension is
+        still unavailable the records stay for the next run.
+        """
+
+        if not self._has_table(connection, "vec_orphan_sections"):
+            return 0
+        ids = [
+            int(row[0])
+            for row in connection.execute(
+                "SELECT section_id FROM vec_orphan_sections ORDER BY section_id"
+            )
+        ]
+        if not ids:
+            return 0
+        if self._has_table(connection, "vec_sections"):
+            if not self.vec_enabled:
+                return 0
+            for section_id in ids:
+                connection.execute("DELETE FROM vec_sections WHERE section_id=?", (section_id,))
+        connection.executemany(
+            "DELETE FROM vec_orphan_sections WHERE section_id=?",
+            [(section_id,) for section_id in ids],
+        )
+        connection.commit()
+        return len(ids)
+
     def _drop_vectors(self, connection: sqlite3.Connection) -> None:
         for table in ("vec_sections", "section_vectors"):
             if self._has_table(connection, table):
@@ -1351,14 +1472,21 @@ class NotesIndex:
             row[0]
             for row in connection.execute("SELECT id FROM sections WHERE note_id=?", (note_id,))
         ]
+        # Vector tables exist only when an embedder was configured, and
+        # vec_sections can only be touched with sqlite-vec loaded.
+        vec0 = self._has_table(connection, "vec_sections")
+        portable = self._has_table(connection, "section_vectors")
         for section_id in section_ids:
             connection.execute("DELETE FROM sections_fts WHERE rowid=?", (section_id,))
-            # Vector tables exist only when an embedder was configured, and
-            # vec_sections can only be touched with sqlite-vec loaded.
-            if self.vec_enabled and self._has_table(connection, "vec_sections"):
+            if vec0 and self.vec_enabled:
                 connection.execute("DELETE FROM vec_sections WHERE section_id=?", (section_id,))
-            if self._has_table(connection, "section_vectors"):
+            if portable:
                 connection.execute("DELETE FROM section_vectors WHERE section_id=?", (section_id,))
+        if vec0 and not self.vec_enabled and section_ids:
+            # sqlite-vec is not loaded on this connection, so its rows cannot be
+            # deleted now; leaving them silently would keep orphan vectors that
+            # crowd out live sections in a later vector search.
+            self._defer_vector_deletes(connection, section_ids)
         connection.execute("DELETE FROM links WHERE note_id=?", (note_id,))
         connection.execute("DELETE FROM sections WHERE note_id=?", (note_id,))
         connection.execute("DELETE FROM notes WHERE id=?", (note_id,))
@@ -1390,10 +1518,19 @@ class NotesIndex:
             paths = paths[: max(0, max_files)]
         with self._connect() as connection:
             self._load_vec(connection)
+            # A previous run without sqlite-vec could not delete its vec0 rows.
+            self._reap_orphan_vectors(connection)
             # Frontmatter stored by an older split may be wrong (a ``---``
             # inside a block scalar), and section rows hashed by an older
             # formula keep stale hashes and line ranges: every note is re-read
             # once, and its stored rows replaced, before anything trusts them.
+            # Known boundary (documented, not repaired here): a historical,
+            # partially upgraded index whose version keys already read current
+            # while its derived rows (sections_fts, vectors) are still stale
+            # does not heal itself. Nothing compares those rows with the note
+            # row, so a run repairs only what the version keys and the title
+            # check can see; such an index needs a full rebuild (delete the
+            # database and index again).
             reparse = (
                 self._index_version(connection, "frontmatter_split")
                 != FRONTMATTER_SPLIT_VERSION
@@ -1453,12 +1590,12 @@ class NotesIndex:
                 "SELECT id,content_hash FROM notes WHERE path=?", (note.path,)
             ).fetchone()
             if row is not None and row["content_hash"] == note.content_hash:
-                if reparse and not self._refresh_frontmatter(connection, int(row["id"]), note):
-                    self._delete_note(connection, int(row["id"]))
-                else:
+                if not reparse or self._refresh_frontmatter(connection, int(row["id"]), note):
                     self._refresh_section_lines(connection, int(row["id"]), note)
                     counts["unchanged"] += 1
                     continue
+            # A changed note, or one whose stored rows must be rebuilt: delete
+            # the old note once and index it again below.
             if row is not None:
                 self._delete_note(connection, int(row["id"]))
             cursor = connection.execute(
@@ -1577,11 +1714,18 @@ class NotesIndex:
     def _refresh_frontmatter(
         self, connection: sqlite3.Connection, note_id: int, note: ParsedNote
     ) -> bool:
-        """Store ``note``'s freshly split frontmatter; ``False`` when its sections changed too.
+        """Store ``note``'s freshly split frontmatter; ``False`` when it must be re-indexed.
 
         With the same sections (the split moved nothing, the usual case) only
         the note row is rewritten and its vectors are kept; otherwise the
         caller re-indexes the note in full.
+
+        A changed title returns ``False`` too. The title is derived data
+        stored a second time in every ``sections_fts`` row and in every section
+        vector, and a parser change that moves only the title leaves the
+        section hashes untouched: rewriting the note row alone would leave the
+        old title in FTS and in the vectors for good, so the caller deletes
+        the note and indexes it again.
         """
 
         stored = [
@@ -1591,6 +1735,9 @@ class NotesIndex:
             )
         ]
         if stored != [section.hash for section in note.sections]:
+            return False
+        row = connection.execute("SELECT title FROM notes WHERE id=?", (note_id,)).fetchone()
+        if row is not None and str(row[0]) != note.title:
             return False
         connection.execute(
             "UPDATE notes SET title=?, frontmatter=?, tags=?, tags_json=? WHERE id=?",
