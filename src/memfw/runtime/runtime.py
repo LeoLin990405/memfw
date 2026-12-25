@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from functools import cache, partial
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from memfw.context import (
     CORE_SLOT,
@@ -161,9 +161,12 @@ if TYPE_CHECKING:
     from memfw.conversations import ConversationShare
     from memfw.history import TranscriptIndex
     from memfw.projection import Lifecycle
-    from memfw.recall import RecallResult
+    from memfw.recall import FilterPolicy, RecallResult
     from memfw.recall.kernel import RecallKernel
+    from memfw.recall.kernel import RecallOutcome as KernelOutcome
     from memfw.recall.resolve import Resolver
+
+    from .evidence import EvidencePack
 
 #: Default per-provider wait in ``mode=two_stage`` (the coordinator's total
 #: deadline still applies). Above the 1.5 s port default so a cold SQLite page
@@ -3256,6 +3259,94 @@ class Runtime:
             candidate_admit_providers=candidate_admit_providers,
             candidate_admit_optional=candidate_admit_optional,
         )
+
+    def assemble_evidence(
+        self,
+        repository: Repository,
+        query: str,
+        outcome: KernelOutcome,
+        *,
+        policy: FilterPolicy,
+        max_items: int = 20,
+        snippet_chars: int = 1200,
+        vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> EvidencePack:
+        """Locate the hits of a ``build_recall_kernel(...).search(...)`` outcome.
+
+        Opt-in: ``search`` does not call it, and no interface exposes it yet.
+        No indexing, warming or access logging. Runtime configuration may be
+        cached and SQLite may use sidecars on a read-only connection. ``policy`` is the
+        one the search ran under. Every source is read again, so what the caller
+        may see is checked again on that text: this Runtime's tenant, sources and
+        clearance, then ``policy`` (tenant, source, privacy, status, validity).
+        The lifecycle meta-index and catalog tombstones are not consulted again;
+        for those the outcome's own filtering stands. A hit the check refuses is
+        left out silently. See ``EvidenceAssembler`` for order, caps and
+        ``degraded``, and ``NoteSectionLocator`` for what a note span means.
+        """
+
+        from memfw.recall.builtin import NotesSegmentResolver, meta_from_document
+        from memfw.recall.policy import evaluate
+
+        from .evidence import (
+            EvidenceAssembler,
+            EvidencePack,
+            MemoryFileLocator,
+            NoteSectionLocator,
+            SpanLocator,
+        )
+        from .section_map import NotesIndexSectionMap
+
+        if policy.tenant != self.tenant:
+            return EvidencePack(query, outcome.tier, (), outcome.scope, outcome.partial, ())
+
+        root = repository.root
+        vault_yaml = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
+        wiring = self.recall_wiring(repository, vault_yaml=vault_yaml)
+
+        def admit_memory(document: MemoryDocument, asked: FilterPolicy) -> str | None:
+            if not self.visible(document, vault_yaml=vault_yaml):
+                return None
+            # Whether change events belong in the result was the search's choice.
+            asked = replace(asked, change_event_mode="include")
+            if not evaluate(meta_from_document(document), asked, now=datetime.now(UTC)).kept:
+                return None
+            raw, present = privacy_inputs(document)
+            return unified_read_level(
+                raw,
+                document.tags,
+                present=present,
+                legacy=self.legacy_privacy(),
+                sensitivity=document.top_level_sensitivity,
+                unified=True,
+            )
+
+        # Drop known denials before dispatch: a tenant mismatch would otherwise
+        # look like an absent notes locator. Memory sources require the document.
+        def allow_segment_source(source: str) -> bool:
+            if self.allowed_sources and source not in self.allowed_sources:
+                return False
+            return source != "notes" or wiring.notes is None or wiring.notes.tenant == self.tenant
+
+        locators: list[SpanLocator] = [MemoryFileLocator(root, admit=admit_memory)]
+        schemes = self._notes_schemes(repository, wiring)
+        if schemes is not None:
+            # The resolver that produced the note hits: same tree, index and rules.
+            notes = cast(NotesSegmentResolver, schemes["kh"])
+
+            def admit_note(text: str) -> str | None:
+                level = notes._level(text)
+                return level if level in notes.clearance else None
+
+            section_map = NotesIndexSectionMap(notes.db, notes.root)
+            locators.append(NoteSectionLocator(section_map, tenant=notes.tenant, admit=admit_note))
+        assembler = EvidenceAssembler(
+            locators,
+            max_items=max_items,
+            snippet_chars=snippet_chars,
+            allow_segment_source=allow_segment_source,
+        )
+        return assembler.assemble(query, outcome, policy=policy)
 
     def _filter_policy(
         self,
