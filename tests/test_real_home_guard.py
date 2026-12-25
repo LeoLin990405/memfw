@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import inspect
 import os
+import runpy
 import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -12,6 +15,8 @@ import pytest
 import tests.real_home_guard as guard
 from memfw.conversations.adapter import data_dir
 from memfw.conversations.worker import state_path
+from memfw.history import sources
+from memfw.history.sources import minimax
 from tests.real_home_guard import PROTECTED_DIRS, inspecting_real_home, protected_path
 
 #: Under a protected dir, inside a subdir that does not exist: even without
@@ -86,18 +91,70 @@ def test_a_symlink_into_a_protected_dir_is_resolved(tmp_path: Path) -> None:
 # --- Raw transcript roots under the real HOME ---------------------------------
 
 
-@pytest.mark.parametrize(
-    "relative",
-    [
-        ".minimax/v2/sqlite/runtime-state.sqlite",
-        f".conductor-daemon/cli-state/{PROBE}/home/.claude/projects/session.jsonl",
-    ],
-)
-def test_open_outside_default_transcript_roots_is_blocked(relative: str) -> None:
+def test_minimax_runtime_index_is_blocked() -> None:
+    relative = Path(sources.READERS["minimax"].default_roots[0]).parent / minimax._INDEX
     for home in guard._home_roots():
-        # Emit only the audit event. Even a broken guard cannot open the real DB.
         with pytest.raises(AssertionError, match="real per-user data dir"):
-            sys.audit("open", os.path.join(home, relative), "r", os.O_RDONLY)
+            sys.audit("open", Path(home) / relative, "r", os.O_RDONLY)
+
+
+def test_worker_home_is_blocked() -> None:
+    for home in guard._home_roots():
+        mirror = Path(home) / sources.WORKER_HOMES / PROBE / "home"
+        target = mirror / sources.READERS["claude"].default_roots[0] / "session.jsonl"
+        with pytest.raises(AssertionError, match="real per-user data dir"):
+            sys.audit("open", target, "r", os.O_RDONLY)
+        with pytest.raises(AssertionError, match="real per-user data dir"):
+            sys.audit("os.system", f'cat "{target}"')
+
+
+@pytest.mark.parametrize("inside", [False, True])
+def test_worker_tmpdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inside: bool) -> None:
+    base = tmp_path / sources.WORKER_HOMES
+    worker = base / PROBE
+    mirror = worker / "home"
+    temp = (mirror if inside else worker) / "tmp"
+    mirror.mkdir(parents=True)
+    temp.mkdir()
+    with monkeypatch.context() as patch:
+        patch.setenv("HOME", str(tmp_path))
+        patch.setattr(sys, "addaudithook", lambda hook: None)
+        state = runpy.run_path(guard.__file__)
+    for name in ("PROTECTED_DIRS", "_WORKER_DIRS"):
+        monkeypatch.setattr(guard, name, state[name])
+    assert protected_path(mirror) is not None
+    monkeypatch.setenv("HOME", str(mirror))
+    monkeypatch.setenv("TMPDIR", str(temp))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    if inside:
+        with pytest.raises(AssertionError, match="TMPDIR 落在受保护的 worker home 镜像内"):
+            with guard.guarding():
+                pytest.fail("unsafe TMPDIR accepted")
+    else:
+        with guard.guarding(), tempfile.TemporaryDirectory(prefix="pytest-of-") as directory:
+            assert Path(directory).parent.samefile(temp)
+            (Path(directory) / "uv-test.lock").touch()
+
+
+@pytest.mark.parametrize("problem", ["empty", "missing", "invalid"])
+def test_incomplete_registry_stops_fixture(monkeypatch: pytest.MonkeyPatch, problem: str) -> None:
+    from tests.conftest import guard_real_home
+
+    if problem == "missing":
+        monkeypatch.delattr(sources, "READERS")
+    elif problem == "empty":
+        monkeypatch.setattr(sources, "READERS", {})
+    else:
+        monkeypatch.setattr(sources.READERS["claude"], "default_roots", ("   ",))
+    # Exercise import-time derivation without installing a second permanent audit hook.
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "addaudithook", lambda hook: None)
+        state = runpy.run_path(guard.__file__)
+    error = state["TRANSCRIPT_ROOTS_ERROR"]
+    assert error and ("READERS" in error if problem != "invalid" else "ValueError" in error)
+    monkeypatch.setattr(guard, "TRANSCRIPT_ROOTS_ERROR", error)
+    with pytest.raises(AssertionError, match="incomplete real-home protection"):
+        next(inspect.unwrap(guard_real_home)())
 
 
 @pytest.mark.parametrize("relative", ["~nosuchuser_zz/logs", "   "])
@@ -184,8 +241,8 @@ def test_reader_default_roots_are_protected() -> None:
     assert not uncovered, "reader transcript roots missing from the protection table: " + "; ".join(
         uncovered
     )
-    assert not wrong_table, (
-        "transcript roots covered only by the write-only table: " + "; ".join(wrong_table)
+    assert not wrong_table, "transcript roots covered only by the write-only table: " + "; ".join(
+        wrong_table
     )
 
 

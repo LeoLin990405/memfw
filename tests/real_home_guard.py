@@ -101,6 +101,8 @@ def _reader_default_roots() -> tuple[str, ...]:
         for relative in reader.default_roots:
             if relative not in relatives:
                 relatives.append(relative)
+    if not relatives:
+        raise ValueError("READERS declared no transcript roots")
     return tuple(relatives)
 
 
@@ -149,16 +151,23 @@ def transcript_root_forms(
 
 
 try:
-    from memfw.history.sources import WORKER_HOMES
+    from memfw.history.sources import READERS, WORKER_HOMES, minimax
 
     _WORKER_DIRS = _home_path_forms(os.fspath(WORKER_HOMES))
-    #: Reader transcript roots as declared by the registry (relative, ``~`` or absolute).
+    # A worker may start with HOME already pointing at the mirror.
+    _startup = Path(_STARTUP_HOME)
+    if _startup.name == "home" and _startup.parent.parent.match(WORKER_HOMES):
+        _WORKER_DIRS += _forms(str(_startup.parent.parent))
+
     TRANSCRIPT_ROOT_RELATIVES: tuple[str, ...] = _reader_default_roots()
+    _index = Path(READERS["minimax"].default_roots[0]).parent / minimax._INDEX
+    _INDEX_DIRS = _home_path_forms(str(_index.parent))
     PROTECTED_TRANSCRIPT_DIRS = transcript_root_forms(TRANSCRIPT_ROOT_RELATIVES)
     #: The autouse fixture refuses to run tests with incomplete protection.
     TRANSCRIPT_ROOTS_ERROR: str | None = None
 except Exception as exc:  # pragma: no cover - a failed derivation must stay visible
     _WORKER_DIRS = ()
+    _INDEX_DIRS = ()
     TRANSCRIPT_ROOT_RELATIVES = ()
     PROTECTED_TRANSCRIPT_DIRS = ()
     TRANSCRIPT_ROOTS_ERROR = f"{type(exc).__name__}: {exc}"
@@ -172,8 +181,7 @@ PROTECTED_DIRS: tuple[str, ...] = tuple(
         _BASE_PROTECTED_DIRS
         + PROTECTED_TRANSCRIPT_DIRS
         # MiniMax reads its runtime index beside the transcript root.
-        + _home_path_forms(".minimax", "v2", "sqlite")
-        + _WORKER_DIRS
+        + _INDEX_DIRS
     )
 )
 #: Protected per-user dirs where mutations are blocked while read-only listing remains allowed.
@@ -243,9 +251,7 @@ _PATH_EVENTS = (
 
 _BOUNDARY_PREFIX = r"(?:^|[\s\"'=:(,;<>|&`])"
 _BOUNDARY_SUFFIX = r"(?=$|[/\\\s\"':;),<>|&`])"
-_TILDE_TOKEN_RE = re.compile(
-    r"(^|[\s\"'=:(,;<>|&`])~([^/\s\"':;),<>|&`]*)(?=$|[/\s\"':;),<>|&`])"
-)
+_TILDE_TOKEN_RE = re.compile(r"(^|[\s\"'=:(,;<>|&`])~([^/\s\"':;),<>|&`]*)(?=$|[/\s\"':;),<>|&`])")
 
 
 @dataclass(frozen=True)
@@ -327,6 +333,16 @@ def _extract_path(value: Any, *, home_override: str | None = None) -> str | None
         return None
 
 
+def _worker_home(path: str) -> str | None:
+    """Match exactly one worker ID, including mirrors created after guard startup."""
+    for base in _WORKER_DIRS:
+        if path.startswith(base + os.sep):
+            parts = path[len(base) + 1 :].split(os.sep, 2)
+            if len(parts) >= 2 and parts[1] == "home":
+                return os.path.join(base, parts[0], "home")
+    return None
+
+
 def _match_roots(
     value: Any,
     roots: tuple[str, ...],
@@ -337,6 +353,9 @@ def _match_roots(
     if expanded is None:
         return None
     for path in _forms(expanded):
+        if roots is PROTECTED_DIRS or roots == _all_protected_dirs():
+            if mirror := _worker_home(path):
+                return mirror
         for root in roots:
             if path == root or path.startswith(root + os.sep):
                 return root
@@ -455,6 +474,14 @@ def _text_matches_roots(
     home_forms = _forms(effective_home) or (effective_home,)
     for home_form in home_forms:
         norm = os.path.normcase(_expand_shell_tildes(text, home_form))
+        for base in _WORKER_DIRS:
+            sep = re.escape(os.sep)
+            pattern = (
+                rf"{_BOUNDARY_PREFIX}({re.escape(base)}{sep}[^{sep}]+{sep}home)"
+                rf"{_BOUNDARY_SUFFIX}"
+            )
+            if match := re.search(pattern, norm):
+                return match.group(1)
         for root in roots:
             if re.search(rf"{_BOUNDARY_PREFIX}{re.escape(root)}{_BOUNDARY_SUFFIX}", norm):
                 return root
@@ -655,6 +682,9 @@ def guarding() -> Iterator[GuardProvenance]:
     """Enable the real-home audit guard for the enclosed scope (re-entrant)."""
 
     global _guard_active, _guard_depth, _guard_epoch, _epoch_start
+    tmpdir = os.environ.get("TMPDIR")
+    if tmpdir and any(_worker_home(path) for path in _forms(tmpdir)):
+        raise AssertionError(f"TMPDIR 落在受保护的 worker home 镜像内: {tmpdir}")
     _guard_depth += 1
     if _guard_depth == 1:
         _guard_epoch += 1
@@ -692,9 +722,7 @@ def assert_real_home_untouched(
 
     actual_home = Path.home()
     if actual_home != isolated_home:
-        raise AssertionError(
-            f"Path.home() ({actual_home}) != isolated_home ({isolated_home})"
-        )
+        raise AssertionError(f"Path.home() ({actual_home}) != isolated_home ({isolated_home})")
     expanded_home = os.path.normcase(os.path.abspath(os.path.expanduser("~")))
     expected_home = os.path.normcase(os.path.abspath(str(isolated_home)))
     if expanded_home != expected_home:
@@ -702,27 +730,19 @@ def assert_real_home_untouched(
             f"expanduser('~') ({expanded_home}) != isolated_home ({expected_home})"
         )
     if any(form in _HOME_FORMS for form in _forms(str(isolated_home))):
-        raise AssertionError(
-            f"isolated_home ({isolated_home}) resolves to the real per-user HOME"
-        )
+        raise AssertionError(f"isolated_home ({isolated_home}) resolves to the real per-user HOME")
     if _match_roots(isolated_home, _all_protected_dirs()) is not None:
-        raise AssertionError(
-            f"isolated_home ({isolated_home}) falls inside a protected directory"
-        )
+        raise AssertionError(f"isolated_home ({isolated_home}) falls inside a protected directory")
     if not is_guard_active():
         raise AssertionError("real_home_guard must remain active for the entire test")
     baseline = _epoch_start if since is None else since
     if _guard_epoch != baseline.epoch:
         raise AssertionError("real_home_guard epoch changed unexpectedly during the test")
     if _bypass_count != baseline.bypasses:
-        raise AssertionError(
-            "inspecting_real_home() bypassed real_home_guard during the test"
-        )
+        raise AssertionError("inspecting_real_home() bypassed real_home_guard during the test")
     if _violation_count != baseline.violations:
         delta = _violation_count - baseline.violations
-        details = "; ".join(
-            msg for idx, msg in _recent_violations if idx > baseline.violations
-        )
+        details = "; ".join(msg for idx, msg in _recent_violations if idx > baseline.violations)
         raise AssertionError(
             f"real_home_guard recorded {delta} violation(s) during the test: {details}"
         )
