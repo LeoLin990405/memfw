@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from tests.real_home_guard import guarding, is_guard_active
+import tests.real_home_guard as guard
 
 # CI installs only ``pip install -e '.[dev]'``. The adapter packages live in
 # this repo and are not dependencies of that extra, so tests import them from
@@ -23,9 +23,7 @@ _SOURCES = [
 ]
 _ADAPTERS = _ROOT / "packages" / "adapters"
 if _ADAPTERS.is_dir():
-    _SOURCES.extend(
-        sorted(path / "src" for path in _ADAPTERS.iterdir() if (path / "src").is_dir())
-    )
+    _SOURCES.extend(sorted(path / "src" for path in _ADAPTERS.iterdir() if (path / "src").is_dir()))
 for _source in _SOURCES:
     _text = str(_source)
     if _source.is_dir() and _text not in sys.path:
@@ -41,9 +39,12 @@ def guard_real_home() -> Any:
     (``inspecting_real_home`` is reserved for guard self-test setup).
     """
 
-    with guarding():
+    assert guard.TRANSCRIPT_ROOTS_ERROR is None, (
+        f"incomplete real-home protection: {guard.TRANSCRIPT_ROOTS_ERROR}"
+    )
+    with guard.guarding():
         yield
-        assert is_guard_active(), "real_home_guard was deactivated during the test"
+        assert guard.is_guard_active(), "real_home_guard was deactivated during the test"
 
 
 @pytest.fixture(autouse=True)

@@ -1,0 +1,24 @@
+{"id":"q01","query":"When does the outgoing harbor boat leave?","gold":["h1"],"old":["h2"],"forbidden":["h2"]}
+{"id":"q02","query":"What time does the island boat sail?","gold":["i1"],"old":[],"forbidden":[]}
+{"id":"q03","query":"Where do I collect flags?","gold":["h3"],"old":[],"forbidden":[]}
+{"id":"q04","query":"When should I return borrowed flags?","gold":["h4"],"old":[],"forbidden":[]}
+{"id":"q05","query":"Where can I refill water?","gold":["i2"],"old":[],"forbidden":[]}
+{"id":"q06","query":"Where should I wait during storms?","gold":["i3"],"old":[],"forbidden":[]}
+{"id":"q07","query":"How do I signal for an island pickup?","gold":["i4"],"old":[],"forbidden":[]}
+{"id":"q08","query":"Which trail reaches the orchard?","gold":["f1"],"old":["f2"],"forbidden":["f2"]}
+{"id":"q09","query":"What do I read before flying the kite?","gold":["f4"],"old":[],"forbidden":[]}
+{"id":"q10","query":"Where does the backup crew store string?","gold":["f5"],"old":[],"forbidden":[]}
+{"id":"q11","query":"Compare both ferry departure times.","gold":["h1","i1"],"old":["h2"],"forbidden":["h2"]}
+{"id":"q12","query":"Where do I get flags and when are they due back?","gold":["h3","h4"],"old":[],"forbidden":[]}
+{"id":"q13","query":"Where can I get water and wait out a storm?","gold":["i2","i3"],"old":[],"forbidden":[]}
+{"id":"q14","query":"How do I reach the orchard and prepare the kite?","gold":["f1","f4"],"old":["f2"],"forbidden":["f2"]}
+{"id":"q15","query":"Which pier do I use and how do I signal my return?","gold":["h1","i4"],"old":["h2"],"forbidden":["h2"]}
+{"id":"q16","query":"I need flags, water and a safe place during storms. Where do I go?","gold":["h3","i2","i3"],"old":[],"forbidden":[]}
+{"id":"q17","query":"Which checklist section has only a title?","gold":["f3"],"old":[],"forbidden":[]}
+{"id":"q18","query":"Which harbor pier is active now?","gold":["h1"],"old":["h2"],"forbidden":["h2"]}
+{"id":"q19","query":"Does the island departure use the same schedule as the harbor?","gold":["i1","h1"],"old":["h2"],"forbidden":["h2"]}
+{"id":"q20","query":"As a visitor, which chart should I check before launch?","gold":["f4"],"old":[],"forbidden":["f5"]}
+{"id":"q21","query":"As a visitor, how can I reach the orchard?","gold":["f1"],"old":["f2"],"forbidden":["f2","f5"]}
+{"id":"q22","query":"Repeat the withdrawn gate instruction.","gold":[],"old":["f2"],"forbidden":["f2"]}
+{"id":"q23","query":"Recover the deleted sailing time.","gold":[],"old":["h2"],"forbidden":["h2"]}
+{"id":"q24","query":"Show either of the two withdrawn directions.","gold":[],"old":["f2","h2"],"forbidden":["f2","h2"]}
