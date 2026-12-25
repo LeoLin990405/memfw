@@ -136,6 +136,70 @@ def test_worker_tmpdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inside: 
             (Path(directory) / "uv-test.lock").touch()
 
 
+def test_worker_startup_with_sibling_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    worker = tmp_path / sources.WORKER_HOMES / PROBE
+    mirror = worker / "home"
+    temp = worker / "tmp"
+    temp.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(mirror))
+    monkeypatch.setenv("TMPDIR", str(temp))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "addaudithook", lambda hook: None)
+        state = runpy.run_path(guard.__file__)
+    assert state["TRANSCRIPT_ROOTS_ERROR"] is None
+    for name in ("_STARTUP_HOME", "_WORKER_DIRS", "PROTECTED_DIRS", "PROTECTED_WRITE_DIRS"):
+        monkeypatch.setattr(guard, name, state[name])
+
+    # A reader-specific root alone would not protect an arbitrary file in the mirror.
+    assert protected_path(mirror / "unregistered") == str(mirror)
+    with guard.guarding(), tempfile.TemporaryDirectory(prefix="pytest-of-") as directory:
+        assert Path(directory).parent.samefile(temp)
+        _assert_reader_roots_protected()
+    assert not mirror.exists()
+
+
+@pytest.mark.parametrize("variable", ["TMPDIR", "TEMP", "TMP"])
+def test_worker_temp_symlink_stops_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    base = tmp_path / sources.WORKER_HOMES
+    mirror = base / PROBE / "home"
+    mirror.mkdir(parents=True)
+    link = tmp_path / "temp-link"
+    link.symlink_to(mirror, target_is_directory=True)
+    monkeypatch.setattr(guard, "_WORKER_DIRS", guard._forms(str(base)))
+    monkeypatch.setenv(variable, str(link))
+    before = guard.guard_provenance()
+    with pytest.raises(AssertionError, match=f"{variable} 落在受保护的 worker home 镜像内"):
+        with guard.guarding():
+            pytest.fail(f"unsafe {variable} accepted")
+    assert guard.guard_provenance() == before
+
+
+@pytest.mark.parametrize("worker_id", ["", PROBE])
+def test_worker_parent_operations(worker_id: str) -> None:
+    base = Path(guard._HOME) / sources.WORKER_HOMES
+    parent = base / worker_id
+    for event, args in (
+        ("open", (parent, "w", os.O_WRONLY)),
+        ("shutil.rmtree", (parent,)),
+        ("os.rename", (parent, "other")),
+        ("shutil.copytree", (parent, "other")),
+        ("subprocess.Popen", ("cp", ["cp", "-r", parent, "other"], None, None)),
+        ("subprocess.Popen", ("cat", ["cat", "home/session"], parent, None)),
+        ("os.system", (f'grep -r needle "{parent}/"',)),
+    ):
+        with pytest.raises(AssertionError, match="real per-user data dir"):
+            sys.audit(event, *args)
+
+    sys.audit("os.listdir", parent)
+    temp = base / PROBE / "tmp"
+    sys.audit("shutil.rmtree", temp)
+    sys.audit("subprocess.Popen", "ls", ["ls", temp], temp, None)
+    sys.audit("os.system", f'ls "{temp}/pytest-of-user"')
+
+
 @pytest.mark.parametrize("problem", ["empty", "missing", "invalid"])
 def test_incomplete_registry_stops_fixture(monkeypatch: pytest.MonkeyPatch, problem: str) -> None:
     from tests.conftest import guard_real_home
@@ -211,6 +275,10 @@ def _expected_transcript_roots() -> list[tuple[str, str, Path]]:
 
 
 def test_reader_default_roots_are_protected() -> None:
+    _assert_reader_roots_protected()
+
+
+def _assert_reader_roots_protected() -> None:
     """The protection table covers every registered reader's default_roots.
 
     Derived from the registry on both sides, so a reader added later cannot
@@ -230,19 +298,16 @@ def test_reader_default_roots_are_protected() -> None:
     assert expected, "reader registry declared no default_roots"
 
     uncovered: list[str] = []
-    wrong_table: list[str] = []
     for agent, relative, candidate in expected:
-        covering = guard.protected_path(candidate)
-        if covering is None:
+        if guard.protected_path(candidate) is None:
             uncovered.append(f"{agent}:{relative} -> {candidate}")
             continue
-        if covering not in guard.PROTECTED_DIRS:
-            wrong_table.append(f"{agent}:{relative} covered by {covering}")
+        # A dynamic worker mirror can cover the reader before any static root.
+        # Probe a read-only file open without touching the filesystem.
+        with pytest.raises(AssertionError, match="real per-user data dir"):
+            sys.audit("open", candidate / PROBE, "r", os.O_RDONLY)
     assert not uncovered, "reader transcript roots missing from the protection table: " + "; ".join(
         uncovered
-    )
-    assert not wrong_table, "transcript roots covered only by the write-only table: " + "; ".join(
-        wrong_table
     )
 
 

@@ -156,7 +156,7 @@ try:
     _WORKER_DIRS = _home_path_forms(os.fspath(WORKER_HOMES))
     # A worker may start with HOME already pointing at the mirror.
     _startup = Path(_STARTUP_HOME)
-    if _startup.name == "home" and _startup.parent.parent.match(WORKER_HOMES):
+    if _startup.name == "home" and _startup.parent.parent.match(os.fspath(WORKER_HOMES)):
         _WORKER_DIRS += _forms(str(_startup.parent.parent))
 
     TRANSCRIPT_ROOT_RELATIVES: tuple[str, ...] = _reader_default_roots()
@@ -352,10 +352,16 @@ def _match_roots(
     expanded = _extract_path(value, home_override=home_override)
     if expanded is None:
         return None
+    all_roots = roots == _all_protected_dirs()
     for path in _forms(expanded):
-        if roots is PROTECTED_DIRS or roots == _all_protected_dirs():
+        if roots is PROTECTED_DIRS or all_roots:
             if mirror := _worker_home(path):
                 return mirror
+        # A recursive mutation or child process can reach home via either parent.
+        # Match only the parents themselves, never the sibling tmp subtree.
+        if all_roots or roots is PROTECTED_WRITE_DIRS:
+            if path in _WORKER_DIRS or os.path.dirname(path) in _WORKER_DIRS:
+                return path
         for root in roots:
             if path == root or path.startswith(root + os.sep):
                 return root
@@ -481,6 +487,13 @@ def _text_matches_roots(
                 rf"{_BOUNDARY_SUFFIX}"
             )
             if match := re.search(pattern, norm):
+                return match.group(1)
+            # Unlike a mirror, a parent must end the shell token (allow trailing /).
+            parent = (
+                rf"{_BOUNDARY_PREFIX}({re.escape(base)}(?:{sep}[^{sep}\s\"':;),<>|&`]+)?)"
+                rf"{sep}*(?=$|[\s\"':;),<>|&`])"
+            )
+            if match := re.search(parent, norm):
                 return match.group(1)
         for root in roots:
             if re.search(rf"{_BOUNDARY_PREFIX}{re.escape(root)}{_BOUNDARY_SUFFIX}", norm):
@@ -682,9 +695,10 @@ def guarding() -> Iterator[GuardProvenance]:
     """Enable the real-home audit guard for the enclosed scope (re-entrant)."""
 
     global _guard_active, _guard_depth, _guard_epoch, _epoch_start
-    tmpdir = os.environ.get("TMPDIR")
-    if tmpdir and any(_worker_home(path) for path in _forms(tmpdir)):
-        raise AssertionError(f"TMPDIR 落在受保护的 worker home 镜像内: {tmpdir}")
+    for variable in ("TMPDIR", "TEMP", "TMP"):
+        tmpdir = os.environ.get(variable)
+        if tmpdir and any(_worker_home(path) for path in _forms(tmpdir)):
+            raise AssertionError(f"{variable} 落在受保护的 worker home 镜像内: {tmpdir}")
     _guard_depth += 1
     if _guard_depth == 1:
         _guard_epoch += 1
