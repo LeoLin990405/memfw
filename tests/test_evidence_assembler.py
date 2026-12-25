@@ -440,7 +440,7 @@ def test_the_fused_order_of_each_list_is_kept(notes: Notes, tmp_path: Path) -> N
 def test_a_memory_is_its_whole_file(tmp_path: Path) -> None:
     repository = Repository(tmp_path / "vault")
     repository.init()
-    repository.add("Title", "the body text", memory_id="m-1")
+    repository.add("Title", "the body text", memory_id="m-1", tenant="team")
     raw = (repository.root / "memories" / "m-1.md").read_bytes()
     # A valid document in every other respect: only the symlink is wrong with it.
     outside = tmp_path / "outside.md"
@@ -453,7 +453,21 @@ def test_a_memory_is_its_whole_file(tmp_path: Path) -> None:
     )
     sha = hashlib.sha256(raw).hexdigest()
     assert item.key == ("memory", "memories/m-1.md", sha, "whole", None, None)
-    assert (item.ref, item.snippet, item.privacy) == ("mem:m-1", "the body text", "shared")
+    assert item == EvidenceItem(
+        ref="mem:m-1",
+        kind="memory",
+        path="memories/m-1.md",
+        heading_path=(),
+        span=EvidenceSpan("whole", None, None, sha),
+        snippet="the body text",
+        score=0.5,
+        providers=("fts",),
+        ranks={"fts": 1},
+        via=("fts",),
+        privacy="shared",
+        tenant="team",
+        stale=False,
+    )
     for name in ("m-link", "m-bad", "m-gone", "../m-1"):
         with pytest.raises(LocatorError, match="^unreadable$"):
             locator.locate(_memory(name), policy=POLICY)
@@ -718,6 +732,24 @@ def test_index_disappears_after_hash_lookup(notes: Notes, monkeypatch: pytest.Mo
     assert (pack.items, pack.degraded, pack.partial) == ((), ("notes:index_changed",), True)
 
 
+def test_index_catches_up_after_section_miss(notes: Notes, monkeypatch: pytest.MonkeyPatch) -> None:
+    hit = _segment("c/plain.md", "A")
+    sections = notes.map.sections
+    first = True
+
+    def miss_once(path: str, *, sha256: str) -> Any:
+        nonlocal first
+        if first:
+            first = False
+            return None
+        return sections(path, sha256=sha256)
+
+    # A retry would now find the current version and incorrectly label it stale.
+    monkeypatch.setattr(notes.map, "sections", miss_once)
+    pack = notes.pack(hit)
+    assert (pack.items, pack.degraded, pack.partial) == ((), ("notes:index_changed",), True)
+
+
 def test_stale_locator_keeps_tenant_and_withholds_live_text(notes: Notes) -> None:
     hit = _segment("c/plain.md", "A")
     notes.write(hit.path, "# A\nchanged since indexing\n")
@@ -750,6 +782,36 @@ def test_memory_locator_rejects_invalid_files(
     locator = MemoryFileLocator(repository.root, admit=lambda *_: "public")
     with pytest.raises(LocatorError, match="^unreadable$"):
         locator.locate(_memory(filename_id), policy=POLICY)
+
+
+def test_memory_permission_error_is_internal_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    repository.add("Title", "private body", memory_id="m-denied")
+    target = repository.root / "memories" / "m-denied.md"
+    read_bytes = Path.read_bytes
+
+    denied = False
+
+    def deny_target(path: Path) -> bytes:
+        nonlocal denied
+        if path == target:
+            denied = True
+            raise PermissionError("denied detail")
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", deny_target)
+    locator = MemoryFileLocator(repository.root, admit=lambda *_: "public")
+    hit = _memory("m-denied")
+    pack = EvidenceAssembler([locator]).assemble("q", _outcome(hit), policy=POLICY)
+    assert (pack.items, pack.degraded, pack.partial) == ((), (), False)
+    assert denied
+    assert "private body" not in repr(pack)
+    assert "denied detail" not in repr(pack)
+    with pytest.raises(LocatorError, match="^unreadable$"):
+        locator.locate(hit, policy=POLICY)
 
 
 def test_whole_memory_keeps_stricter_sensitivity_and_no_heading(
