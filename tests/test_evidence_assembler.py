@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import sqlite3
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -149,11 +152,13 @@ def test_stale_hash_is_degraded_without_snippet(notes: Notes) -> None:
     notes.write("c/plain.md", "NEWTEXT\n" + NOTES["c/plain.md"])
     pack = notes.pack(_segment("c/plain.md", "B"), _segment("c/front.md", "A", 0.4))
     stale, fresh = pack.items
-    assert (stale.stale, stale.snippet) == (True, "")
+    assert stale.stale
     # The span is the indexed version's, and says so through its hash.
     assert stale.span.content_sha256 == before.span.content_sha256
     assert stale.span.content_sha256 != notes.map.file_sha256("c/plain.md")
-    assert stale.span.start == before.span.start
+    assert stale.key == before.key
+    assert stale.span == before.span
+    assert stale.snippet == ""
     assert (pack.degraded, pack.partial) == (("notes:stale",), True)
     assert (fresh.stale, fresh.snippet) == (False, "# A\nalpha\n")  # the rest is unaffected
     assert "NEWTEXT" not in repr(pack) and "beta" not in repr(pack)
@@ -161,6 +166,51 @@ def test_stale_hash_is_degraded_without_snippet(notes: Notes) -> None:
     notes.index.index(notes.root)
     (again,) = notes.pack(_segment("c/plain.md", "B")).items
     assert (again.stale, again.span.start, again.snippet) == (False, 5, before.snippet)
+
+
+def test_stale_skips_chunks_with_the_same_start(notes: Notes) -> None:
+    path = "c/long.md"
+    notes.write(path, "# A\n" + "long body\n" * 1000 + "\n# B\ntail\n")
+    notes.index.index(notes.root)
+    hit = _segment(path, "A")
+    (before,) = notes.pack(hit).items
+    assert before.span.end == 1002
+    notes.write(path, "# A\nchanged\n")
+    (stale,) = notes.pack(hit).items
+    assert stale.stale and stale.key == before.key and stale.snippet == ""
+
+
+def test_stale_last_section_keeps_indexed_trailing_blanks(notes: Notes) -> None:
+    path = "c/front.md"
+    notes.write(path, NOTES[path] + "\n\n")
+    notes.index.index(notes.root)
+    hit = _segment(path, "A")
+    (before,) = notes.pack(hit).items
+    assert before.span.end == 9
+    notes.write(path, "# A\nshort\n")
+    pack = notes.pack(hit)
+    (stale,) = pack.items
+    assert stale.stale and pack.degraded == ("notes:stale",)
+    assert stale.key == before.key
+    assert stale.span == before.span
+    assert stale.snippet == ""
+
+
+def test_legacy_index_backfills_eof_only_on_indexing(notes: Notes) -> None:
+    path = "c/plain.md"
+    hit = _segment(path, "C")
+    with closing(sqlite3.connect(notes.map.db)) as db:
+        db.execute("ALTER TABLE notes DROP COLUMN line_count")
+    (before,) = notes.pack(hit).items
+    notes.write(path, "# C\nchanged\n")
+    missing = notes.pack(hit)
+    assert (missing.items, missing.degraded, missing.partial) == ((), ("notes:no_span",), True)
+    assert notes.pack(_segment(path, "B")).items[0].span.end == 7
+    notes.write(path, NOTES[path])
+    assert notes.index.index(notes.root)["unchanged"] == len(NOTES)
+    notes.write(path, "# C\nchanged\n")
+    (stale,) = notes.pack(hit).items
+    assert stale.stale and stale.key == before.key and stale.snippet == ""
 
 
 def test_the_assembler_itself_blanks_a_stale_snippet(notes: Notes) -> None:
@@ -177,7 +227,20 @@ def test_the_assembler_itself_blanks_a_stale_snippet(notes: Notes) -> None:
 
     assert item.snippet
     pack = EvidenceAssembler([Careless()]).assemble("q", _outcome(_memory("m")), policy=POLICY)
-    assert (pack.items[0].snippet, pack.degraded) == ("", ("careless:stale",))
+    assert (pack.items[0].snippet, pack.degraded) == ("", ("unknown:stale",))
+
+
+def test_assembly_reads_committed_wal_without_changing_db_or_wal(notes: Notes) -> None:
+    db = notes.map.db
+    wal = db.with_name(db.name + "-wal")
+    with closing(sqlite3.connect(db)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("UPDATE sections SET heading='Renamed' WHERE heading='B'")
+        writer.commit()
+        before = db.read_bytes(), wal.read_bytes()
+        pack = notes.pack(_segment("c/plain.md", "Renamed"))
+        assert pack.items[0].snippet == "## B\nbeta\nbeta2\n\n"
+        assert (db.read_bytes(), wal.read_bytes()) == before
 
 
 def test_evidence_key_tracks_content_and_span(notes: Notes) -> None:
@@ -238,6 +301,7 @@ def test_a_failing_hit_is_degraded_and_the_others_survive(notes: Notes) -> None:
         _segment("c/link.md", "A", 0.8),
         _segment("../escape.md", "A", 0.8),
         _segment("c/new.md", "N", 0.7),
+        _segment("c/new.md", "N", 0.65),  # one diagnostic per code
         _segment("c/plain.md", "No such heading", 0.6),
         _segment("att-1", "prx-1:1", 0.5, source="attachments"),
         _segment("c/plain.md", "B", 0.4),
@@ -246,13 +310,56 @@ def test_a_failing_hit_is_degraded_and_the_others_survive(notes: Notes) -> None:
     pack = assembler.assemble("q", _outcome(*hits), policy=POLICY)
     assert [item.ref for item in pack.items] == ["kh:c/plain.md#B"]
     assert pack.degraded == (
-        "broken:error",
-        "notes:unreadable",  # three hits, one code
+        "unknown:error",
         "notes:unindexed",
         "notes:section_missing",
         "attachments:no_locator",
     )
     assert pack.partial and "SECRET" not in repr(pack)
+
+
+@pytest.mark.parametrize("path", ["c/gone.md", "c/link.md", "../escape.md"])
+def test_unreadable_is_internal_only(notes: Notes, path: str) -> None:
+    (notes.root / "c/link.md").symlink_to(notes.root / "c/plain.md")
+    (notes.root.parent / "escape.md").write_text("# A\nsecret\n", encoding="utf-8")
+    hit = _segment(path, "A")
+    with pytest.raises(LocatorError, match="^unreadable$"):
+        notes.locator().locate(hit, policy=POLICY)
+    pack = notes.pack(hit)
+    assert (pack.items, pack.degraded, pack.partial) == ((), (), False)
+
+
+@pytest.mark.parametrize(
+    ("name", "code", "expected"),
+    [
+        ("notes", "SECRET detail", "notes:error"),
+        ("SECRET name", "section_missing", "unknown:section_missing"),
+        ("SECRET name", "SECRET detail", "unknown:error"),
+    ],
+)
+def test_locator_diagnostics_are_closed(name: str, code: str, expected: str) -> None:
+    class Broken:
+        def __init__(self) -> None:
+            self.name = name
+
+        def handles(self, hit: Any) -> bool:
+            return True
+
+        def locate(self, hit: Any, *, policy: Any) -> EvidenceItem:
+            raise LocatorError(code)
+
+    outcome = _outcome(_segment("c/plain.md", "A", source="SECRET source"))
+    pack = EvidenceAssembler([Broken()]).assemble("q", outcome, policy=POLICY)
+    assert (pack.items, pack.degraded, pack.partial) == ((), (expected,), True)
+    assert "SECRET" not in repr(pack)
+    absent = EvidenceAssembler([]).assemble("q", outcome, policy=POLICY)
+    assert absent.degraded == ("unknown:no_locator",)
+
+
+def test_upstream_partial_and_tier_survive_without_diagnostics() -> None:
+    outcome = replace(_outcome(partial=True), tier="deep")
+    pack = EvidenceAssembler([]).assemble("q", outcome, policy=POLICY)
+    assert (pack.tier, pack.partial, pack.degraded) == ("deep", True, ())
 
 
 def test_a_missing_index_is_degraded(tmp_path: Path, notes: Notes) -> None:
@@ -352,6 +459,31 @@ def test_a_memory_is_its_whole_file(tmp_path: Path) -> None:
             locator.locate(_memory(name), policy=POLICY)
 
 
+def test_memory_fifo_is_refused_before_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    repository.add("Good", "still available", memory_id="m-good")
+    pipe = repository.root / "memories/m-pipe.md"
+    os.mkfifo(pipe)
+    read = Path.read_bytes
+
+    def guarded_read(path: Path) -> bytes:
+        if path == pipe:
+            pytest.fail("FIFO must never be opened")
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", guarded_read)
+    locator = MemoryFileLocator(repository.root, admit=lambda *_: "public")
+    with pytest.raises(LocatorError, match="^unreadable$"):
+        locator.locate(_memory("m-pipe"), policy=POLICY)
+    outcome = _outcome(_memory("m-pipe"), _memory("m-good"))
+    pack = EvidenceAssembler([locator]).assemble("q", outcome, policy=POLICY)
+    assert [item.ref for item in pack.items] == ["mem:m-good"]
+    assert (pack.degraded, pack.partial) == ((), False)
+
+
 # --- through the Runtime ------------------------------------------------------------
 
 
@@ -432,7 +564,11 @@ def test_runtime_checks_visibility_on_the_text_it_reads_now(vault: tuple[Reposit
         memory.read_text("utf-8").replace("---\n", "---\nprivacy: local-private\n", 1), "utf-8"
     )
     pack = runtime.assemble_evidence(repository, "q", outcome, policy=POLICY)
-    assert (pack.items, pack.degraded) == ((), ())
+    assert (pack.items, pack.degraded, pack.partial) == ((), (), False)
+    note.unlink()
+    memory.unlink()
+    missing = runtime.assemble_evidence(repository, "q", outcome, policy=POLICY)
+    assert missing == pack
 
 
 def test_runtime_applies_its_own_clearance_and_tenant(vault: tuple[Repository, Path]) -> None:
@@ -457,10 +593,85 @@ def test_runtime_applies_its_own_clearance_and_tenant(vault: tuple[Repository, P
     assert levels(build_runtime(repository.root, clearance=frozenset({"public"}))) == []
     # Notes of another tenant have no locator at all; the memory is withheld.
     other = build_runtime(repository.root, tenant="other")
-    assert other.assemble_evidence(repository, "q", outcome, policy=POLICY).items == ()
+    pack = other.assemble_evidence(repository, "q", outcome, policy=POLICY)
+    assert (pack.items, pack.degraded, pack.partial) == ((), (), False)
 
 
-def test_assembling_evidence_writes_nothing_and_search_is_unchanged(
+@pytest.mark.parametrize(
+    ("allowed", "policy", "expected"),
+    [
+        (("manual",), FilterPolicy(), {"mem:m-restore"}),
+        (("notes", "manual"), FilterPolicy(allowed_sources=("manual",)), {"mem:m-restore"}),
+        (("manual",), FilterPolicy(source="notes"), set()),
+        (
+            ("notes",),
+            FilterPolicy(allowed_sources=("notes",)),
+            {"kh:ops/restore.md#Restore%20drills"},
+        ),
+    ],
+)
+def test_runtime_intersects_sources_before_dispatch(
+    vault: tuple[Repository, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    allowed: tuple[str, ...],
+    policy: FilterPolicy,
+    expected: set[str],
+) -> None:
+    repository, _ = vault
+    outcome = _recall(build_runtime(repository.root), repository, POLICY)
+    assert outcome.hits and outcome.segments
+    runtime = build_runtime(repository.root, allowed_sources=allowed)
+    handles = NoteSectionLocator.handles
+
+    def checked(self: NoteSectionLocator, hit: Any) -> bool:
+        if not any(ref.startswith("kh:") for ref in expected):
+            pytest.fail("denied notes reached locator dispatch")
+        return handles(self, hit)
+
+    monkeypatch.setattr(NoteSectionLocator, "handles", checked)
+    pack = runtime.assemble_evidence(repository, "q", outcome, policy=policy)
+    assert {item.ref for item in pack.items} == expected
+    assert (pack.degraded, pack.partial) == ((), False)
+
+
+def test_runtime_hidden_missing_and_cross_tenant_notes_match(
+    vault: tuple[Repository, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository, root = vault
+    runtime = build_runtime(repository.root)
+    outcome = replace(_recall(runtime, repository, POLICY), hits=())
+    assert outcome.segments
+    note = root / "ops/restore.md"
+    note.write_text(note.read_text("utf-8").replace("public", "local-private"), "utf-8")
+    hidden = runtime.assemble_evidence(repository, "q", outcome, policy=POLICY)
+    note.unlink()
+    missing = runtime.assemble_evidence(repository, "q", outcome, policy=POLICY)
+
+    def refuse(*args: Any) -> bool:
+        pytest.fail("tenant mismatch reached locator dispatch")
+
+    monkeypatch.setattr(MemoryFileLocator, "handles", refuse)
+    other = build_runtime(repository.root, tenant="other")
+    cross = other.assemble_evidence(repository, "q", outcome, policy=FilterPolicy(tenant="other"))
+    mismatch = runtime.assemble_evidence(
+        repository, "q", outcome, policy=FilterPolicy(tenant="other")
+    )
+    assert (hidden.items, hidden.degraded, hidden.partial) == ((), (), False)
+    assert hidden == missing == cross == mismatch
+
+
+def test_unlabeled_memory_retains_legacy_output_label(vault: tuple[Repository, Path]) -> None:
+    repository, _ = vault
+    runtime = build_runtime(repository.root)
+    outcome = _outcome(_memory("m-restore"))
+    (item,) = runtime.assemble_evidence(repository, "q", outcome, policy=POLICY).items
+    assert item.privacy == "local-private"
+    restricted = build_runtime(repository.root, clearance=frozenset({"public", "shared"}))
+    assert not restricted.assemble_evidence(repository, "q", outcome, policy=POLICY).items
+
+
+def test_assembly_preserves_fixture_files_and_search_is_unchanged(
     vault: tuple[Repository, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repository, _ = vault
@@ -478,6 +689,8 @@ def test_assembling_evidence_writes_nothing_and_search_is_unchanged(
         raise AssertionError("search must not assemble evidence")
 
     monkeypatch.setattr(EvidenceAssembler, "assemble", refuse)
+    default = runtime.search("restore drill", limit=5)
+    assert default["results"] and "evidence" not in default
     for mode in ("fts", "two_stage"):
         payload = runtime.search("restore drill", limit=5, mode=mode)
         assert payload["results"] and "evidence" not in payload

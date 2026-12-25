@@ -148,6 +148,21 @@ class NotesIndexSectionMap:
             connection.close()
         return None if row is None else str(row[0])
 
+    def indexed_line_count(self, path: str, *, sha256: str) -> int | None:
+        """EOF of this exact version, unknown on indexes predating line counts."""
+        try:
+            connection = self._open()
+            try:
+                row = connection.execute(
+                    "SELECT line_count FROM notes WHERE path = ? AND content_hash = ?",
+                    (path, sha256),
+                ).fetchone()
+            finally:
+                connection.close()
+        except sqlite3.Error:
+            return None
+        return row[0] if row is not None and isinstance(row[0], int) else None
+
     def sections(self, path: str, *, sha256: str) -> Sequence[SectionRow] | None:
         try:
             connection = self._open()

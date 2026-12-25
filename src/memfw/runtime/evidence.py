@@ -88,7 +88,11 @@ class EvidenceItem:
 
 @dataclass(frozen=True, slots=True)
 class EvidencePack:
-    """The assembled answer for one query."""
+    """The assembled answer for one query.
+
+    Scope and upstream partial are trusted search metadata. Scope may include
+    pre-filter counts and must not cross a permission boundary verbatim.
+    """
 
     query: str
     tier: str
@@ -166,8 +170,26 @@ def locate_note_span(
     return section_map.node_span(path, anchor, sha256=sha256, next_sibling_line=bound)
 
 
+_LOCATOR_NAMES = frozenset({"memory", "notes", "attachments"})
+_LOCATOR_CODES = frozenset(
+    {
+        "unindexed",
+        "index_changed",
+        "section_missing",
+        "no_span",
+        "no_locator",
+        "stale",
+        "unreadable",
+    }
+)
+
+
+def _locator_name(name: str) -> str:
+    return name if type(name) is str and name in _LOCATOR_NAMES else "unknown"
+
+
 class LocatorError(Exception):
-    """A hit could not be located. ``code`` is a fixed code, safe to return."""
+    """Internal locator failure. Only allowlisted diagnostics reach the pack."""
 
     def __init__(self, code: str) -> None:
         super().__init__(code)
@@ -179,7 +201,8 @@ class SpanLocator(Protocol):
 
     ``None`` means the caller may not see the source as it is now; the hit is
     left out without a trace, as search does. A failure raises (``LocatorError``
-    for a known reason) and is reported in ``EvidencePack.degraded``.
+    for a known reason). Unreadable sources are indistinguishable from hidden
+    ones in the pack. Other failures are reported in ``EvidencePack.degraded``.
     ``snippet`` is the whole located text: the assembler applies the cap.
     """
 
@@ -253,7 +276,15 @@ class NoteSectionLocator:
         if start is None:
             raise LocatorError("section_missing")
         if stale:
-            span = self._map.node_span(hit.path, start, sha256=sha256)
+            # The old rows stop at the last non-blank line of each chunk.
+            # Use the same bounds as fresh evidence, never the live file's EOF.
+            bound = min((row.start_line for row in rows if row.start_line > start), default=None)
+            if bound is None:
+                eof = self._map.indexed_line_count(hit.path, sha256=sha256)
+                if eof is None:
+                    raise LocatorError("no_span")
+                bound = eof + 1
+            span = self._map.node_span(hit.path, start, sha256=sha256, next_sibling_line=bound)
         else:
             span = locate_note_span(self._map, hit.path, start, sha256=sha256, text=note.text)
         if span is None or span.start is None:
@@ -304,8 +335,12 @@ class MemoryFileLocator:
         assert isinstance(hit, RecallHit)
         relative = f"memories/{hit.memory_id}.md"
         path = self._root / relative
-        # The same refusals as the vault resolver: a bad id, a symlink.
-        if MemoryPathResolver.memory_id_of(relative) != hit.memory_id or path.is_symlink():
+        # Match the vault resolver before opening anything that could block.
+        if (
+            MemoryPathResolver.memory_id_of(relative) != hit.memory_id
+            or path.is_symlink()
+            or not path.is_file()
+        ):
             raise LocatorError("unreadable")
         try:
             raw = path.read_bytes()
@@ -339,9 +374,11 @@ class EvidenceAssembler:
     and the two lists are merged by the fusion scores they already have (memory
     first on a tie). Nothing is re-ranked, so a ``reranker`` is refused for now.
 
-    * One hit failing never fails the pack: it is left out and its
-      ``<locator>:<code>`` is in ``degraded`` (``error`` for an unexpected
-      exception, ``no_locator`` when nothing handles the hit).
+    * Hidden and unreadable hits are silently omitted. Other failures omit
+      just the failed hit and add ``<locator>:<code>`` to ``degraded``
+      (``error`` for an unexpected exception, ``no_locator`` for an unhandled hit).
+    * Runtime's optional ``allow_segment_source`` and the caller's source filters
+      are both enforced before requesting a locator for a segment.
     * A stale item stays in the pack with an empty snippet, plus
       ``<locator>:stale`` in ``degraded``.
     * At most ``max_items`` items (later hits are not read at all) and
@@ -357,6 +394,7 @@ class EvidenceAssembler:
         max_items: int = 20,
         snippet_chars: int = 1200,
         reranker: Reranker | None = None,
+        allow_segment_source: Callable[[str], bool] | None = None,
     ) -> None:
         if max_items < 0 or snippet_chars < 0:
             raise ValueError("max_items and snippet_chars must be >= 0")
@@ -364,6 +402,7 @@ class EvidenceAssembler:
         self.max_items = max_items
         self.snippet_chars = snippet_chars
         self.reranker = reranker
+        self._allow_segment_source = allow_segment_source
 
     def assemble(
         self,
@@ -380,15 +419,28 @@ class EvidenceAssembler:
         for hit in heapq.merge(*ranked, key=lambda hit: -hit.score):
             if len(items) >= self.max_items:
                 break
-            name = hit.source if isinstance(hit, SegmentHit) else "memory"
+            if isinstance(hit, SegmentHit) and (
+                (
+                    self._allow_segment_source is not None
+                    and not self._allow_segment_source(hit.source)
+                )
+                or (policy.source and hit.source != policy.source)
+                or (policy.allowed_sources and hit.source not in policy.allowed_sources)
+            ):
+                continue
+            name = _locator_name(hit.source) if isinstance(hit, SegmentHit) else "memory"
             try:
                 locator = next((each for each in self.locators if each.handles(hit)), None)
                 if locator is None:
                     raise LocatorError("no_locator")
-                name = locator.name
+                name = _locator_name(locator.name)
                 item = locator.locate(hit, policy=policy)
             except LocatorError as exc:
-                degraded[f"{name}:{exc.code}"] = None
+                code = exc.code
+                if type(code) is not str or code not in _LOCATOR_CODES:
+                    code = "error"
+                if code != "unreadable":  # no admission decision was possible
+                    degraded[f"{name}:{code}"] = None
                 continue
             except Exception:  # noqa: BLE001 - one bad source must not lose the others
                 degraded[f"{name}:error"] = None

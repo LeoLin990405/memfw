@@ -321,6 +321,7 @@ class ParsedNote:
     links: list[str]
     course: str
     sections: list[ParsedSection] = field(default_factory=list)
+    line_count: int = 0  # absolute EOF, including trailing blank lines
 
 
 @dataclass(frozen=True)
@@ -745,6 +746,7 @@ def parse_markdown(path: Path, root: Path) -> ParsedNote:
         links=links,
         course=course,
         sections=sections,
+        line_count=offset + len(lines),
     )
 
 
@@ -1329,7 +1331,8 @@ class NotesIndex:
                     frontmatter TEXT NOT NULL,
                     tags TEXT NOT NULL,
                     course TEXT NOT NULL,
-                    tags_json TEXT
+                    tags_json TEXT,
+                    line_count INTEGER
                 );
                 CREATE TABLE IF NOT EXISTS sections (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1356,6 +1359,9 @@ class NotesIndex:
                 # ``tags`` stays space-joined for older readers; ``tags_json``
                 # keeps tags that contain spaces intact.
                 connection.execute("ALTER TABLE notes ADD COLUMN tags_json TEXT")
+            if self._column_or_null(connection, "line_count") == "NULL":
+                # Old rows have no trustworthy EOF until this version reads them.
+                connection.execute("ALTER TABLE notes ADD COLUMN line_count INTEGER")
             self._use_stored_tokenizer(connection)
             connection.execute(
                 "INSERT OR REPLACE INTO meta(key,value) VALUES ('fts_tokenizer',?)",
@@ -1587,10 +1593,14 @@ class NotesIndex:
             seen.add(note.path)
             reread.add(note.path)
             row = connection.execute(
-                "SELECT id,content_hash FROM notes WHERE path=?", (note.path,)
+                "SELECT id,content_hash,line_count FROM notes WHERE path=?", (note.path,)
             ).fetchone()
             if row is not None and row["content_hash"] == note.content_hash:
                 if not reparse or self._refresh_frontmatter(connection, int(row["id"]), note):
+                    if row["line_count"] != note.line_count:
+                        connection.execute(
+                            "UPDATE notes SET line_count=? WHERE id=?", (note.line_count, row["id"])
+                        )
                     self._refresh_section_lines(connection, int(row["id"]), note)
                     counts["unchanged"] += 1
                     continue
@@ -1600,8 +1610,8 @@ class NotesIndex:
                 self._delete_note(connection, int(row["id"]))
             cursor = connection.execute(
                 "INSERT INTO notes("
-                "path,title,content_hash,mtime,frontmatter,tags,course,tags_json"
-                ") VALUES (?,?,?,?,?,?,?,?)",
+                "path,title,content_hash,mtime,frontmatter,tags,course,tags_json,line_count"
+                ") VALUES (?,?,?,?,?,?,?,?,?)",
                 (
                     note.path,
                     note.title,
@@ -1611,6 +1621,7 @@ class NotesIndex:
                     " ".join(note.tags),
                     note.course,
                     json.dumps(note.tags, ensure_ascii=False),
+                    note.line_count,
                 ),
             )
             note_id = int(cursor.lastrowid or 0)

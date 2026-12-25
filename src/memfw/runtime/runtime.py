@@ -3274,7 +3274,8 @@ class Runtime:
         """Locate the hits of a ``build_recall_kernel(...).search(...)`` outcome.
 
         Opt-in: ``search`` does not call it, and no interface exposes it yet.
-        Read-only: nothing is indexed, warmed or access-logged. ``policy`` is the
+        No indexing, warming or access logging. Runtime configuration may be
+        cached and SQLite may use sidecars on a read-only connection. ``policy`` is the
         one the search ran under. Every source is read again, so what the caller
         may see is checked again on that text: this Runtime's tenant, sources and
         clearance, then ``policy`` (tenant, source, privacy, status, validity).
@@ -3289,11 +3290,15 @@ class Runtime:
 
         from .evidence import (
             EvidenceAssembler,
+            EvidencePack,
             MemoryFileLocator,
             NoteSectionLocator,
             SpanLocator,
         )
         from .section_map import NotesIndexSectionMap
+
+        if policy.tenant != self.tenant:
+            return EvidencePack(query, outcome.tier, (), outcome.scope, outcome.partial, ())
 
         root = repository.root
         vault_yaml = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
@@ -3316,6 +3321,13 @@ class Runtime:
                 unified=True,
             )
 
+        # Drop known denials before dispatch: a tenant mismatch would otherwise
+        # look like an absent notes locator. Memory sources require the document.
+        def allow_segment_source(source: str) -> bool:
+            if self.allowed_sources and source not in self.allowed_sources:
+                return False
+            return source != "notes" or wiring.notes is None or wiring.notes.tenant == self.tenant
+
         locators: list[SpanLocator] = [MemoryFileLocator(root, admit=admit_memory)]
         schemes = self._notes_schemes(repository, wiring)
         if schemes is not None:
@@ -3328,7 +3340,12 @@ class Runtime:
 
             section_map = NotesIndexSectionMap(notes.db, notes.root)
             locators.append(NoteSectionLocator(section_map, tenant=notes.tenant, admit=admit_note))
-        assembler = EvidenceAssembler(locators, max_items=max_items, snippet_chars=snippet_chars)
+        assembler = EvidenceAssembler(
+            locators,
+            max_items=max_items,
+            snippet_chars=snippet_chars,
+            allow_segment_source=allow_segment_source,
+        )
         return assembler.assemble(query, outcome, policy=policy)
 
     def _filter_policy(
