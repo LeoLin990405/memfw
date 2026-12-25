@@ -60,8 +60,9 @@ _ATT_ID = re.compile(r"^att-[A-Za-z0-9][A-Za-z0-9_-]{0,123}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _TENANT = re.compile(r"^[A-Za-z0-9_.:@+-]{0,128}$")
 _NODE_ID = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
-_HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
-_FENCE = re.compile(r"^[ \t]{0,3}(```|~~~)")
+# Match notes and QMD literally, including trailing hashes in section names.
+_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _SPACE = re.compile(r"\s+")
 _UNSAFE = frozenset("\"'<>`\\%#")
 
@@ -414,6 +415,29 @@ def note_level(text: str, operator: str) -> str:
     return level if level in PRIVACY_LEVELS else "local-private"
 
 
+# Keep these helpers local so the standalone wheel needs no kernel import.
+def _opens_fence(line: str) -> tuple[str, int] | None:
+    """The fence character and length ``line`` opens, or ``None``."""
+
+    match = _FENCE_OPEN_RE.match(line)
+    if match is None:
+        return None
+    run, info = match.group(1), match.group(2)
+    if run[0] == "`" and "`" in info:
+        return None
+    return run[0], len(run)
+
+
+def _closes_fence(line: str, char: str, length: int) -> bool:
+    """True when ``line`` closes a ``char`` fence of at least ``length``."""
+
+    text = line.lstrip(" ")
+    if len(line) - len(text) > 3:
+        return False
+    run = len(text) - len(text.lstrip(char))
+    return run >= length and not text[run:].strip()
+
+
 def markdown_structure(text: str) -> list[dict[str, Any]]:
     """PageIndex-shaped nodes from ATX headings (outside fenced code), no text."""
 
@@ -421,17 +445,17 @@ def markdown_structure(text: str) -> list[dict[str, Any]]:
     _, start, _ = _frontmatter_block(text)
     roots: list[dict[str, Any]] = []
     stack: list[tuple[int, dict[str, Any]]] = []
-    fence: str | None = None
+    fence: tuple[str, int] | None = None
     counter = 0
     for number, line in enumerate(lines[start:], start + 1):
-        opened = _FENCE.match(line)
-        if opened:
-            marker = opened.group(1)
-            fence = None if fence == marker else (fence or marker)
+        if fence is not None:
+            if _closes_fence(line, *fence):
+                fence = None
             continue
+        fence = _opens_fence(line)
         if fence is not None:
             continue
-        match = _HEADING.match(line.strip())
+        match = _HEADING.match(line)
         if not match:
             continue
         try:

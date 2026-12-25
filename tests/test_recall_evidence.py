@@ -18,8 +18,8 @@ a long section keeps the section's ``start_line`` and the last chunk ends on the
 section's last text line; a preamble starts on its first body line (older indexes
 stored 0 and a one-line-short end, and are rewritten in place by the next
 ``NotesIndex.index`` run). A ``#`` line inside a code fence is neither a section
-for the notes index nor a node for PageIndex; on harder fences than the fixture
-below the two parsers still disagree. ``node_span`` without ``next_sibling_line``
+for the notes index nor a node for PageIndex. The fence corpus below also
+checks QMD's heading at each line. ``node_span`` without ``next_sibling_line``
 returns the index's own range; the assembler path always passes the bound.
 """
 
@@ -164,9 +164,9 @@ def test_pageindex_and_notes_index_agree_on_this_simple_fenced_fixture(
 ) -> None:
     """The notes index stopped reading a ``#`` line inside a fence as a heading.
 
-    Only this fixture is pinned: on harder fences (a four-backtick opener, a
-    one-line code span) the two parsers still disagree, which is a separate
-    change for PageIndex.
+    Keep the original simple line anchors alongside the three-way cases below,
+    which cover longer fences and one-line code spans. QMD also checks the
+    active heading on every line inside and after each fence.
     """
     tree = pytest.importorskip("memfw_adapter_pageindex.tree")
     _, root, _ = indexed
@@ -606,3 +606,55 @@ def test_legacy_preamble_is_none_through_locate_note_span(tmp_path: Path) -> Non
     assert locate(3) == EvidenceSpan("lines", 3, 4, sha)  # headings are not affected
     index.index(root)
     assert locate(0) == EvidenceSpan("lines", 1, 2, sha)  # repaired by the next run
+
+
+@pytest.mark.parametrize(
+    ("middle", "visible"),
+    [
+        ("````py\n```\n# Hidden\n````", False),
+        ("```\n~~~\n# Hidden\n```", False),
+        ("~~~\n```\n# Hidden\n~~~~", False),
+        ("   ~~~~info\n  ~~~\n# Hidden\n ~~~~~\t", False),
+        ("  ```py\n``` not closed\n# Hidden\n   ```", False),
+        ("~~~\n    ~~~\n# Hidden\n~~~", False),
+        ("    ```\n# Visible", True),
+        ("\t~~~\n# Visible", True),
+        ("```code```\n# Visible", True),
+        ("   # Indented\n# Visible", True),
+    ],
+)
+def test_three_way_fence_headings(tmp_path: Path, middle: str, visible: bool) -> None:
+    lines = ["# Start", *middle.splitlines(), "body", "## End", "tail"]
+    expected = {1: "Start", len(lines) - 1: "End"}
+    if visible:
+        expected[len(lines) - 3] = "Visible"
+    _assert_heading_parity(tmp_path, lines, expected)
+
+
+@pytest.mark.parametrize("opener", ["````", "~~~"])
+def test_three_way_unclosed_fence(tmp_path: Path, opener: str) -> None:
+    _assert_heading_parity(
+        tmp_path, ["# Start", opener, "# Hidden", "## Still hidden"], {1: "Start"}
+    )
+
+
+@pytest.mark.parametrize("title", ["C#", "Tag##", "Name #", "Name ##", "Name #####"])
+def test_three_way_trailing_hashes(tmp_path: Path, title: str) -> None:
+    _assert_heading_parity(tmp_path, [f"## {title}  ", "body"], {1: title})
+
+
+def _assert_heading_parity(tmp_path: Path, lines: list[str], expected: dict[int, str]) -> None:
+    from memfw_adapter_pageindex.tree import markdown_structure
+    from memfw_adapter_qmd.paths import heading_at
+
+    text = "\n".join(lines)
+    path = tmp_path / "parity.md"
+    path.write_text(text, encoding="utf-8")
+    sections = parse_markdown(path, tmp_path).sections
+    assert [(s.start_line, s.heading) for s in sections] == sorted(expected.items())
+    nodes = _flat(markdown_structure(text))
+    assert [(n["line_num"], n["title"]) for n in nodes] == sorted(expected.items())
+    heading = ""
+    for number in range(1, len(lines) + 1):
+        heading = expected.get(number, heading)
+        assert heading_at(lines, number, body_start=0) == heading, number
