@@ -612,14 +612,24 @@ caller holds hashes to `sha256`.
   early; a heading without body text has no row and is crossed. Fenced `#` lines also
   count as headings in the index but not in PageIndex's tree. Pass the tree's sibling
   `line_num` when this matters.
-- **Degraded.** `None` (never an exception) when the index is missing, stale or does
-  not know the path/hash, when the text does not hash to `sha256`, when `line_num < 0`,
-  when the preamble is requested but the index still holds a legacy `start_line = 0`
-  preamble, or when the bound is not above the anchor. The assembler records the locator
-  as degraded and drops the span.
-- **Not yet shipped.** `EvidenceAssembler.assemble()` still raises `NotImplementedError`
-  and there is no `memfw evidence search` command yet; that CLI is planned, **not
-  implemented**, and is not part of any release.
+- **Opt-in assembly.** `EvidenceAssembler.assemble()` and `Runtime.assemble_evidence()`
+  build an `EvidencePack` from an existing recall outcome. They locate whole memory
+  files and indexed note sections, preserve the order within each fused list, and cap
+  item count and snippet length. Supplying a reranker raises `NotImplementedError`.
+  Default search is unchanged. There is no evidence CLI command or MCP tool yet.
+- **Stale sections.** `locate_note_span()` returns `None` if it cannot verify the source
+  version or establish a valid span. When a visible note changes, the assembler keeps
+  the indexed hash and range, clears the snippet and reports `notes:stale`. The range
+  ends just before the next distinct indexed start or at the indexed file's last line.
+  Older indexes lack `notes.line_count` until the next indexing pass. A stale final
+  section with unknown EOF is omitted with `notes:no_span`.
+- **Visibility and diagnostics.** Runtime and caller restrictions both apply. Hidden
+  and unreadable files are omitted silently. Direct locators can report `unreadable`
+  for trusted internal diagnostics. Other failures omit the item and add a fixed code
+  to `degraded`. The pack preserves upstream `partial` and also sets it for any
+  degradation. Treat upstream `scope` counts as internal search metadata and omit
+  them across permission boundaries. Assembly does no indexing or access logging.
+  Runtime may cache configuration and SQLite may use WAL sidecars.
 
 Attachment proxy segments (MM2b) are not path refs: `ProxyProvider` returns
 `ref_kind="attachment_segment"` candidates (`<prx-id>:<n>`) and `ProxySegmentResolver(index,
@@ -980,7 +990,10 @@ had to work around. These are facts about the current code, not planned changes.
 - **A bare `Coordinator` treats an unlabeled memory as public.** Without a `privacy` field
   or tag, `meta_from_document` declares no privacy, which the recall policy classes as
   `none`. The vault's `legacy_privacy_default` (MM0) is applied by the runtime's clearance
-  (`Runtime.privacy_admits`) on every exit, not by the coordinator.
+  (`Runtime.privacy_admits`) on every exit, not by the coordinator. Evidence follows
+  both rules. With no Runtime clearance restriction, an unlabeled memory can pass the
+  default recall policy and carry the legacy `local-private` label in the pack.
+  An explicit `local-private` declaration fails that same default recall policy.
 - **The total deadline is shared with resolve.** The two_stage call has one deadline
   (`total_timeout`, 4 s by default) for recall *and* resolve. An adapter whose
   `timeout_seconds` reaches it (the key accepts up to 30 s) leaves the resolvers no time

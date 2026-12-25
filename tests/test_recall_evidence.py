@@ -33,6 +33,8 @@ from pathlib import Path
 import pytest
 
 from memfw.notes.index import NotesIndex, ParsedNote, parse_markdown
+from memfw.recall.kernel import TieredOutcome
+from memfw.recall.policy import FilterPolicy
 from memfw.runtime.evidence import (
     EvidenceAssembler,
     EvidenceItem,
@@ -82,15 +84,17 @@ def _flat(nodes: list[dict]) -> list[dict]:
     return out
 
 
-def test_contracts_are_frozen_and_the_assembler_is_a_shell() -> None:
+def test_contracts_are_frozen_and_an_empty_outcome_gives_an_empty_pack() -> None:
     span = EvidenceSpan("lines", 3, 9, "ab" * 32)
     with pytest.raises(AttributeError):
         span.start = 4  # type: ignore[misc]
     assert {EvidenceItem, EvidencePack}  # importable, S1 only fixes the shape
     assembler = EvidenceAssembler([], max_items=5)
     assert (assembler.max_items, assembler.snippet_chars, assembler.locators) == (5, 1200, ())
-    with pytest.raises(NotImplementedError):
-        assembler.assemble("q", None, policy=None)  # type: ignore[arg-type]
+    outcome = TieredOutcome(found=False, hits=(), partial=False, scope=())
+    assert assembler.assemble("q", outcome, policy=FilterPolicy()) == EvidencePack(
+        query="q", tier="balanced", items=(), scope=(), partial=False, degraded=()
+    )
     assert isinstance(NotesIndexSectionMap, type)
     assert SectionMapReader and SectionRow
 
