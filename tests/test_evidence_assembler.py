@@ -694,3 +694,78 @@ def test_assembly_preserves_fixture_files_and_search_is_unchanged(
     for mode in ("fts", "two_stage"):
         payload = runtime.search("restore drill", limit=5, mode=mode)
         assert payload["results"] and "evidence" not in payload
+
+
+def test_legacy_preamble_without_line_range_is_degraded(notes: Notes) -> None:
+    with closing(sqlite3.connect(notes.map.db)) as db:
+        db.execute("UPDATE sections SET start_line = 0, end_line = 0 WHERE heading = ''")
+        db.commit()
+    hit = _segment("c/front.md", "")
+    with pytest.raises(LocatorError, match="^no_span$"):
+        notes.locator().locate(hit, policy=POLICY)
+    pack = notes.pack(hit)
+    assert (pack.items, pack.degraded, pack.partial) == ((), ("notes:no_span",), True)
+
+
+def test_index_disappears_after_hash_lookup(notes: Notes, monkeypatch: pytest.MonkeyPatch) -> None:
+    hit = _segment("c/plain.md", "A")
+    notes.write(hit.path, "# A\nnew body\n")
+    # The old hash is still available, but neither version has readable rows.
+    monkeypatch.setattr(notes.map, "sections", lambda path, *, sha256: None)
+    with pytest.raises(LocatorError, match="^index_changed$"):
+        notes.locator().locate(hit, policy=POLICY)
+    pack = notes.pack(hit)
+    assert (pack.items, pack.degraded, pack.partial) == ((), ("notes:index_changed",), True)
+
+
+def test_stale_locator_keeps_tenant_and_withholds_live_text(notes: Notes) -> None:
+    hit = _segment("c/plain.md", "A")
+    notes.write(hit.path, "# A\nchanged since indexing\n")
+    locator = NoteSectionLocator(notes.map, tenant="team", admit=lambda _: "public")
+    item = locator.locate(hit, policy=FilterPolicy(tenant="team"))
+    assert item is not None and item.stale
+    assert item.snippet == ""
+    assert item.tenant == "team"
+
+
+@pytest.mark.parametrize(
+    ("filename_id", "document_id", "suffix"),
+    [
+        ("m.1", "m.1", b""),  # Matches the document but violates the vault naming rule.
+        ("m-1", "M-1", b""),  # Independent of filesystem case sensitivity.
+        ("m-1", "m-1", b"\xff"),
+    ],
+)
+def test_memory_locator_rejects_invalid_files(
+    tmp_path: Path, filename_id: str, document_id: str, suffix: bytes
+) -> None:
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    repository.add("Title", "body", memory_id="m-1")
+    directory = repository.root / "memories"
+    raw = (directory / "m-1.md").read_bytes()
+    (directory / f"{filename_id}.md").write_bytes(
+        raw.replace(b"m-1", document_id.encode()) + suffix
+    )
+    locator = MemoryFileLocator(repository.root, admit=lambda *_: "public")
+    with pytest.raises(LocatorError, match="^unreadable$"):
+        locator.locate(_memory(filename_id), policy=POLICY)
+
+
+def test_whole_memory_keeps_stricter_sensitivity_and_no_heading(
+    vault: tuple[Repository, Path],
+) -> None:
+    repository, _ = vault
+    path = repository.root / "memories" / "m-restore.md"
+    path.write_bytes(
+        path.read_bytes().replace(
+            b"---\n", b"---\nprivacy: public\nsensitivity: local-private\n", 1
+        )
+    )
+    runtime = build_runtime(repository.root)
+    policy = FilterPolicy(privacy_clearance=frozenset({"none", "local-private"}))
+    (item,) = runtime.assemble_evidence(
+        repository, "q", _outcome(_memory("m-restore")), policy=policy
+    ).items
+    assert item.privacy == "local-private"
+    assert item.heading_path == ()
