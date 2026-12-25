@@ -11,7 +11,7 @@ import re
 import sys
 import threading
 from collections import deque
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,6 +54,8 @@ _DIR_NAMES = ("memfw", "fleet-memory")
 def _forms(path: str) -> tuple[str, ...]:
     """``path`` as written (absolute) and with symlinks resolved, normalised."""
 
+    # macOS normcase preserves case. Case aliases can bypass this guard on
+    # insensitive volumes. Folding globally would misclassify sensitive mounts.
     try:
         plain = os.path.normcase(os.path.abspath(path))
     except (OSError, ValueError):
@@ -83,9 +85,96 @@ def _home_forms() -> tuple[str, ...]:
 
 _HOME_FORMS: tuple[str, ...] = _home_forms()
 
+
+def _reader_default_roots() -> tuple[str, ...]:
+    """Every registered reader's ``default_roots``, taken from the registry.
+
+    Derived, never hand-written: a reader added later is protected without
+    touching this file. Readers only read their store, so these roots are
+    raw, unredacted transcripts that must stay on the machine.
+    """
+
+    from memfw.history.sources import READERS
+
+    relatives: list[str] = []
+    for reader in READERS.values():
+        for relative in reader.default_roots:
+            if relative not in relatives:
+                relatives.append(relative)
+    return tuple(relatives)
+
+
+def _transcript_candidate(relative: str, home: str) -> str | None:
+    """``relative`` as an absolute path under ``home``; ``None`` when unresolvable.
+
+    ``~``/``~/…`` forms expand against the protected home root (never the
+    ambient ``HOME``); ``~user`` forms use the passwd database.
+    """
+
+    raw = relative.strip()
+    if not raw:
+        return None
+    if raw == "~" or raw.startswith(("~/", "~\\")):
+        return os.path.abspath(os.path.join(home, raw[1:].lstrip("/\\")))
+    if raw.startswith("~"):
+        try:
+            expanded = os.path.expanduser(raw)
+        except (OSError, ValueError):
+            return None
+        return os.path.abspath(expanded) if os.path.isabs(expanded) else None
+    if os.path.isabs(raw):
+        return os.path.abspath(raw)
+    return os.path.abspath(os.path.join(home, raw))
+
+
+def transcript_root_forms(
+    relatives: Iterable[str] | None = None,
+    homes: Iterable[str] | None = None,
+) -> tuple[str, ...]:
+    """Absolute, resolved forms of reader transcript roots under ``homes``."""
+
+    if relatives is None:
+        relatives = _reader_default_roots()
+    roots = tuple(homes) if homes is not None else _home_roots()
+    forms: list[str] = []
+    for relative in relatives:
+        for home in roots:
+            candidate = _transcript_candidate(relative, home)
+            if candidate is None:
+                raise ValueError(f"uncovered reader root: cannot resolve {relative!r}")
+            for form in _forms(candidate):
+                if form not in forms:
+                    forms.append(form)
+    return tuple(forms)
+
+
+try:
+    from memfw.history.sources import WORKER_HOMES
+
+    _WORKER_DIRS = _home_path_forms(os.fspath(WORKER_HOMES))
+    #: Reader transcript roots as declared by the registry (relative, ``~`` or absolute).
+    TRANSCRIPT_ROOT_RELATIVES: tuple[str, ...] = _reader_default_roots()
+    PROTECTED_TRANSCRIPT_DIRS = transcript_root_forms(TRANSCRIPT_ROOT_RELATIVES)
+    #: The autouse fixture refuses to run tests with incomplete protection.
+    TRANSCRIPT_ROOTS_ERROR: str | None = None
+except Exception as exc:  # pragma: no cover - a failed derivation must stay visible
+    _WORKER_DIRS = ()
+    TRANSCRIPT_ROOT_RELATIVES = ()
+    PROTECTED_TRANSCRIPT_DIRS = ()
+    TRANSCRIPT_ROOTS_ERROR = f"{type(exc).__name__}: {exc}"
+
 #: Each protected data dir (reads, listings, and writes blocked), absolute and resolved.
-PROTECTED_DIRS: tuple[str, ...] = tuple(
+_BASE_PROTECTED_DIRS: tuple[str, ...] = tuple(
     dict.fromkeys(form for name in _DIR_NAMES for form in _home_path_forms(".local", "share", name))
+)
+PROTECTED_DIRS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        _BASE_PROTECTED_DIRS
+        + PROTECTED_TRANSCRIPT_DIRS
+        # MiniMax reads its runtime index beside the transcript root.
+        + _home_path_forms(".minimax", "v2", "sqlite")
+        + _WORKER_DIRS
+    )
 )
 #: Protected per-user dirs where mutations are blocked while read-only listing remains allowed.
 PROTECTED_WRITE_DIRS: tuple[str, ...] = _home_path_forms("Library", "LaunchAgents")
