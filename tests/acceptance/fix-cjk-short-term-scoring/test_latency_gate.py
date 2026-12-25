@@ -23,26 +23,10 @@ Readings this suite had to fix (both are recorded in the report):
   per setting and mode; the suite takes 10 queries x 5 repetitions, paired
   back-to-back on the same vault.
 
-Which attempts count, and how they are judged (`_decide`; the 150 ms limit is the
-same on every path):
-
-* An attempt is *invalid* when load1 is >= 15 before or after it, or when a fixed
-  CPU probe interleaved with the samples ran far slower than its calibrated speed
-  on this machine.  Validity never looks at the measured delta.  An invalid
-  attempt is kept in the record, never judged, and repeated after a pause.
-* A first valid attempt within the limit passes, as it always did.
-* A first valid attempt over the limit is neither accepted nor thrown away: the
-  gate measures until it has three valid attempts and judges the p95 delta of
-  *all their samples pooled*.  This is not min-of-N: the slow samples of every
-  valid attempt stay in the sample that is judged.
-* If invalid attempts use up the budget first, the valid ones are judged as they
-  are, so a lone attempt over the limit still fails.
-* Three invalid attempts and no valid one: the verdict is "未判定" and the test is
-  *skipped* with a CI warning.  The spec says such a run is not a failure; it is
-  not a pass either.
-
-Every attempt's raw samples and environment go to the JSON record, whatever the
-verdict (see `_record_path`).
+A segment whose load1 is >= 15 before or after the measurement is discarded and
+measured again (at most three attempts). The first valid attempt decides the
+gate, including when its p95 delta exceeds 150 ms. If all attempts are invalid,
+the test records "未判定" and fails with an environment/measurement error.
 
 The two scenarios the acceptance card allows to be skipped (a 2-second window and
 a pending transaction) are not needed here: the 2-second window is constructible
@@ -74,18 +58,7 @@ REPEATS_PER_QUERY = 5
 LIMIT = 10
 GATE_MS = 150.0
 LOAD_LIMIT = 15.0
-#: Valid attempts pooled when the first valid one is over the limit.
-CONFIRM_ATTEMPTS = 3
-#: Invalid attempts after which the gate stops measuring.
-MAX_INVALID = 3
-#: Pause after the first, second, ... invalid attempt (load1 is a 1-minute mean).
-BACKOFF_SECONDS = (30.0, 60.0)
-#: Probes per calibration; the baseline is the fastest calibration median so far.
-CALIBRATION_PROBES = 40
-#: An attempt is invalid when its median probe is this many times the baseline.
-#: Wide on purpose: it is checked against one laptop only, and a bound that is too
-#: tight for the CI runners would skip the gate there.  Tighten it from CI records.
-PROBE_ENVELOPE = 2.0
+MAX_ATTEMPTS = 3
 SETTINGS = ("off", "bm25")
 
 QUERIES = cjk_vault.PERF_QUERIES
@@ -179,54 +152,15 @@ def _assert_the_two_settings_take_different_paths(
     return differing
 
 
-_PROBE_TEXT = "短词检索时延探针" * 4000
+def _sample_order(query_index: int, repeat: int) -> tuple[str, str]:
+    """Alternate AB/BA by query and repeat so each query covers both orders."""
+    return ("off", "bm25") if (query_index + repeat) % 2 == 0 else ("bm25", "off")
 
 
-def _probe() -> float:
-    """Milliseconds for a fixed CPU workload that runs no product code.
-
-    Only the second pass is timed, so refilling the CPU caches is not counted.
-    Probes between searches still ran up to 1.27 times the calibrated time on a
-    quiet laptop; the envelope has to stay clear of that.
-    """
-    start = 0.0
-    for _ in range(2):
-        start = time.perf_counter()
-        for needle in ("检索", "时延", "探针", "缺席"):
-            for _ in range(20):
-                _PROBE_TEXT.count(needle)
-        sum(index * index for index in range(20_000))
-    return (time.perf_counter() - start) * 1000.0
-
-
-def _calibrate() -> float:
-    return _median([_probe() for _ in range(CALIBRATION_PROBES)])
-
-
-def _read(path: str) -> str | None:
-    try:
-        return Path(path).read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
-
-
-def _environment() -> dict[str, Any]:
-    """Host counters around an attempt; the Linux-only ones are None elsewhere."""
-    stat = _read("/proc/stat")
-    return {
-        "loadavg": list(os.getloadavg()),
-        "cpu_times": stat.splitlines()[0] if stat else None,  # field 8 is steal
-        "pressure": {name: _read(f"/proc/pressure/{name}") for name in ("cpu", "io", "memory")},
-        "cgroup_cpu_stat": _read("/sys/fs/cgroup/cpu.stat"),
-    }
-
-
-def _measure(vault: Path, *, clearance: str | None, fleet: bool) -> list[dict[str, Any]]:
-    """Paired off/bm25 samples on one vault, with both admission caches warm.
-
-    One row per pair.  A probe runs before each timed call, so it treats the two
-    settings alike.
-    """
+def _measure(
+    vault: Path, *, clearance: str | None, fleet: bool, alternate_order: bool = True
+) -> list[dict[str, Any]]:
+    """Paired off/bm25 samples on one vault, with both admission caches warm."""
     gateways = {setting: _gateway(vault, setting, clearance=clearance, fleet=fleet) for setting in SETTINGS}
     for setting, instance in gateways.items():
         for query in QUERIES[:2]:
@@ -235,20 +169,33 @@ def _measure(vault: Path, *, clearance: str | None, fleet: bool) -> list[dict[st
 
     rows: list[dict[str, Any]] = []
     for repeat in range(REPEATS_PER_QUERY):
-        for query in QUERIES:
-            row: dict[str, Any] = {"query": query, "repeat": repeat, "load1": os.getloadavg()[0]}
-            for setting in SETTINGS:
-                probe = _probe()
+        for query_index, query in enumerate(QUERIES):
+            pair: dict[str, float] = {}
+            order = _sample_order(query_index, repeat) if alternate_order else SETTINGS
+            load_at_pair = os.getloadavg()[0]
+            for setting in order:
                 cpu_start = time.process_time()
                 call, elapsed = _timed(gateways[setting], query, setting)
-                cpu = (time.process_time() - cpu_start) * 1000.0
+                cpu_elapsed = (time.process_time() - cpu_start) * 1000.0
                 assert not call.is_error, f"{query!r} ({setting}) 报错: {call.text[:200]!r}"
                 assert call.ids, f"{query!r} ({setting}) 没有命中，时延样本退化"
                 if setting == "bm25":
                     codes = [code for code in call.errors if code.startswith("cjk_short_scoring")]
                     assert not codes, f"{query!r} 在 bm25 下联合打分被跳过或失败: {codes}"
-                row[setting] = {"ms": elapsed, "cpu_ms": cpu, "probe_ms": probe}
-            rows.append(row)
+                pair[setting] = elapsed
+                pair[f"{setting}_cpu_ms"] = cpu_elapsed
+            rows.append({
+                "query": query,
+                "query_index": query_index,
+                "repeat": repeat,
+                "order": list(order),
+                "load1": load_at_pair,
+                "off_ms": pair["off"],
+                "bm25_ms": pair["bm25"],
+                "off_cpu_ms": pair["off_cpu_ms"],
+                "bm25_cpu_ms": pair["bm25_cpu_ms"],
+                "paired_delta_ms": pair["bm25"] - pair["off"],
+            })
     return rows
 
 
@@ -271,11 +218,28 @@ def _record_path(tmp_path: Path, suffix: str) -> Path:
     return target
 
 
-def _statistics(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    samples = {setting: [row[setting]["ms"] for row in rows] for setting in SETTINGS}
-    paired = [row["bm25"]["ms"] - row["off"]["ms"] for row in rows]
-    return {
-        "samples_per_setting": len(rows),
+def _summarise(
+    rows: list[dict[str, Any]],
+    *,
+    load_before: float,
+    load_after: float,
+    elapsed_seconds: float,
+    attempt: int,
+) -> dict[str, Any]:
+    samples = {
+        "off": [row["off_ms"] for row in rows],
+        "bm25": [row["bm25_ms"] for row in rows],
+    }
+    paired = [row["paired_delta_ms"] for row in rows]
+    off_p95 = _percentile(samples["off"], 0.95)
+    bm25_p95 = _percentile(samples["bm25"], 0.95)
+    summary: dict[str, Any] = {
+        "attempt": attempt,
+        "load1_before": load_before,
+        "load1_after": load_after,
+        "elapsed_seconds": elapsed_seconds,
+        "rows": rows,
+        "samples_per_setting": len(samples["off"]),
         "settings": {
             setting: {
                 "p50_ms": _median(values),
@@ -285,7 +249,8 @@ def _statistics(rows: list[dict[str, Any]]) -> dict[str, Any]:
             }
             for setting, values in samples.items()
         },
-        "delta_p95_ms": _percentile(samples["bm25"], 0.95) - _percentile(samples["off"], 0.95),
+        "delta_p95_ms": bm25_p95 - off_p95,
+        "p95_ratio": bm25_p95 / off_p95 if off_p95 else None,
         "delta_p50_ms": _median(samples["bm25"]) - _median(samples["off"]),
         "paired_delta": {
             "median_ms": _median(paired),
@@ -293,126 +258,85 @@ def _statistics(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "pairs": len(paired),
         },
     }
+    return summary
 
 
-def _attempt(measure: Callable[[], list[dict[str, Any]]], baseline_ms: float) -> dict[str, Any]:
-    """One attempt: raw rows, their statistics, the environment, and its validity."""
-    before = _environment()
-    start = time.perf_counter()
-    rows = measure()
-    seconds = time.perf_counter() - start
-    after = _environment()
-    load_before, load_after = before["loadavg"][0], after["loadavg"][0]
-    probes = [row[setting]["probe_ms"] for row in rows for setting in SETTINGS]
-    ratio = _median(probes) / baseline_ms
-    reasons = []
-    if max(load_before, load_after) >= LOAD_LIMIT:
-        reasons.append(f"load1 {load_before:.2f}->{load_after:.2f} ≥ {LOAD_LIMIT}")
-    if ratio >= PROBE_ENVELOPE:
-        reasons.append(f"探针中位数是标定值的 {ratio:.2f} 倍 ≥ {PROBE_ENVELOPE}")
-    return {
-        **_statistics(rows),
-        "seconds": seconds,
-        "load1_before": load_before,
-        "load1_after": load_after,
-        "environment_before": before,
-        "environment_after": after,
-        "probe": {
-            "baseline_ms": baseline_ms,
-            "median_ms": _median(probes),
-            "p95_ms": _percentile(probes, 0.95),
-            "ratio": ratio,
-        },
-        "invalid_reasons": reasons,
-        "invalidated": bool(reasons),
-        "rows": rows,
-    }
-
-
-def _decide(attempts: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """The verdict on these attempts, or None to measure again (module docstring)."""
-    valid = [item for item in attempts if not item["invalidated"]]
-    exhausted = len(attempts) - len(valid) >= MAX_INVALID
-    if not valid:
-        return {"verdict": "未判定", "rule": "no-valid-attempt"} if exhausted else None
-    if valid[0]["delta_p95_ms"] <= GATE_MS:
-        return {"verdict": "通过", "rule": "first-valid", **_statistics(valid[0]["rows"])}
-    if len(valid) < CONFIRM_ATTEMPTS and not exhausted:
-        return None
-    pooled = _statistics([row for item in valid for row in item["rows"]])
-    verdict = "通过" if pooled["delta_p95_ms"] <= GATE_MS else "不通过"
-    return {"verdict": verdict, "rule": f"pooled-{len(valid)}-valid", **pooled}
-
-
-def _run_gate(
-    what: str,
+def _measure_until_valid(
     measure: Callable[[], list[dict[str, Any]]],
     *,
-    record: dict[str, Any],
-    target: Path,
-    announce: Callable[[str], None],
-    sleep: Callable[[float], None] = time.sleep,
-) -> None:
-    """Measure until `_decide` has a verdict, keep the record, then pass, fail or skip."""
+    load1: Callable[[], float] = lambda: os.getloadavg()[0],
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Retry only load-invalid measurements and stop at the first valid one."""
     attempts: list[dict[str, Any]] = []
-    decision: dict[str, Any] | None = None
-    baseline = float("inf")
-    try:
-        while decision is None:
-            if attempts and attempts[-1]["invalidated"]:
-                invalid = sum(item["invalidated"] for item in attempts)
-                sleep(BACKOFF_SECONDS[min(invalid, len(BACKOFF_SECONDS)) - 1])
-            baseline = min(baseline, _calibrate())
-            attempts.append({"attempt": len(attempts) + 1, **_attempt(measure, baseline)})
-            decision = _decide(attempts)
-    finally:
-        # Also when a measurement raised: the attempts so far are the evidence.
-        record = {
-            **record,
-            "gate_ms": GATE_MS,
-            "load_limit": LOAD_LIMIT,
-            "probe_envelope": PROBE_ENVELOPE,
-            "confirm_attempts": CONFIRM_ATTEMPTS,
-            "max_invalid": MAX_INVALID,
-            "attempts": attempts,
-            "decision": decision,
-            "verdict": decision["verdict"] if decision else "测量中断",
-        }
-        target.write_text(
-            json.dumps(record, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8"
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        load_before = load1()
+        started = time.monotonic()
+        rows = measure()
+        elapsed = time.monotonic() - started
+        load_after = load1()
+        summary = _summarise(
+            rows,
+            load_before=load_before,
+            load_after=load_after,
+            elapsed_seconds=elapsed,
+            attempt=attempt,
         )
+        summary["invalidated"] = max(load_before, load_after) >= LOAD_LIMIT
+        attempts.append(summary)
+        if not summary["invalidated"]:
+            return attempts, summary
+    return attempts, None
 
-    history = "; ".join(
-        f"#{item['attempt']} Δp95={item['delta_p95_ms']:.1f}ms "
-        f"load1 {item['load1_before']:.2f}->{item['load1_after']:.2f} "
-        f"probe×{item['probe']['ratio']:.2f} {item['seconds']:.0f}s"
-        + (f" 作废({', '.join(item['invalid_reasons'])})" if item["invalidated"] else "")
+
+def _write_record(target: Path, record: dict[str, Any]) -> None:
+    target.write_text(
+        json.dumps(record, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
+def _gate_record(
+    record: dict[str, Any], target: Path, accepted: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Write the record, then return a passing attempt or fail with evidence."""
+    attempts = record.get("attempts", [])
+    sample_dump = " | ".join(
+        f"#{item['attempt']} off_ms={[row['off_ms'] for row in item['rows']]} "
+        f"bm25_ms={[row['bm25_ms'] for row in item['rows']]}"
         for item in attempts
     )
-    if decision["verdict"] == "未判定":
-        message = f"{what}: 未判定，{len(attempts)} 次测量全部作废，时延门没有结论 [{history}]"
-        announce(f"::warning title=latency gate not judged::{message}")
-        pytest.skip(message)
-
-    message = (
-        f"{what}: Δp95={decision['delta_p95_ms']:.1f}ms 门限={GATE_MS:.0f}ms "
-        f"off p95={decision['settings']['off']['p95_ms']:.1f}ms "
-        f"bm25 p95={decision['settings']['bm25']['p95_ms']:.1f}ms "
-        f"paired median={decision['paired_delta']['median_ms']:.1f}ms "
-        f"rule={decision['rule']} verdict={decision['verdict']} [{history}]"
+    history = "; ".join(
+        f"#{item['attempt']} load1={item['load1_before']:.2f}->{item['load1_after']:.2f} "
+        f"off_p95={item['settings']['off']['p95_ms']:.1f}ms "
+        f"bm25_p95={item['settings']['bm25']['p95_ms']:.1f}ms "
+        f"ratio={item['p95_ratio']} delta={item['delta_p95_ms']:.1f}ms "
+        f"threshold={GATE_MS:.1f}ms invalidated={item['invalidated']}"
+        for item in attempts
     )
-    announce(f"[latency-gate] {message}")
-    assert decision["delta_p95_ms"] <= GATE_MS, f"bm25 相对 off 的 p95 增量超限: {message}"
+    if accepted is None:
+        record["verdict"] = "未判定"
+        _write_record(target, record)
+        pytest.fail(
+            f"测量环境/数据缺失：{MAX_ATTEMPTS} 次 attempt 均被 load1 作废；"
+            f"已记录未判定结果到 {target}（不是产品性能判定）；"
+            f"attempts: {history}；原始样本: {sample_dump}",
+            pytrace=False,
+        )
+    passed = accepted["delta_p95_ms"] <= GATE_MS
+    record["verdict"] = "通过" if passed else "不通过"
+    _write_record(target, record)
+    if passed:
+        return accepted
+    pytest.fail(
+        f"产品性能失败：bm25 相对 off 的 p95 增量 {accepted['delta_p95_ms']:.1f}ms "
+        f"超过 {GATE_MS:.1f}ms；attempts: {history}；原始样本: {sample_dump}；JSON: {target}",
+        pytrace=False,
+    )
 
 
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("arm", [name for name, _ in ARMS])
 def test_the_4k_section_latency_gate(
-    arm: str,
-    mode: str,
-    gate_vault: Path,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
+    arm: str, mode: str, gate_vault: Path, tmp_path: Path
 ) -> None:
     """Requirement: 联合打分时延门
     Scenario: 4k 节时延门
@@ -421,14 +345,16 @@ def test_the_4k_section_latency_gate(
     WHEN 用一组 CJK 短词查询各跑至少 50 次 off 与 bm25
     THEN 每种模式 bm25 的 p95 减 off 的 p95 ≤ 150 ms
     AND 报告记录测量前后 load1；任一段 load1 ≥ 15 时该段作废重测
-
-    作废、重测与判定的规则见模块 docstring；全部作废时 skip，不算通过。
     """
     clearance = dict(ARMS)[arm]
     fleet = mode == "fleet"
     what = f"{arm}/{mode}"
     live = _assert_the_two_settings_take_different_paths(
         gate_vault, clearance=clearance, fleet=fleet, what=what
+    )
+
+    attempts, accepted = _measure_until_valid(
+        lambda: _measure(gate_vault, clearance=clearance, fleet=fleet)
     )
 
     record = {
@@ -442,156 +368,30 @@ def test_the_4k_section_latency_gate(
             "tokenizer": surface.meta_value(gate_vault, "fts_tokenizer"),
         },
         "environment": cjk_matrix.env_key(),
+        "cpu_count": os.cpu_count(),
         "host": {
             "platform": platform.platform(),
             "python": platform.python_version(),
             "sqlite": sqlite3.sqlite_version,
-            "runner": os.environ.get("RUNNER_NAME"),
-            "image": os.environ.get("ImageVersion"),
         },
-        "cpu_count": os.cpu_count(),
         "queries": list(QUERIES),
         "repeats_per_query": REPEATS_PER_QUERY,
         "live_queries": live,
+        "gate_ms": GATE_MS,
+        "load_limit": LOAD_LIMIT,
+        "attempts": attempts,
     }
+    target = _record_path(tmp_path, f"{arm}-{mode}")
+    accepted = _gate_record(record, target, accepted)
 
-    def announce(line: str) -> None:
-        # Past pytest's capture: a passing or skipped gate must show in the CI log.
-        with capsys.disabled():
-            print(f"\n{line}", flush=True)
-
-    _run_gate(
-        what,
-        lambda: _measure(gate_vault, clearance=clearance, fleet=fleet),
-        record=record,
-        target=_record_path(tmp_path, f"{arm}-{mode}"),
-        announce=announce,
+    print(
+        f"[latency-gate] {what}: off p95={accepted['settings']['off']['p95_ms']:.1f}ms "
+        f"bm25 p95={accepted['settings']['bm25']['p95_ms']:.1f}ms "
+        f"Δp95={accepted['delta_p95_ms']:.1f}ms "
+        f"paired median={accepted['paired_delta']['median_ms']:.1f}ms "
+        f"load1 {accepted['load1_before']:.2f}->{accepted['load1_after']:.2f} "
+        f"verdict={record['verdict']} record={target}"
     )
-
-
-# --- the decision rules, on synthetic samples ----------------------------------
-
-
-def _rows(delta: float, *, slow: int = 0, slow_by: float = 400.0) -> list[dict[str, Any]]:
-    """50 pairs `delta` ms apart; the last `slow` bm25 samples are `slow_by` ms slower."""
-    return [
-        {
-            "off": {"ms": 1000.0 + index, "probe_ms": 1.0},
-            "bm25": {
-                "ms": 1000.0 + index + delta + (slow_by if index >= 50 - slow else 0.0),
-                "probe_ms": 1.0,
-            },
-        }
-        for index in range(50)
-    ]
-
-
-@pytest.fixture
-def run_rules(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[..., dict[str, Any]]:
-    """Run the gate on scripted attempts: (rows, load1, probe slowdown) each."""
-
-    def run(*script: tuple[list[dict[str, Any]], float, float]) -> dict[str, Any]:
-        steps = iter(script)
-        load = [0.0]
-        out: dict[str, Any] = {"sleeps": [], "lines": [], "outcome": "passed"}
-        monkeypatch.setattr(os, "getloadavg", lambda: (load[0], load[0], load[0]))
-        monkeypatch.setitem(globals(), "_calibrate", lambda: 1.0)
-
-        def measure() -> list[dict[str, Any]]:
-            rows, load[0], slowdown = next(steps)
-            for row in rows:
-                for setting in SETTINGS:
-                    row[setting]["probe_ms"] = slowdown
-            return rows
-
-        def sleep(seconds: float) -> None:
-            out["sleeps"].append(seconds)
-            load[0] = 0.0
-
-        target = tmp_path / "record.json"
-        try:
-            _run_gate(
-                "rules", measure, record={}, target=target,
-                announce=out["lines"].append, sleep=sleep,
-            )
-        except AssertionError:
-            out["outcome"] = "failed"
-        except pytest.skip.Exception:
-            out["outcome"] = "skipped"
-        assert next(steps, None) is None, "the gate stopped before the script ended"
-        out["record"] = json.loads(target.read_text(encoding="utf-8"))
-        assert len(out["record"]["attempts"]) == len(script)
-        assert all(len(item["rows"]) == 50 for item in out["record"]["attempts"])
-        return out
-
-    return run
-
-
-def test_the_gate_limit_is_the_one_in_the_spec() -> None:
-    assert GATE_MS == 150.0
-
-
-def test_a_first_valid_attempt_within_the_limit_passes(run_rules: Callable[..., Any]) -> None:
-    out = run_rules((_rows(150.0), 1.0, 1.0))
-    assert (out["outcome"], out["record"]["decision"]["rule"]) == ("passed", "first-valid")
-
-
-def test_one_noisy_attempt_is_measured_again_and_outvoted(run_rules: Callable[..., Any]) -> None:
-    noisy = _rows(20.0, slow=4)
-    assert _statistics(noisy)["delta_p95_ms"] > GATE_MS
-    out = run_rules((noisy, 1.0, 1.0), (_rows(20.0), 1.0, 1.0), (_rows(20.0), 1.0, 1.0))
-    assert (out["outcome"], out["record"]["decision"]["rule"]) == ("passed", "pooled-3-valid")
-    assert out["record"]["decision"]["samples_per_setting"] == 150
-
-
-def test_a_steady_regression_fails(run_rules: Callable[..., Any]) -> None:
-    out = run_rules(*[(_rows(151.0), 1.0, 1.0)] * 3)
-    assert (out["outcome"], out["record"]["verdict"]) == ("failed", "不通过")
-
-
-def test_a_tail_regression_fails_although_the_best_attempt_is_clean(
-    run_rules: Callable[..., Any],
-) -> None:
-    """The case min-of-attempts would let through."""
-    out = run_rules(
-        (_rows(20.0, slow=6), 1.0, 1.0), (_rows(20.0), 1.0, 1.0), (_rows(20.0, slow=6), 1.0, 1.0)
-    )
-    assert min(item["delta_p95_ms"] for item in out["record"]["attempts"]) <= GATE_MS
-    assert out["outcome"] == "failed"
-
-
-@pytest.mark.parametrize(
-    ("load", "slowdown"), [(LOAD_LIMIT, 1.0), (1.0, PROBE_ENVELOPE)], ids=["load1", "probe"]
-)
-def test_all_attempts_invalid_is_a_visible_skip(
-    run_rules: Callable[..., Any], load: float, slowdown: float
-) -> None:
-    out = run_rules(*[(_rows(20.0), load, slowdown)] * MAX_INVALID)
-    assert (out["outcome"], out["record"]["verdict"]) == ("skipped", "未判定")
-    assert out["sleeps"] == list(BACKOFF_SECONDS)
-    assert out["lines"][-1].startswith("::warning ")
-
-
-def test_an_invalid_attempt_is_never_judged(run_rules: Callable[..., Any]) -> None:
-    out = run_rules((_rows(900.0), LOAD_LIMIT, 1.0), (_rows(20.0), 1.0, 1.0))
-    assert (out["outcome"], out["record"]["decision"]["rule"]) == ("passed", "first-valid")
-
-
-def test_an_exceedance_that_cannot_be_confirmed_still_fails(run_rules: Callable[..., Any]) -> None:
-    out = run_rules((_rows(200.0), 1.0, 1.0), *[(_rows(20.0), LOAD_LIMIT, 1.0)] * MAX_INVALID)
-    assert (out["outcome"], out["record"]["decision"]["rule"]) == ("failed", "pooled-1-valid")
-
-
-def test_an_interrupted_measurement_keeps_the_attempts_so_far(tmp_path: Path) -> None:
-    calls = iter([_rows(900.0)])
-    target = tmp_path / "record.json"
-    with pytest.raises(StopIteration):
-        _run_gate(
-            "rules", lambda: next(calls), record={}, target=target,
-            announce=lambda line: None, sleep=lambda seconds: None,
-        )
-    record = json.loads(target.read_text(encoding="utf-8"))
-    assert (record["verdict"], len(record["attempts"])) == ("测量中断", 1)
 
 
 def test_the_10k_section_latency_is_recorded(ten_k_vault: Path, tmp_path: Path) -> None:
@@ -610,16 +410,27 @@ def test_the_10k_section_latency_is_recorded(ten_k_vault: Path, tmp_path: Path) 
         _assert_the_two_settings_take_different_paths(
             ten_k_vault, clearance=clearance, fleet=fleet, what=what
         )
-        summary = _attempt(
-            lambda fleet=fleet: _measure(ten_k_vault, clearance=clearance, fleet=fleet),
-            _calibrate(),
+        load_before = os.getloadavg()[0]
+        started = time.monotonic()
+        rows = _measure(
+            ten_k_vault, clearance=clearance, fleet=fleet, alternate_order=False
         )
+        elapsed = time.monotonic() - started
+        load_after = os.getloadavg()[0]
+        summary = _summarise(
+            rows,
+            load_before=load_before,
+            load_after=load_after,
+            elapsed_seconds=elapsed,
+            attempt=1,
+        )
+        summary["invalidated"] = max(load_before, load_after) >= LOAD_LIMIT
         records[mode] = summary
         print(
             f"[latency-10k] {what}: off p95={summary['settings']['off']['p95_ms']:.1f}ms "
             f"bm25 p95={summary['settings']['bm25']['p95_ms']:.1f}ms "
             f"Δp95={summary['delta_p95_ms']:.1f}ms "
-            f"load1 {summary['load1_before']:.2f}->{summary['load1_after']:.2f}"
+            f"load1 {load_before:.2f}->{load_after:.2f}"
         )
 
     record = {
@@ -640,7 +451,99 @@ def test_the_10k_section_latency_is_recorded(ten_k_vault: Path, tmp_path: Path) 
         "verdict": "只记录",
     }
     target = _record_path(tmp_path, "10k")
-    target.write_text(
-        json.dumps(record, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    _write_record(target, record)
     assert json.loads(target.read_text(encoding="utf-8"))["verdict"] == "只记录"
+
+
+def test_sample_order_alternates_and_balances_each_query() -> None:
+    orders = [_sample_order(3, repeat) for repeat in range(REPEATS_PER_QUERY)]
+    assert orders == [
+        ("bm25", "off"), ("off", "bm25"), ("bm25", "off"),
+        ("off", "bm25"), ("bm25", "off"),
+    ]
+    all_orders = [
+        _sample_order(query, repeat)
+        for query in range(len(QUERIES))
+        for repeat in range(REPEATS_PER_QUERY)
+    ]
+    assert all_orders.count(("off", "bm25")) == 25
+    assert all_orders.count(("bm25", "off")) == 25
+
+
+def test_nearest_rank_p95_of_50_is_the_48th_value_and_gate_boundary() -> None:
+    values = [float(index) for index in range(1, 51)]
+    assert _percentile(values, 0.95) == 48.0
+    rows = [
+        {"off_ms": 1000.0 + index, "bm25_ms": 1150.0 + index, "paired_delta_ms": 150.0}
+        for index in range(50)
+    ]
+    summary = _summarise(
+        rows, load_before=0.0, load_after=0.0, elapsed_seconds=1.0, attempt=1
+    )
+    assert summary["delta_p95_ms"] == GATE_MS
+    assert summary["delta_p95_ms"] <= GATE_MS
+
+
+def _synthetic_rows(delta: float) -> list[dict[str, Any]]:
+    return [
+        {
+            "off_ms": 1000.0 + index,
+            "bm25_ms": 1000.0 + index + delta,
+            "paired_delta_ms": delta,
+        }
+        for index in range(len(QUERIES) * REPEATS_PER_QUERY)
+    ]
+
+
+def test_first_valid_over_limit_is_not_retried_or_averaged(tmp_path: Path) -> None:
+    calls = 0
+
+    def measure() -> list[dict[str, Any]]:
+        nonlocal calls
+        calls += 1
+        return _synthetic_rows(150.1)
+
+    loads = iter([1.0, 1.0])
+    attempts, accepted = _measure_until_valid(measure, load1=lambda: next(loads))
+    assert calls == 1
+    assert len(attempts) == 1
+    assert accepted is attempts[0]
+    with pytest.raises(pytest.fail.Exception, match="超过 150.0ms"):
+        _gate_record({"attempts": attempts}, tmp_path / "performance-failure.json", accepted)
+
+
+def test_invalid_attempt_then_valid_attempt_stops_after_first_valid(tmp_path: Path) -> None:
+    calls = 0
+
+    def measure() -> list[dict[str, Any]]:
+        nonlocal calls
+        calls += 1
+        return _synthetic_rows(200.0 if calls == 1 else 150.0)
+
+    loads = iter([LOAD_LIMIT, 1.0, 1.0, 1.0])
+    attempts, accepted = _measure_until_valid(measure, load1=lambda: next(loads))
+    assert calls == 2
+    assert len(attempts) == 2
+    assert attempts[0]["invalidated"] is True
+    assert accepted is attempts[1]
+    assert accepted["delta_p95_ms"] == GATE_MS
+    record = {"attempts": attempts}
+    accepted = _gate_record(record, tmp_path / "boundary.json", accepted)
+    assert accepted is attempts[1]
+    assert json.loads((tmp_path / "boundary.json").read_text(encoding="utf-8"))["verdict"] == "通过"
+
+
+def test_all_invalid_writes_undetermined_before_environment_failure(tmp_path: Path) -> None:
+    target = tmp_path / "invalid.json"
+    loads = iter([LOAD_LIMIT] * (MAX_ATTEMPTS * 2))
+    attempts, accepted = _measure_until_valid(
+        lambda: _synthetic_rows(20.0), load1=lambda: next(loads)
+    )
+    assert len(attempts) == MAX_ATTEMPTS
+    assert accepted is None
+    record = {"attempts": attempts}
+    with pytest.raises(pytest.fail.Exception, match="测量环境/数据缺失"):
+        _gate_record(record, target, accepted)
+    saved = json.loads(target.read_text(encoding="utf-8"))
+    assert saved["verdict"] == "未判定"
+    assert saved["attempts"] == record["attempts"]

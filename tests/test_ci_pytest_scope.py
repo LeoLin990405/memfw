@@ -286,6 +286,9 @@ def test_pr_scope_never_runs_the_record_only_node(
     assert runner.main(argv) == 0
     assert fake.isolated() == list(runner.TIMING_NODES)
     assert len(fake.rest()) == 1
+    rest_env = next(env for command, env in fake.calls if _is_rest(command))
+    assert rest_env is not None
+    assert rest_env[runner.LATENCY_RECORD_VAR] == str(reports / "cjk-latency-gate.json")
     assert not records.exists()
     manifest = _manifest(reports, 1)
     assert manifest["left_out_by_scope"] == list(runner.RECORD_ONLY_NODES)
