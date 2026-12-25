@@ -1,33 +1,48 @@
-"""Evidence contracts for the composed retrieval pipeline (design slice S1).
+"""Evidence for the composed retrieval pipeline: contracts, locators, assembler.
 
-Only data classes and Protocols live here. They sit in ``memfw.runtime`` (L4),
-not in ``memfw.ports`` or ``memfw.recall``: they type against recall's own types
-and the reranker, and ``memfw.recall`` may import only ``memfw.ports``, so the
-``memfw-ports`` pin and ``tests/test_port_versions.py`` stay untouched. Nothing
-here does I/O, imports a provider or changes the wire shape of ``Candidate`` /
-``RecallHit`` / ``SegmentHit``: an ``EvidencePack`` is built *after* fusion from
-an outcome the kernel already produced.
+This sits in ``memfw.runtime`` (L4), not in ``memfw.ports`` or
+``memfw.recall``: it types against recall's own types and the reranker, and
+``memfw.recall`` may import only ``memfw.ports``, so the ``memfw-ports`` pin and
+``tests/test_port_versions.py`` stay untouched. Nothing here imports a provider
+or changes the wire shape of ``Candidate`` / ``RecallHit`` / ``SegmentHit``: an
+``EvidencePack`` is built *after* fusion from an outcome the kernel already
+produced. The only I/O is the locators reading the source files (and the notes
+index, read-only).
 
 Spans are 1-based, inclusive, and carry the hash of the source file read when
 the span was located, so a later reader can tell a stale span from a live one.
+
+Two identities are kept apart: fusion keys a hit by its stable id (memory id, or
+source + path + anchor), evidence by :attr:`EvidenceItem.key`, which changes
+when the content or the span does. The evidence key never reaches fusion.
 """
 
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+import heapq
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
+from ..core.errors import MemfwError
+from ..core.markdown_parse import parse_memory_markdown
+from ..recall.coordinator import RecallHit, SegmentHit
+from ..recall.policy import segment_verdict
+from ..recall.resolve import MemoryPathResolver
+
 if TYPE_CHECKING:
-    from ..recall.coordinator import RecallHit, SegmentHit
+    from ..core.models import MemoryDocument
     from ..recall.kernel import RecallOutcome, SourceScope, TieredOutcome
     from ..recall.policy import FilterPolicy
     from ..retrieval.rerank import Reranker
-    from .section_map import SectionMapReader
+    from .section_map import NotesIndexSectionMap, SectionMapReader
 
 SpanKind = Literal["lines", "pages", "whole"]
 EvidenceKind = Literal["memory", "note_section", "pdf_pages", "wiki_entry", "attachment_segment"]
+#: ``(kind, path, content_sha256, span.kind, start, end)``.
+EvidenceKey = tuple[EvidenceKind, str, str | None, SpanKind, int | None, int | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +71,19 @@ class EvidenceItem:
     via: tuple[str, ...]  # ("bm25s",) / ("sag:related",) / ("pageindex:walk", "wiki:w-...")
     privacy: str
     tenant: str
+    #: The source no longer hashes to ``span.content_sha256``: ``span`` is where the
+    #: index last saw the section, its lines must not be read from the live file.
     stale: bool
+
+    @property
+    def key(self) -> EvidenceKey:
+        """What this evidence is: a source version and a range in it.
+
+        Not the fusion key: an edit gives new evidence for the same fused hit.
+        """
+
+        span = self.span
+        return (self.kind, self.path, span.content_sha256, span.kind, span.start, span.end)
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,8 +94,8 @@ class EvidencePack:
     tier: str
     items: tuple[EvidenceItem, ...]
     scope: tuple[SourceScope, ...]  # passed through from the ``TieredOutcome`` unchanged
-    partial: bool
-    degraded: tuple[str, ...]  # names of locators that failed; codes only, no text
+    partial: bool  # the outcome's own flag, or anything in ``degraded``
+    degraded: tuple[str, ...]  # distinct ``<locator>:<code>``; codes only, no text
 
 
 def locate_note_span(
@@ -139,8 +166,22 @@ def locate_note_span(
     return section_map.node_span(path, anchor, sha256=sha256, next_sibling_line=bound)
 
 
+class LocatorError(Exception):
+    """A hit could not be located. ``code`` is a fixed code, safe to return."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 class SpanLocator(Protocol):
-    """Turns one fused hit into an ``EvidenceItem`` with a span, or ``None``."""
+    """Turns one fused hit into an ``EvidenceItem`` with a span.
+
+    ``None`` means the caller may not see the source as it is now; the hit is
+    left out without a trace, as search does. A failure raises (``LocatorError``
+    for a known reason) and is reported in ``EvidencePack.degraded``.
+    ``snippet`` is the whole located text: the assembler applies the cap.
+    """
 
     name: str
 
@@ -151,12 +192,162 @@ class SpanLocator(Protocol):
     ) -> EvidenceItem | None: ...
 
 
+class NoteSectionLocator:
+    """A notes ``SegmentHit`` → the lines of the section its resolver selected.
+
+    **This is the resolver's section, not the line a provider matched.** A
+    ``SegmentHit`` carries only ``path`` and ``anchor`` (the heading), so the
+    span is that whole section, up to the next indexed section start.
+
+    TODO(W3): a heading that occurs more than once in a note always means its
+    first section here, as in ``NotesSegmentResolver``. Telling them apart needs
+    the candidate's own location, which the coordinator does not pass on yet.
+
+    ``admit`` maps the text just read to its privacy level, or ``None`` when the
+    caller may not see it.
+    """
+
+    name = "notes"
+
+    def __init__(
+        self,
+        section_map: NotesIndexSectionMap,
+        *,
+        tenant: str,
+        admit: Callable[[str], str | None],
+    ) -> None:
+        self._map = section_map
+        self._tenant = tenant
+        self._admit = admit
+
+    def handles(self, hit: RecallHit | SegmentHit) -> bool:
+        return isinstance(hit, SegmentHit) and hit.source == "notes"
+
+    def locate(self, hit: RecallHit | SegmentHit, *, policy: FilterPolicy) -> EvidenceItem | None:
+        assert isinstance(hit, SegmentHit)
+        # Read once: privacy, hash, span and snippet all come from this text.
+        note = self._map.read_note(hit.path)
+        if note is None:
+            raise LocatorError("unreadable")
+        level = self._admit(note.text)
+        if (
+            level is None
+            or not segment_verdict(
+                source=hit.source, tenant=self._tenant, privacy=level, policy=policy
+            ).kept
+        ):
+            return None
+        sha256 = note.sha256
+        rows = self._map.sections(hit.path, sha256=sha256)
+        stale = rows is None
+        if rows is None:
+            indexed = self._map.indexed_sha256(hit.path)
+            if indexed is None:
+                raise LocatorError("unindexed")
+            if indexed != sha256:
+                sha256 = indexed
+                rows = self._map.sections(hit.path, sha256=sha256)
+            if rows is None:  # the index was rewritten between two reads of it
+                raise LocatorError("index_changed")
+        start = next((row.start_line for row in rows if row.heading == hit.anchor), None)
+        if start is None:
+            raise LocatorError("section_missing")
+        if stale:
+            span = self._map.node_span(hit.path, start, sha256=sha256)
+        else:
+            span = locate_note_span(self._map, hit.path, start, sha256=sha256, text=note.text)
+        if span is None or span.start is None:
+            raise LocatorError("no_span")
+        lines = [] if stale else note.text.splitlines(keepends=True)
+        return EvidenceItem(
+            ref=hit.ref,
+            kind="note_section",
+            path=hit.path,
+            heading_path=(hit.anchor,) if hit.anchor else (),
+            span=span,
+            snippet="".join(lines[span.start - 1 : span.end]),
+            score=hit.score,
+            providers=hit.providers,
+            ranks=hit.ranks,
+            via=hit.providers,
+            privacy=level,
+            tenant=self._tenant,
+            stale=stale,
+        )
+
+
+class MemoryFileLocator:
+    """A ``RecallHit`` → its whole Markdown file in the vault at ``root``.
+
+    ``content_sha256`` is the hash of the raw file bytes, the ``content_hash`` of
+    a search row without its ``sha256:`` prefix; the snippet is the body, without
+    frontmatter, parsed from the same bytes. A fused memory hit names no source
+    version, so there is nothing to compare with here and ``stale`` is always
+    false: a later reader compares ``content_sha256`` with the file.
+
+    ``admit`` maps the document just read to its privacy level, or ``None`` when
+    the caller may not see it.
+    """
+
+    name = "memory"
+
+    def __init__(
+        self, root: Path, *, admit: Callable[[MemoryDocument, FilterPolicy], str | None]
+    ) -> None:
+        self._root = root
+        self._admit = admit
+
+    def handles(self, hit: RecallHit | SegmentHit) -> bool:
+        return isinstance(hit, RecallHit)
+
+    def locate(self, hit: RecallHit | SegmentHit, *, policy: FilterPolicy) -> EvidenceItem | None:
+        assert isinstance(hit, RecallHit)
+        relative = f"memories/{hit.memory_id}.md"
+        path = self._root / relative
+        # The same refusals as the vault resolver: a bad id, a symlink.
+        if MemoryPathResolver.memory_id_of(relative) != hit.memory_id or path.is_symlink():
+            raise LocatorError("unreadable")
+        try:
+            raw = path.read_bytes()
+            document = parse_memory_markdown(raw.decode("utf-8"), expected_id=hit.memory_id)
+        except (OSError, ValueError, MemfwError):
+            raise LocatorError("unreadable") from None
+        level = self._admit(document, policy)
+        if level is None:
+            return None
+        return EvidenceItem(
+            ref=f"mem:{hit.memory_id}",
+            kind="memory",
+            path=relative,
+            heading_path=(),
+            span=EvidenceSpan("whole", None, None, hashlib.sha256(raw).hexdigest()),
+            snippet=document.body,
+            score=hit.score,
+            providers=hit.providers,
+            ranks=hit.ranks,
+            via=hit.providers,
+            privacy=level,
+            tenant=document.tenant,
+            stale=False,
+        )
+
+
 class EvidenceAssembler:
     """Runs the locators over a fused outcome and returns an ``EvidencePack``.
 
-    TODO(S3): S1 ships the signature only. The assembly (locator dispatch,
-    hash re-check, snippet cut, stale marking, ``max_items`` cap, optional
-    rerank) is implemented in slice S3, together with the three locators.
+    Order is the outcome's: memory hits and segments each keep their own order
+    and the two lists are merged by the fusion scores they already have (memory
+    first on a tie). Nothing is re-ranked, so a ``reranker`` is refused for now.
+
+    * One hit failing never fails the pack: it is left out and its
+      ``<locator>:<code>`` is in ``degraded`` (``error`` for an unexpected
+      exception, ``no_locator`` when nothing handles the hit).
+    * A stale item stays in the pack with an empty snippet, plus
+      ``<locator>:stale`` in ``degraded``.
+    * At most ``max_items`` items (later hits are not read at all) and
+      ``snippet_chars`` characters per snippet. Items with the same evidence key
+      count once.
+    * ``outcome.events`` (the separate change-event list) is not assembled.
     """
 
     def __init__(
@@ -167,6 +358,8 @@ class EvidenceAssembler:
         snippet_chars: int = 1200,
         reranker: Reranker | None = None,
     ) -> None:
+        if max_items < 0 or snippet_chars < 0:
+            raise ValueError("max_items and snippet_chars must be >= 0")
         self.locators = tuple(locators)
         self.max_items = max_items
         self.snippet_chars = snippet_chars
@@ -179,4 +372,38 @@ class EvidenceAssembler:
         *,
         policy: FilterPolicy,
     ) -> EvidencePack:
-        raise NotImplementedError("EvidenceAssembler.assemble is implemented in slice S3")
+        if self.reranker is not None:
+            raise NotImplementedError("reranking evidence is not implemented")
+        ranked: tuple[Sequence[RecallHit | SegmentHit], ...] = (outcome.hits, outcome.segments)
+        items: dict[EvidenceKey, EvidenceItem] = {}
+        degraded: dict[str, None] = {}  # an ordered set
+        for hit in heapq.merge(*ranked, key=lambda hit: -hit.score):
+            if len(items) >= self.max_items:
+                break
+            name = hit.source if isinstance(hit, SegmentHit) else "memory"
+            try:
+                locator = next((each for each in self.locators if each.handles(hit)), None)
+                if locator is None:
+                    raise LocatorError("no_locator")
+                name = locator.name
+                item = locator.locate(hit, policy=policy)
+            except LocatorError as exc:
+                degraded[f"{name}:{exc.code}"] = None
+                continue
+            except Exception:  # noqa: BLE001 - one bad source must not lose the others
+                degraded[f"{name}:error"] = None
+                continue
+            if item is None:
+                continue
+            if item.stale:
+                degraded[f"{name}:stale"] = None
+            snippet = "" if item.stale else item.snippet[: self.snippet_chars]
+            items.setdefault(item.key, replace(item, snippet=snippet))
+        return EvidencePack(
+            query=query,
+            tier=outcome.tier,
+            items=tuple(items.values()),
+            scope=outcome.scope,
+            partial=outcome.partial or bool(degraded),
+            degraded=tuple(degraded),
+        )

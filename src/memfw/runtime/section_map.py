@@ -74,6 +74,14 @@ class SectionRow:
     hash: str
 
 
+@dataclass(frozen=True, slots=True)
+class NoteText:
+    """One read of a note: ``sha256`` is the hash of exactly this ``text``."""
+
+    text: str
+    sha256: str
+
+
 class SectionMapReader(Protocol):
     def sections(self, path: str, *, sha256: str) -> Sequence[SectionRow] | None:
         """The note's rows, or ``None`` when ``sha256`` is not the indexed hash."""
@@ -93,7 +101,8 @@ class NotesIndexSectionMap:
     """``SectionMapReader`` over a ``NotesIndex`` SQLite file, opened ``mode=ro``.
 
     ``root`` is the notes root the index was built from; it is only used by
-    :meth:`file_sha256` to hash a note the way the index does. Every call opens
+    :meth:`read_note` (and :meth:`file_sha256`) to read and hash a note the way
+    the index does. Every call opens
     and closes its own read-only connection; any SQLite error (missing file,
     hot journal, unknown schema) is "cannot confirm" and returns ``None``.
     """
@@ -102,8 +111,13 @@ class NotesIndexSectionMap:
         self.db = Path(db)
         self.root = Path(root)
 
-    def file_sha256(self, path: str) -> str | None:
-        """SHA-256 of ``root/path`` as the index computes ``content_hash``."""
+    def read_note(self, path: str) -> NoteText | None:
+        """``root/path``, read once, with its hash as the index computes ``content_hash``.
+
+        The hash covers the whole decoded text (UTF-8, newlines translated), so
+        for a CRLF file it is not the hash of the raw bytes. Slice the returned
+        ``text``; reading the file again could give another version.
+        """
         target = self.root / path
         if not note_file_inside_root(target, self.root):
             return None
@@ -111,7 +125,28 @@ class NotesIndexSectionMap:
             text = target.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return None
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+        return NoteText(text, hashlib.sha256(text.encode("utf-8")).hexdigest())
+
+    def file_sha256(self, path: str) -> str | None:
+        """SHA-256 of ``root/path`` as the index computes ``content_hash``."""
+        note = self.read_note(path)
+        return None if note is None else note.sha256
+
+    def indexed_sha256(self, path: str) -> str | None:
+        """The whole-file hash the index holds for ``path``; ``None`` when unknown."""
+        try:
+            connection = self._open()
+        except sqlite3.Error:
+            return None
+        try:
+            row = connection.execute(
+                "SELECT content_hash FROM notes WHERE path = ?", (path,)
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        finally:
+            connection.close()
+        return None if row is None else str(row[0])
 
     def sections(self, path: str, *, sha256: str) -> Sequence[SectionRow] | None:
         try:
