@@ -2,6 +2,8 @@
 
 import json
 from dataclasses import asdict
+from hashlib import sha256
+from shutil import copytree
 
 import pytest
 
@@ -24,12 +26,16 @@ def test_flat_copy_includes_sibling_eof_and_empty_heading(bank):
     assert not bank["q22"].gold and bank["q22"].forbidden == ("f2",)
 
 
-@pytest.mark.parametrize("damage", ["hash", "bounds", "heading", "duplicate", "escape"])
-def test_reject_drift_before_scoring(tmp_path, monkeypatch, damage):
-    from shutil import copytree
-
+@pytest.fixture
+def fixture_copy(tmp_path, monkeypatch):
     root = copytree(cases.FIXTURE, tmp_path / "copy")
     monkeypatch.setattr(cases, "FIXTURE", root)
+    return root
+
+
+@pytest.mark.parametrize("damage", ["hash", "bounds", "heading", "duplicate", "escape"])
+def test_reject_drift_before_scoring(fixture_copy, damage):
+    root = fixture_copy
     path = root / "sections.json"
     catalog = json.loads(path.read_text())
     if damage == "hash":
@@ -44,6 +50,69 @@ def test_reject_drift_before_scoring(tmp_path, monkeypatch, damage):
         catalog["harbor.md"]["sections"]["h1"][key] = value
     path.write_text(json.dumps(catalog))
     with pytest.raises(ValueError):
+        cases.load_fixture()
+
+
+@pytest.mark.parametrize(
+    ("filename", "key"),
+    [("replay.json", "q23"), ("sections.json", "start"), ("qrels.jsonl", "id")],
+)
+def test_duplicate_json_key_cannot_publish(fixture_copy, tmp_path, monkeypatch, filename, key):
+    path = fixture_copy / filename
+    raw = path.read_text()
+    if filename == "replay.json":
+        raw = raw.rstrip()[:-1] + ', "q23": {"ranked_ids": []}}'
+    else:
+        # Keep the original value last so a permissive decoder sees a valid fixture.
+        raw = raw.replace(f'"{key}":', f'"{key}":null,"{key}":', 1)
+    path.write_text(raw)
+    output = tmp_path / "run"
+    monkeypatch.setattr("sys.argv", ["replay", str(output)])
+    with pytest.raises(ValueError, match=f"duplicate JSON key: {key}"):
+        ledger.main()
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(("qid", "replacement"), [("q24", None), ("q03", "q99")])
+def test_matching_but_wrong_v1_ids_cannot_publish(
+    fixture_copy, tmp_path, monkeypatch, qid, replacement
+):
+    path = fixture_copy / "qrels.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    replay = cases.load_replay()
+    if replacement is None:
+        rows = [row for row in rows if row["id"] != qid]
+        del replay[qid]
+    else:
+        next(row for row in rows if row["id"] == qid)["id"] = replacement
+        replay[replacement] = replay.pop(qid)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    (fixture_copy / "replay.json").write_text(json.dumps(replay))
+    output = tmp_path / "run"
+    monkeypatch.setattr("sys.argv", ["replay", str(output)])
+    with pytest.raises(ValueError, match="v1 question IDs"):
+        ledger.main()
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("damage", ["overwrite", "alias", "missing_heading", "missing_note"])
+def test_catalog_must_cover_each_physical_section_once(fixture_copy, damage):
+    path = fixture_copy / "sections.json"
+    catalog = json.loads(path.read_text())
+    note = catalog["harbor.md"]
+    vault = fixture_copy / "vault_copy"
+    if damage in ("overwrite", "alias"):
+        key = "h2" if damage == "overwrite" else "h5"
+        note["sections"][key] = note["sections"]["h1"]
+    elif damage == "missing_heading":
+        source = vault / "harbor.md"
+        data = source.read_bytes() + b"# Extra\n"
+        source.write_bytes(data)
+        note["content_sha256"] = sha256(data).hexdigest()
+    else:
+        (vault / "extra.md").write_text("# Extra\n")
+    path.write_text(json.dumps(catalog))
+    with pytest.raises(ValueError, match="section|catalog"):
         cases.load_fixture()
 
 

@@ -6,8 +6,10 @@ import json
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 
 FIXTURE = Path(__file__).parent / "fixture"
+V1_QUESTION_IDS = frozenset(f"q{i:02d}" for i in range(1, 25))
 
 
 @dataclass(frozen=True)
@@ -35,8 +37,24 @@ def _read(path: Path) -> bytes:
     return path.read_bytes()
 
 
-def load_replay() -> dict:
-    return json.loads(_read(FIXTURE / "replay.json"))
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key}")
+        obj[key] = value
+    return obj
+
+
+def _load_json(data: bytes) -> dict[str, Any]:
+    obj = json.loads(data, object_pairs_hook=_unique_object)
+    if not isinstance(obj, dict):
+        raise ValueError("expected a JSON object")
+    return obj
+
+
+def load_replay() -> dict[str, Any]:
+    return _load_json(_read(FIXTURE / "replay.json"))
 
 
 def load_fixture() -> tuple[list[Question], str]:
@@ -44,8 +62,11 @@ def load_fixture() -> tuple[list[Question], str]:
     vault = FIXTURE / "vault_copy"
     catalog = _read(FIXTURE / "sections.json")
     qrels = _read(FIXTURE / "qrels.jsonl")
+    notes = _load_json(catalog)
+    if vault.is_symlink() or notes.keys() != {p.name for p in vault.iterdir() if p.suffix == ".md"}:
+        raise ValueError("catalog must cover all fixture notes")
     sections = {}
-    for path, note in json.loads(catalog).items():
+    for path, note in notes.items():
         if Path(path).name != path or not path.endswith(".md"):
             raise ValueError("expected flat note path")
         data = _read(vault / path)
@@ -55,7 +76,8 @@ def load_fixture() -> tuple[list[Question], str]:
         lines = data.decode("utf-8").splitlines()
         starts = [n for n, line in enumerate(lines, 1) if line.startswith("# ")]
         ends = [n - 1 for n in starts[1:]] + [len(lines)]
-        bounds = dict(zip(starts, ends, strict=True))
+        # Each heading in this file must be claimed by exactly one section ID.
+        remaining = dict(zip(starts, ends, strict=True))
         for key, label in note["sections"].items():
             section = Section(key, path, content_sha256=digest, **label)
             if (
@@ -63,16 +85,19 @@ def load_fixture() -> tuple[list[Question], str]:
                 or key in sections
                 or type(section.start) is not int
                 or type(section.end) is not int
-                or bounds.get(section.start) != section.end
+                or remaining.get(section.start) != section.end
                 or lines[section.start - 1] != "# " + section.heading
             ):
                 raise ValueError(f"invalid section: {key}")
+            del remaining[section.start]
             sections[key] = section
+        if remaining:
+            raise ValueError(f"uncatalogued section in {path} at line {min(remaining)}")
 
     questions = []
     seen = set()
     for line in qrels.splitlines():
-        row = json.loads(line)
+        row = _load_json(line)
         qid, query = row["id"], row["query"]
         gold, forbidden, old = row["gold"], row["forbidden"], row["old"]
         for ids in (gold, forbidden, old):
@@ -90,5 +115,7 @@ def load_fixture() -> tuple[list[Question], str]:
         questions.append(
             Question(qid, query, tuple(sections[i] for i in gold), tuple(forbidden), tuple(old))
         )
+    if seen != V1_QUESTION_IDS:
+        raise ValueError("expected v1 question IDs q01..q24")
     # Catalog pins the exact bytes of every referenced note.
     return questions, sha256(catalog + b"\0" + qrels).hexdigest()
