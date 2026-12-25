@@ -54,8 +54,10 @@ RECORD_ONLY_NODES = (
     "test_the_10k_section_latency_is_recorded",
 )
 
-# Where the latency suite writes its JSON record when set (see _record_path in
-# tests/acceptance/fix-cjk-short-term-scoring/test_latency_gate.py).
+# Where the latency suite writes its JSON records when set (see _record_path in
+# tests/acceptance/fix-cjk-short-term-scoring/test_latency_gate.py). The 10k
+# record-only node writes to --record-dir; the 4k gate runs with the rest and
+# writes to --report-dir, which CI uploads for every shard, pass or fail.
 LATENCY_RECORD_VAR = "MEMFW_LATENCY_GATE_RECORD"
 LATENCY_RECORD_NAME = "cjk-latency-gate.json"
 
@@ -213,7 +215,7 @@ def rest_command(files: Sequence[str] = (), junit: Path | None = None) -> list[s
 
 
 def record_env(record_dir: Path | None) -> dict[str, str] | None:
-    """The environment for a record-only node, or None to inherit it unchanged."""
+    """The environment that sends latency records to this directory; None inherits it unchanged."""
 
     if record_dir is None:
         return None
@@ -282,7 +284,8 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--report-dir",
         type=Path,
-        help="where this shard writes its junit reports and manifest (default: a temp dir)",
+        help="where this shard writes its junit reports, latency records and manifest "
+        "(default: a temp dir)",
     )
     return parser.parse_args(argv)
 
@@ -328,7 +331,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"with {len(TIMING_NODES) + len(RECORD_ONLY_NODES)} isolated nodes deselected",
             flush=True,
         )
-        rest_code = _run_pytest(rest_command(files, rest_junit))
+        rest_code = _run_pytest(rest_command(files, rest_junit), env=record_env(report_dir))
         codes.append(rest_code)
         print(f"remaining suite exit={rest_code}", flush=True)
         reported = junit_counts(rest_junit)["tests"] if rest_junit.is_file() else -1

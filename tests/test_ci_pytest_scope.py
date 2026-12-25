@@ -301,7 +301,11 @@ def test_full_scope_runs_the_record_only_node_alone_with_its_record_path(
     assert runner.main([*argv, "--record-dir", str(records), "--report-dir", str(tmp_path)]) == 0
     assert fake.isolated() == [*runner.TIMING_NODES, *runner.RECORD_ONLY_NODES]
     for command, env in fake.calls:
-        if _is_rest(command) or runner.RECORD_ONLY_NODES[0] not in command:
+        if _is_rest(command):
+            # The 4k latency gate runs here; its records go where CI always uploads.
+            assert env is not None
+            assert env[runner.LATENCY_RECORD_VAR] == str(tmp_path / "cjk-latency-gate.json")
+        elif runner.RECORD_ONLY_NODES[0] not in command:
             assert env is None
         else:
             assert env is not None
