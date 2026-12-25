@@ -335,14 +335,14 @@ class MemoryFileLocator:
         assert isinstance(hit, RecallHit)
         relative = f"memories/{hit.memory_id}.md"
         path = self._root / relative
-        # Match the vault resolver before opening anything that could block.
-        if (
-            MemoryPathResolver.memory_id_of(relative) != hit.memory_id
-            or path.is_symlink()
-            or not path.is_file()
-        ):
-            raise LocatorError("unreadable")
         try:
+            # Match the vault resolver before opening anything that could block.
+            if (
+                MemoryPathResolver.memory_id_of(relative) != hit.memory_id
+                or path.is_symlink()
+                or not path.is_file()
+            ):
+                raise LocatorError("unreadable")
             raw = path.read_bytes()
             document = parse_memory_markdown(raw.decode("utf-8"), expected_id=hit.memory_id)
         except (OSError, ValueError, MemfwError):
