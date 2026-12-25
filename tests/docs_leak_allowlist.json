@@ -1186,245 +1186,245 @@
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 168,
+      "line": 169,
       "rule": "secret_sk",
       "sha256_prefix": "37d020d158f4",
       "reason": "Synthetic API key fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 169,
+      "line": 170,
       "rule": "secret_sk",
       "sha256_prefix": "df26a961734d",
       "reason": "Synthetic API key fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 173,
+      "line": 174,
       "rule": "secret_sk",
       "sha256_prefix": "10f04f2b61a0",
       "reason": "Synthetic API key fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 174,
+      "line": 175,
       "rule": "secret_sk",
       "sha256_prefix": "96499453848e",
       "reason": "Synthetic API key fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 276,
+      "line": 277,
       "rule": "secret_bearer",
       "sha256_prefix": "a93f87b8aa2c",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 425,
+      "line": 426,
       "rule": "secret_ghp",
       "sha256_prefix": "6d43a9ed5bc5",
       "reason": "Synthetic GitHub PAT fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 733,
+      "line": 734,
       "rule": "secret_sk",
       "sha256_prefix": "8d826535d779",
       "reason": "Synthetic API key fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1251,
+      "line": 1252,
       "rule": "secret_ghp",
       "sha256_prefix": "2a285d4047ab",
       "reason": "Synthetic GitHub PAT fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1260,
+      "line": 1261,
       "rule": "secret_ghp",
       "sha256_prefix": "e7f91b06e2b3",
       "reason": "Synthetic GitHub PAT fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1497,
+      "line": 1498,
       "rule": "secret_ghp",
       "sha256_prefix": "5f075a9c4a7c",
       "reason": "Synthetic GitHub PAT fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1527,
+      "line": 1565,
       "rule": "secret_bearer",
       "sha256_prefix": "e3d1858cbf59",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1528,
+      "line": 1566,
       "rule": "secret_bearer",
       "sha256_prefix": "b0ef1efd4aa7",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1531,
+      "line": 1569,
       "rule": "secret_bearer",
       "sha256_prefix": "3ad50add72d9",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1532,
+      "line": 1570,
       "rule": "secret_bearer",
       "sha256_prefix": "c1f6f7d37cbf",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1535,
+      "line": 1573,
       "rule": "secret_bearer",
       "sha256_prefix": "89ee7f48caf8",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1536,
+      "line": 1574,
       "rule": "secret_bearer",
       "sha256_prefix": "695535f62e16",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1555,
+      "line": 1593,
       "rule": "secret_bearer",
       "sha256_prefix": "d83c4e2a51eb",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1556,
+      "line": 1594,
       "rule": "secret_bearer",
       "sha256_prefix": "304ee5905706",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1588,
+      "line": 1617,
       "rule": "secret_bearer",
       "sha256_prefix": "09323b9276c0",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1591,
+      "line": 1620,
       "rule": "secret_bearer",
       "sha256_prefix": "5567606f6af1",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1612,
+      "line": 1638,
       "rule": "secret_bearer",
       "sha256_prefix": "249c294a7e68",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1614,
+      "line": 1640,
       "rule": "secret_bearer",
       "sha256_prefix": "63e1d3286b86",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1617,
+      "line": 1643,
       "rule": "secret_bearer",
       "sha256_prefix": "4ee5c4612149",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1618,
+      "line": 1644,
       "rule": "secret_bearer",
       "sha256_prefix": "1241459a0c42",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1619,
+      "line": 1645,
       "rule": "secret_bearer",
       "sha256_prefix": "9d24990ef528",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1620,
+      "line": 1646,
       "rule": "secret_bearer",
       "sha256_prefix": "ee5b6746d904",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1623,
+      "line": 1649,
       "rule": "secret_bearer",
       "sha256_prefix": "fc47470370d8",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1624,
+      "line": 1650,
       "rule": "secret_bearer",
       "sha256_prefix": "9b70f43258d4",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1628,
+      "line": 1654,
       "rule": "secret_bearer",
       "sha256_prefix": "d030a5dd716e",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1632,
+      "line": 1658,
       "rule": "secret_bearer",
       "sha256_prefix": "1aca2e13c43b",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1636,
+      "line": 1662,
       "rule": "secret_bearer",
       "sha256_prefix": "1aca2e13c43b",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1645,
+      "line": 1671,
       "rule": "secret_bearer",
       "sha256_prefix": "625b0c517b50",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1653,
+      "line": 1679,
       "rule": "secret_bearer",
       "sha256_prefix": "397fb744f3a0",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1666,
+      "line": 1692,
       "rule": "secret_bearer",
       "sha256_prefix": "11cb709850db",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
     },
     {
       "path": "tests/test_b2_gitleaks_differential.py",
-      "line": 1667,
+      "line": 1693,
       "rule": "secret_bearer",
       "sha256_prefix": "e11fb15146a7",
       "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
