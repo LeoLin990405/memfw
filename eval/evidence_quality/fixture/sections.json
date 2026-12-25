@@ -1,0 +1,30 @@
+{
+  "harbor.md": {
+    "content_sha256": "22765ef5c9913110a38f7034efb735f43aa7d746629aa8ff346b154ab4f6fbb1",
+    "sections": {
+      "h1": {"heading":"Departure","start":1,"end":3},
+      "h2": {"heading":"Archive","start":4,"end":5},
+      "h3": {"heading":"Supplies","start":6,"end":7},
+      "h4": {"heading":"Returns","start":8,"end":9}
+    }
+  },
+  "island.md": {
+    "content_sha256": "2272daddfb7afa1e25371add907edf005324b9e9e1f993045262b51d8286012a",
+    "sections": {
+      "i1": {"heading":"Departure","start":1,"end":2},
+      "i2": {"heading":"Supplies","start":3,"end":4},
+      "i3": {"heading":"Shelter","start":5,"end":6},
+      "i4": {"heading":"Beacon","start":7,"end":8}
+    }
+  },
+  "field.md": {
+    "content_sha256": "5e470845e9f4a98fc95ec1c571028fb18b7e4b12332f7afe4d6ef69a8ce0f020",
+    "sections": {
+      "f1": {"heading":"Access","start":1,"end":2},
+      "f2": {"heading":"Closed","start":3,"end":4},
+      "f3": {"heading":"Empty","start":5,"end":5},
+      "f4": {"heading":"Signals","start":6,"end":7},
+      "f5": {"heading":"Reserve","start":8,"end":9}
+    }
+  }
+}
