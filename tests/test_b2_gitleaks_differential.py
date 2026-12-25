@@ -20,6 +20,7 @@ import time
 import tomllib
 import warnings
 import zipfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -1517,6 +1518,43 @@ def test_spoofed_redacted_placeholder_cannot_bypass_gitleaks() -> None:
         assert redact_mature(legitimate) == legitimate
 
 
+_LINEAR_REPEATS = 5
+_LINEAR_MAX_RATIO = 2.5
+_LINEAR_FLOOR_SECONDS = 0.05
+
+
+def _assert_linear_scaling(
+    label: str,
+    runner: Callable[[str], list[GitleaksFinding]],
+    half_payload: str,
+    full_payload: str,
+) -> tuple[list[GitleaksFinding], list[GitleaksFinding]]:
+    """Assert that doubling the input at most ~doubles scan time; return both findings.
+
+    Scheduler noise only ever adds time, so the minimum of several samples estimates the
+    real cost. Samples are interleaved so a slow spell on the runner hits both sizes.
+    """
+    half_samples: list[float] = []
+    full_samples: list[float] = []
+    for _ in range(_LINEAR_REPEATS):
+        t0 = time.perf_counter()
+        half_findings = runner(half_payload)
+        half_samples.append(time.perf_counter() - t0)
+        t1 = time.perf_counter()
+        full_findings = runner(full_payload)
+        full_samples.append(time.perf_counter() - t1)
+    half = min(half_samples)
+    full = min(full_samples)
+    assert full <= max(half * _LINEAR_MAX_RATIO, _LINEAR_FLOOR_SECONDS), (
+        f"{label} non-linear scaling: half={half:.4f}s, full={full:.4f}s, "
+        f"ratio={full / half:.2f} (max {_LINEAR_MAX_RATIO}), "
+        f"len={len(half_payload)}->{len(full_payload)}, min of {_LINEAR_REPEATS}; "
+        f"half_samples={[round(x, 4) for x in half_samples]}, "
+        f"full_samples={[round(x, 4) for x in full_samples]}"
+    )
+    return half_findings, full_findings
+
+
 def test_curl_redos_linear_performance_and_multiline_differential(tmp_path: Path) -> None:
     engine = load_default_engine()
     curl_cmd = "cu" + "rl"
@@ -1572,17 +1610,8 @@ def test_curl_redos_linear_performance_and_multiline_differential(tmp_path: Path
             ('-u "abc ' * 20_000) + ':xyz"',
         ),
     ]
-    for half_payload, full_payload in adversarial_pairs:
-        t0 = time.perf_counter()
-        _ = engine.scan_text(half_payload)
-        elapsed_half = time.perf_counter() - t0
-        t1 = time.perf_counter()
-        _ = engine.scan_text(full_payload)
-        elapsed_full = time.perf_counter() - t1
-        assert elapsed_full <= max(elapsed_half * 2.5, 0.05), (
-            f"curl non-linear scaling: half={elapsed_half:.4f}s, "
-            f"full={elapsed_full:.4f}s (len={len(full_payload)})"
-        )
+    for idx, (half_payload, full_payload) in enumerate(adversarial_pairs):
+        _assert_linear_scaling(f"curl[{idx}]", engine.scan_text, half_payload, full_payload)
 
     cr_match_half = (
         f"{curl_cmd}" + ("\r\r " * 15) + f'\n1\n2\n3\n4\n -H "Authorization: Bearer {token_cr}"'
@@ -1590,13 +1619,10 @@ def test_curl_redos_linear_performance_and_multiline_differential(tmp_path: Path
     cr_match_sample = (
         f"{curl_cmd}" + ("\r\r " * 30) + f'\n1\n2\n3\n4\n -H "Authorization: Bearer {token_cr}"'
     )
-    t0 = time.perf_counter()
-    assert [f.rule_id for f in engine.scan_text(cr_match_half)] == ["curl-auth-header"]
-    cr_half = time.perf_counter() - t0
-    t1 = time.perf_counter()
-    cr_findings = engine.scan_text(cr_match_sample)
-    cr_full = time.perf_counter() - t1
-    assert cr_full <= max(cr_half * 2.5, 0.05)
+    cr_half_findings, cr_findings = _assert_linear_scaling(
+        "curl_cr_match", engine.scan_text, cr_match_half, cr_match_sample
+    )
+    assert [f.rule_id for f in cr_half_findings] == ["curl-auth-header"]
     assert [f.rule_id for f in cr_findings] == ["curl-auth-header"]
 
     if not GITLEAKS_BIN.is_file():
@@ -1897,19 +1923,11 @@ def test_scan_text_large_input_linear_performance_and_stopword_trie_equiv() -> N
         ),
     ]
     for label, half_payload, payload, runner, expected_count in cases:
-        t0 = time.perf_counter()
-        half_findings = runner(half_payload)
-        elapsed_half = time.perf_counter() - t0
+        half_findings, findings = _assert_linear_scaling(label, runner, half_payload, payload)
         assert len(half_findings) == expected_count // 2
-        t1 = time.perf_counter()
-        findings = runner(payload)
-        elapsed = time.perf_counter() - t1
         assert len(findings) == expected_count, (label, len(findings), expected_count)
         if label in {"16k_ada_same", "16k_ada_unique"}:
             assert all(f.rule_id == "adafruit-api-key" for f in findings)
-        assert elapsed <= max(elapsed_half * 2.5, 0.05), (
-            f"{label} non-linear scaling: half={elapsed_half:.4f}s, full={elapsed:.4f}s"
-        )
 
     # Verify >64 unique secrets on one line suppress disjoint substring generic-api-key identically.
     ada_tokens_65 = [
@@ -1933,16 +1951,10 @@ def test_scan_text_large_input_linear_performance_and_stopword_trie_equiv() -> N
         ada_unique
         + f" custom_api_key={_cycle(_ALPHA_MIX, 26, 2)}zzzz " * 500
     )
-    t0 = time.perf_counter()
-    half_many = engine.scan_text(ada_disjoint_half)
-    elapsed_half = time.perf_counter() - t0
-    assert sum(1 for f in half_many if f.rule_id == "adafruit-api-key") == 8_000
-    t1 = time.perf_counter()
-    many_findings = engine.scan_text(ada_disjoint_many)
-    elapsed_full = time.perf_counter() - t1
-    assert elapsed_full <= max(elapsed_half * 2.5, 0.05), (
-        f"ada_disjoint_many non-linear scaling: half={elapsed_half:.4f}s, full={elapsed_full:.4f}s"
+    half_many, many_findings = _assert_linear_scaling(
+        "ada_disjoint_many", engine.scan_text, ada_disjoint_half, ada_disjoint_many
     )
+    assert sum(1 for f in half_many if f.rule_id == "adafruit-api-key") == 8_000
     assert sum(1 for f in many_findings if f.rule_id == "adafruit-api-key") == 16_000
     assert sum(1 for f in many_findings if f.rule_id == "generic-api-key") == 500
 
