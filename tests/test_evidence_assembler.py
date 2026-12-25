@@ -784,25 +784,26 @@ def test_memory_locator_rejects_invalid_files(
         locator.locate(_memory(filename_id), policy=POLICY)
 
 
+@pytest.mark.parametrize("operation", ["read_bytes", "is_symlink", "is_file"])
 def test_memory_permission_error_is_internal_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
     repository = Repository(tmp_path / "vault")
     repository.init()
     repository.add("Title", "private body", memory_id="m-denied")
     target = repository.root / "memories" / "m-denied.md"
-    read_bytes = Path.read_bytes
+    original = getattr(Path, operation)
 
     denied = False
 
-    def deny_target(path: Path) -> bytes:
+    def deny_target(path: Path) -> bytes | bool:
         nonlocal denied
         if path == target:
             denied = True
             raise PermissionError("denied detail")
-        return read_bytes(path)
+        return original(path)
 
-    monkeypatch.setattr(Path, "read_bytes", deny_target)
+    monkeypatch.setattr(Path, operation, deny_target)
     locator = MemoryFileLocator(repository.root, admit=lambda *_: "public")
     hit = _memory("m-denied")
     pack = EvidenceAssembler([locator]).assemble("q", _outcome(hit), policy=POLICY)
