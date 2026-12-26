@@ -88,6 +88,10 @@ class BackendUnavailable(RuntimeError):
 class BackendBudgetExhausted(RuntimeError):
     """This run's token or cost budget for the backend is spent; the job waits for the next run."""
 
+    # ``None`` means an older backend did not report whether this was a
+    # per-request hard-limit rejection or only a lack of remaining balance.
+    oversized: bool | None = None
+
     def __init__(self, code: str = "backend_budget") -> None:
         super().__init__(code)
         self.code = code
@@ -223,9 +227,7 @@ def dropped_location_items(raw: Any) -> int:
         if not isinstance(items, list):
             continue
         total += sum(
-            1
-            for item in items
-            if isinstance(item, str) and _LOCATION.search(item.strip())
+            1 for item in items if isinstance(item, str) and _LOCATION.search(item.strip())
         )
     return total
 

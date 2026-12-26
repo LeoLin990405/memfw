@@ -8,6 +8,7 @@ made-up test strings.
 from __future__ import annotations
 
 import ast
+import io
 import json
 import logging
 import pickle
@@ -914,6 +915,158 @@ class _Broken:
         raise self.error
 
 
+class _MemoryOpener:
+    """A no-socket opener that returns one in-memory JSON response."""
+
+    def __init__(self, *, tokens_in: int = 1, tokens_out: int = 1) -> None:
+        self.body = json.dumps(tag_reply(tokens_in=tokens_in, tokens_out=tokens_out)).encode()
+        self.calls = 0
+
+    def __call__(self, request: Any, timeout: float) -> Any:
+        self.calls += 1
+        return io.BytesIO(self.body)
+
+
+def test_budget_exception_legacy_constructor_has_unknown_oversized_classification() -> None:
+    stopped = BackendBudgetExhausted()
+
+    assert stopped.code == "backend_budget"
+    assert str(stopped) == "backend_budget"
+    assert stopped.oversized is None
+
+
+@pytest.mark.parametrize(
+    ("limit_kind", "case", "expected_oversized"),
+    [
+        ("tokens", "equal", None),
+        ("tokens", "over", True),
+        ("tokens", "remaining", False),
+        ("cost", "equal", None),
+        ("cost", "over", True),
+        ("cost", "remaining", False),
+    ],
+)
+def test_budget_reservation_classification(
+    limit_kind: str, case: str, expected_oversized: bool | None
+) -> None:
+    opener = _MemoryOpener()
+    backend = DeepSeekBackend(Settings(max_retries=0), key=TEST_KEY, opener=opener)
+    system, user = render_tag_prompt("chunk_summary", {"turns": []})
+    reserve = estimate_tokens(system + user) + 64
+    delta = -1 if case == "over" else 0
+    settings = Settings(
+        max_retries=0,
+        max_run_tokens=(reserve + int(delta)) if limit_kind == "tokens" else 10_000,
+        max_run_cost_usd=(Decimal(reserve + delta) / Decimal(1_000_000))
+        if limit_kind == "cost"
+        else Decimal(1),
+        price_in_per_mtok=Decimal(1),
+        price_out_per_mtok=Decimal(1),
+    )
+    backend.settings = settings
+    data = {"turns": []}
+
+    if case != "over":
+        backend.run("chunk_summary", data, max_tokens=64)
+        assert opener.calls == 1
+    if case != "equal":
+        with pytest.raises(BackendBudgetExhausted) as stopped:
+            backend.run("chunk_summary", data, max_tokens=64)
+        assert stopped.value.code == f"backend_{limit_kind}"
+        assert stopped.value.oversized is expected_oversized
+        assert opener.calls == (0 if case == "over" else 1)
+
+
+def test_token_residual_rejection_is_oversized_when_cost_reservation_exceeds_its_limit() -> None:
+    opener = _MemoryOpener()
+    backend = DeepSeekBackend(Settings(max_retries=0), key=TEST_KEY, opener=opener)
+    system, user = render_tag_prompt("chunk_summary", {"turns": []})
+    reserve = estimate_tokens(system + user) + 64
+    small_data = {"turns": []}
+    large_data = {"turns": [{"text": "large payload" * 100}]}
+    large_system, large_user = render_tag_prompt("chunk_summary", large_data)
+    large_reserve = estimate_tokens(large_system + large_user) + 64
+    large_cost = Decimal(estimate_tokens(large_system + large_user) + 64) / Decimal(1_000_000)
+    small_cost = Decimal(reserve) / Decimal(1_000_000)
+    backend.settings = Settings(
+        max_retries=0,
+        max_run_tokens=large_reserve + 1,
+        max_run_cost_usd=(small_cost + large_cost) / 2,
+        price_in_per_mtok=Decimal(1),
+        price_out_per_mtok=Decimal(1),
+    )
+
+    backend.run("chunk_summary", small_data, max_tokens=64)
+    with pytest.raises(BackendBudgetExhausted) as stopped:
+        backend.run("chunk_summary", large_data, max_tokens=64)
+
+    assert stopped.value.code == "backend_tokens"
+    assert stopped.value.oversized is True
+    assert opener.calls == 1
+
+
+def test_real_deepseek_backend_does_not_starve_fitting_session_under_arrivals(
+    tmp_path: Path,
+) -> None:
+    from tests import test_conversations_worker as worker_test
+
+    rows = worker_test._session("zz", "zz", 1, 2) + worker_test._session("z", "z", 1, 2)
+    for minute in range(1, 9):
+        rows += worker_test._session(f"a{minute}", f"a{minute}", 1, 2)
+        opener = _MemoryOpener(tokens_in=300, tokens_out=0)
+        backend = DeepSeekBackend(
+            Settings(max_run_tokens=1200, max_output_tokens=512, max_retries=0),
+            key=TEST_KEY,
+            opener=opener,
+        )
+        ticks = iter(range(1_000_000))
+        worker = worker_test._worker(
+            tmp_path,
+            backend,
+            rows=rows,
+            idle_minutes=0,
+            max_sessions=100,
+        )
+        worker.now = lambda minute=minute, ticks=ticks: (
+            NOW + timedelta(minutes=minute, milliseconds=next(ticks))
+        )
+        report = worker.run()
+        if minute == 1:
+            assert report.stopped == "backend_budget"
+            assert opener.calls == 2
+            assert worker_test._jobs(tmp_path)["session_summary:z"] == "pending"
+
+    assert worker_test._jobs(tmp_path)["session_summary:z"] == "done"
+
+
+def test_timeout_retry_budget_exhaustion_stops_before_another_session(tmp_path: Path) -> None:
+    from tests import test_conversations_worker as worker_test
+
+    rows = worker_test._oversized("s-big", 2) + worker_test._session("s-small", "small", 1, 1)
+    opener = _Broken(TimeoutError())
+    backend = DeepSeekBackend(
+        Settings(max_retries=1, max_run_tokens=5200, max_output_tokens=512),
+        key=TEST_KEY,
+        opener=opener,
+        sleep=lambda seconds: None,
+    )
+    worker = worker_test._worker(
+        tmp_path,
+        backend,
+        rows=rows,
+        idle_minutes=0,
+        max_sessions=100,
+    )
+    ticks = iter(range(1_000_000))
+    worker.now = lambda: NOW + timedelta(milliseconds=next(ticks))
+
+    report = worker.run()
+
+    assert report.stopped == "backend_budget"
+    assert opener.calls == 1
+    assert backend.tokens_in + backend.tokens_out > 2600
+
+
 def test_timeouts_are_charged_their_worst_case_and_budgeted() -> None:
     opener = _Broken(TimeoutError())
     backend = DeepSeekBackend(
@@ -922,8 +1075,9 @@ def test_timeouts_are_charged_their_worst_case_and_budgeted() -> None:
     system, user = render_tag_prompt("chunk_summary", {"turns": []})
     worst = estimate_tokens(system + user) + 64
     backend.settings = Settings(max_retries=5, max_run_tokens=worst * 2 + 1)
-    with pytest.raises(BackendBudgetExhausted):
+    with pytest.raises(BackendBudgetExhausted) as stopped:
         backend.run("chunk_summary", {"turns": []}, max_tokens=64)
+    assert stopped.value.oversized is False
     assert opener.calls == 2  # the third attempt no longer fits the budget
     assert backend.tokens_in + backend.tokens_out == worst * 2
 

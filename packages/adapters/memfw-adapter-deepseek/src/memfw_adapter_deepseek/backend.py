@@ -470,15 +470,25 @@ class DeepSeekBackend:
             ) / Decimal(1_000_000)
 
     def _reserve(self, estimate_in: int, max_out: int) -> None:
-        tokens = self.tokens_in + self.tokens_out + estimate_in + max_out
-        if tokens > self.settings.max_run_tokens:
-            self.stopped = "backend_tokens"
-            raise BackendBudgetExhausted("backend_tokens")
+        reservation_tokens = estimate_in + max_out
+        tokens = self.tokens_in + self.tokens_out + reservation_tokens
+        token_oversized = reservation_tokens > self.settings.max_run_tokens
         with localcontext(_MONEY):
-            over = self.cost_usd + self._cost(estimate_in, max_out) > self.settings.max_run_cost_usd
-        if over:
-            self.stopped = "backend_cost"
-            raise BackendBudgetExhausted("backend_cost")
+            reservation_cost = self._cost(estimate_in, max_out)
+            cost_oversized = reservation_cost > self.settings.max_run_cost_usd
+            cost_over = self.cost_usd + reservation_cost > self.settings.max_run_cost_usd
+        if tokens > self.settings.max_run_tokens:
+            code = "backend_tokens"
+            oversized = token_oversized or cost_oversized
+        elif cost_over:
+            code = "backend_cost"
+            oversized = cost_oversized
+        else:
+            return
+        self.stopped = code
+        stopped = BackendBudgetExhausted(code)
+        stopped.oversized = oversized
+        raise stopped
 
     def usage(self) -> dict[str, Any]:
         """This run's counts (no text).

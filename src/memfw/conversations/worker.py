@@ -109,6 +109,12 @@ KIND_ORDER = {"chunk_summary": 0, "session_summary": 1, "memory_claims": 2, "epi
 #: Backend codes that stop the run and leave the job queued (``max_tokens`` is the
 #: worker's own budget): the backend's budget is spent, or it became unusable.
 BACKEND_STOPS = ("backend_budget", "backend_unavailable", "backend_deadline")
+# Pending conv-v2 jobs use ``error`` to remember budget admission state. These
+# are internal queue markers, not worker errors, and are cleared by _finish.
+_BUDGET_YIELDED = "_budget_yielded"
+_BUDGET_RESIDUAL = "_budget_residual"
+_BUDGET_MARKERS = frozenset({_BUDGET_YIELDED, _BUDGET_RESIDUAL})
+_BACKEND_BUDGET_RESIDUAL = "backend_budget_residual"
 _HEALTH_CODES = frozenset(
     (*BACKEND_STOPS, "backend_not_in_use", "backend_refused", "worker_starved")
 )
@@ -1739,7 +1745,7 @@ class ConversationWorker:
             if self.monotonic() - started > self.budgets.max_seconds:
                 report.stopped = "max_seconds"
                 return
-            picked = self._pick_conv2(report, focus, opened)
+            picked = self._pick_conv2(report, focus, opened, not sessions_done)
             if picked is None:
                 return
             if isinstance(picked, str):
@@ -1753,16 +1759,20 @@ class ConversationWorker:
             if self.monotonic() - started > self.budgets.max_seconds:
                 report.stopped = "max_seconds"
                 return
-            outcome = self._run_job(job, report)
-            if outcome == "budget" or outcome in BACKEND_STOPS:
+            outcome = self._run_job(job, report, first_in_run=not sessions_done)
+            if (
+                outcome == "budget"
+                or outcome in BACKEND_STOPS
+                or outcome == _BACKEND_BUDGET_RESIDUAL
+            ):
                 report.stopped = {
                     "budget": "max_tokens",
                     "backend_deadline": "max_seconds",
+                    _BACKEND_BUDGET_RESIDUAL: "backend_budget",
                 }.get(outcome, outcome)
                 if outcome == "backend_budget" and not sessions_done:
-                    # Refused before this run settled any job: the job is too big for a
-                    # whole budget, not for what is left of one. It is out of this run
-                    # (tried_run), so the next session gets its turn and opening slot.
+                    # Skip oversize reservations and keep the legacy fallback.
+                    # A lack of remaining balance always ends the run.
                     opened.discard(key)
                     focus = None
                     continue
@@ -1778,6 +1788,7 @@ class ConversationWorker:
         report: RunReport,
         focus: tuple[str, str] | None,
         opened: set[tuple[str, str]],
+        prefer_residual: bool,
     ) -> tuple[sqlite3.Row, tuple[str, str]] | str | None:
         """The next conv-v2 job, ``again`` after a skip, or ``None`` when idle."""
 
@@ -1842,18 +1853,23 @@ class ConversationWorker:
         def by_newest(keys: list[tuple[str, str]]) -> list[tuple[str, str]]:
             return sorted(keys, key=lambda key: (newest.get(key, ""), key[1]), reverse=True)
 
+        def waiting_since(key: tuple[str, str]) -> str:
+            created = min(str(row["created_at"] or "") for row in groups[key])
+            tried = []
+            for row in groups[key]:
+                error = str(row["error"])
+                if error == _BUDGET_YIELDED or (
+                    int(row["attempts"]) > 0 and error not in _BUDGET_MARKERS
+                ):
+                    tried.append(str(row["updated_at"]))
+            return max([created, *tried])
+
+        backlog: list[tuple[str, str]] = []
         if opened:
             fresh = by_newest(fresh_keys)
         else:
             # Give the oldest cross-run backlog one opening before later choices
             # return to newest-first; a new arrival cannot win this first slot.
-            # A session already tried waits from its last try, so one that keeps
-            # being refused yields to those that waited meanwhile.
-            def waiting_since(key: tuple[str, str]) -> str:
-                created = min(str(row["created_at"] or "") for row in groups[key])
-                tried = [str(row["updated_at"]) for row in groups[key] if row["tried_run"]]
-                return max([created, *tried])
-
             backlog = [key for key in fresh_keys if key not in self._planned_this_run]
             backlog.sort(key=lambda key: (waiting_since(key), newest.get(key, ""), key))
             planned = by_newest([key for key in fresh_keys if key in self._planned_this_run])
@@ -1863,6 +1879,18 @@ class ConversationWorker:
             order = by_newest(old) + fresh
         else:
             order = fresh + by_newest(old)
+        if prefer_residual and not opened:
+
+            def has_residual(key: tuple[str, str]) -> bool:
+                return any(str(row["error"]) == _BUDGET_RESIDUAL for row in groups[key])
+
+            # A residual fresh job only gets priority when it is already the
+            # oldest cross-run backlog item, so later arrivals cannot jump ahead.
+            priority = {key for key in [*old, *backlog[:1]] if has_residual(key)}
+            preferred = sorted(
+                priority, key=lambda key: (waiting_since(key), newest.get(key, ""), key)
+            )
+            order = [*preferred, *(key for key in order if key not in priority)]
         skipped_any = False
         for key in order:
             if key == focus:
@@ -1905,8 +1933,9 @@ class ConversationWorker:
             (status, error, self.now().isoformat(), job["job_id"]),
         )
 
-    def _run_job(self, job: sqlite3.Row, report: RunReport) -> str:
+    def _run_job(self, job: sqlite3.Row, report: RunReport, *, first_in_run: bool = False) -> str:
         kind = str(job["kind"])
+        budget_oversized: bool | None = None
         with self.state.open() as connection:
             connection.execute(
                 "UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = ?,"
@@ -1923,6 +1952,9 @@ class ConversationWorker:
                 result = self._memory_claims(job, report)
             else:
                 result = self._episode(job, report)
+        except BackendBudgetExhausted as exc:
+            budget_oversized = getattr(exc, "oversized", None)
+            result = ("budget", "backend_budget")
         except ConversationError as exc:
             result = ("error", str(exc)[:80])
         except Exception as exc:  # backend failure: record the kind only
@@ -1931,13 +1963,26 @@ class ConversationWorker:
         with self.state.open() as connection:
             if status == "budget":
                 # Budget deferral leaves the job eligible for another attempt. A conv-v2
-                # job its backend refused keeps this run's mark: not asked again in it.
+                # backend refusal keeps this run's mark to prevent a duplicate request.
                 refused = code == "backend_budget" and self.prompt_version != PROMPT_VERSION
+                summary_refused = refused and kind != "memory_claims"
+                residual_stop = summary_refused and budget_oversized is False
+                marker = job["error"]
+                if summary_refused:
+                    marker = (
+                        _BUDGET_RESIDUAL if residual_stop and not first_in_run else _BUDGET_YIELDED
+                    )
                 connection.execute(
-                    "UPDATE jobs SET status = 'pending', attempts = attempts - 1, tried_run = ?"
-                    " WHERE job_id = ?",
-                    (report.run_id if refused else job["tried_run"], job["job_id"]),
+                    "UPDATE jobs SET status = 'pending', attempts = attempts - 1, tried_run = ?,"
+                    " error = ? WHERE job_id = ?",
+                    (
+                        report.run_id if refused else job["tried_run"],
+                        marker,
+                        job["job_id"],
+                    ),
                 )
+                if residual_stop:
+                    return _BACKEND_BUDGET_RESIDUAL
                 return code if code in BACKEND_STOPS else "budget"
             if status == "too_large":
                 status = "failed"
@@ -1979,9 +2024,6 @@ class ConversationWorker:
             limit(max(0.0, self.budgets.max_seconds - (self.monotonic() - self._started)))
         try:
             reply = backend.run(task, data, max_tokens=output_token_limit(backend))
-        except BackendBudgetExhausted:
-            # The backend's own per-run token/cost budget: stop; the job waits.
-            return None, 0, 0, "backend_budget"
         except BackendUnavailable as exc:
             # The key was rejected, the provider stayed down after its retries, or
             # the run's time is up: stop; the job waits, its attempt not counted.

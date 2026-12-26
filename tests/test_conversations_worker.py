@@ -820,7 +820,9 @@ class _Budgeted(_Tagged):
         reserved = len(blob.encode()) // 3 + 512
         if self.spent + reserved > self.max_run_tokens:
             self.refused_calls.append(len(self.calls))
-            raise BackendBudgetExhausted("backend_tokens")
+            exc = BackendBudgetExhausted("backend_tokens")
+            exc.oversized = reserved > self.max_run_tokens
+            raise exc
         self.spent += reserved
         return ModelReply(super().run(task, data, max_tokens=max_tokens).text, reserved, 0)
 
@@ -922,6 +924,81 @@ def test_conv_v2_run_ends_when_no_job_fits_the_backend_budget(tmp_path: Path) ->
     assert len(backend.refused_calls) == 3  # once each, then the run ends
     assert report.stopped == "backend_budget"
     assert report.status == "ok"
+
+
+def test_conv_v2_budget_residual_does_not_starve_an_older_fitting_session(
+    tmp_path: Path,
+) -> None:
+    """A task that fits a full run budget must retain priority after residual refusal."""
+    rows = _session("zz", "zz", 1, 2) + _session("z", "z", 1, 2)
+
+    for minute in range(1, 9):
+        rows += _session(f"a{minute}", f"a{minute}", 1, 2)
+        backend, _report = _budget_run(tmp_path, rows, minute, 1500)
+
+        if minute == 1:
+            assert _jobs(tmp_path)["session_summary:zz"] == "done"
+            assert _jobs(tmp_path)["session_summary:z"] == "pending"
+            assert _attempts(tmp_path, "z") == {0}
+            assert len(backend.refused_calls) == 1
+            assert backend.spent == 1085
+
+    # The ordinary fitting task must get a complete-budget opportunity despite arrivals.
+    assert _jobs(tmp_path)["session_summary:z"] == "done"
+
+
+def test_conv_v2_budget_residual_fairness_with_started_work_and_new_arrivals(
+    tmp_path: Path,
+) -> None:
+    """Growing started work must not erase a fitting task's full-budget opportunity."""
+
+    def active_turn(index: int) -> dict[str, Any]:
+        stamp = f"2026-01-05T{index + 1:02d}:30:00Z"
+        return turn("codex", "s-active", index, "user", _line("active", index), stamp)
+
+    rows = [active_turn(0)]
+    _budget_run(tmp_path, rows, 0, 5000)
+    rows += _session("s-target", "target", 1, 2)
+
+    target_done_round: int | None = None
+    active_progress_after_target = False
+    for minute in range(1, 9):
+        rows += [active_turn(minute), *_session(f"s-new-{minute}", f"new-{minute}", 1, minute + 2)]
+        backend, _report = _budget_run(tmp_path, rows, minute, 1500)
+        assert backend.spent <= 1500
+
+        if target_done_round is not None and minute > target_done_round:
+            active_progress_after_target |= any("active" in blob for _task, blob in backend.calls)
+        if target_done_round is None and _jobs(tmp_path)["session_summary:s-target"] == "done":
+            target_done_round = minute
+        if minute == 1:
+            assert backend.spent > 1000
+            assert backend.refused_calls == [len(backend.calls)]
+            assert all("active" in blob for _task, blob in backend.calls)
+
+    assert target_done_round is not None
+    assert active_progress_after_target
+
+
+def test_conv_v2_residual_retry_does_not_hide_old_pending_sessions(tmp_path: Path) -> None:
+    rows = (
+        _session("old", "old", 1, 1)
+        + _session("middle", "middle", 1, 2)
+        + _session("newest", "newest", 1, 3)
+    )
+
+    for minute in range(1, 9):
+        if minute > 1:
+            rows += _session(f"arrival-{minute}", f"arrival-{minute}", 1, minute + 3)
+        backend, _report = _budget_run(tmp_path, rows, minute, 1500)
+        assert backend.spent <= 1500
+
+        if minute == 1:
+            assert _jobs(tmp_path)["session_summary:newest"] == "done"
+            assert _jobs(tmp_path)["session_summary:middle"] == "pending"
+            assert len(backend.refused_calls) == 1
+    assert _jobs(tmp_path)["session_summary:old"] == "done"
+    assert _jobs(tmp_path)["session_summary:middle"] == "done"
 
 
 def test_new_session_floor_starts_a_fresh_session_before_the_reserve_is_spent(
