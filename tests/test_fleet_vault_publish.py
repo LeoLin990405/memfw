@@ -1,0 +1,698 @@
+"""The publisher and the continuity check, on synthetic vaults."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from memfw.core.repository import Repository
+from memfw.index import MemoryIndex
+from memfw.runtime.index import is_search_index_fresh
+from tests.fleet_vault_sync_fixtures import (
+    ROOT,
+    SOURCES,
+    append_access,
+    hashes,
+    search_ids,
+    write_memories,
+)
+
+_SPEC = importlib.util.spec_from_file_location(
+    "fleet_vault_publish", ROOT / "scripts" / "fleet_vault_publish.py"
+)
+assert _SPEC is not None and _SPEC.loader is not None
+fvp: Any = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = fvp
+_SPEC.loader.exec_module(fvp)
+
+OLD = {"m0": "old aardvark", "gone": "old gazelle"}
+NEW = {"m0": "new buffalo", "added": "new walrus"}
+
+
+def stage(path: Path, bodies: dict[str, str], *, marker: str = "new") -> Path:
+    shutil.rmtree(path, ignore_errors=True)
+    path.mkdir()
+    write_memories(path / "memories", bodies)
+    (path / "concepts").mkdir()
+    (path / "concepts" / f"{marker}.md").write_text(f"# {marker}\n", encoding="utf-8")
+    (path / "vault.yaml").write_text(f"schema_version: 1\n# {marker}\n", encoding="utf-8")
+    MemoryIndex(path / "index.sqlite3").rebuild(Repository(path))
+    return path
+
+
+class Vault:
+    def __init__(self, base: Path) -> None:
+        self.root = base / "fleet-vault"
+        self.next = base / "fleet-vault.next"
+        self.state = base / "state"
+        self.publish(OLD, marker="old")
+        self.committed = append_access(self.root, 5)
+
+    def publish(self, bodies: dict[str, str] = NEW, *, marker: str = "new", **options: Any) -> Any:
+        stage(self.next, bodies, marker=marker)
+        return fvp.publish(self.root, self.next, self.state, **options)
+
+    def content(self) -> dict[str, bytes]:
+        """Everything but the event assets, the lock and the caches."""
+
+        return {
+            path.relative_to(self.root).as_posix(): path.read_bytes()
+            for name in fvp.CONTENT
+            for path in [self.root / name, *(self.root / name).rglob("*")]
+            if path.is_file()
+        }
+
+    def assert_usable(self) -> None:
+        assert hashes(self.root) == self.committed
+        assert is_search_index_fresh(Repository(self.root))
+        assert not (self.state / "journal.json").exists()
+        self.committed += append_access(self.root, 1)
+        assert hashes(self.root) == self.committed
+
+
+@pytest.fixture
+def vault(tmp_path: Path) -> Vault:
+    return Vault(tmp_path)
+
+
+def _events(root: Path) -> dict[str, bytes]:
+    return {name: (root / name).read_bytes() for name in ("events.jsonl", "events.state.json")}
+
+
+# -- continuity ----------------------------------------------------------------
+
+
+def _reset_chain(root: Path) -> None:
+    for name in ("events.jsonl", "events.state.json"):
+        (root / name).unlink()
+    Repository(root).init()
+
+
+@pytest.mark.parametrize("replacement", [0, 4, 5, 8], ids=["empty", "short", "same", "longer"])
+def test_a_valid_chain_that_does_not_contain_the_old_one_is_refused(
+    vault: Vault, replacement: int
+) -> None:
+    """T04, and the 100 -> 120 question: valid and longer is still a loss."""
+
+    before = fvp.Checkpoint.of(fvp.read_chain(vault.root))
+    _reset_chain(vault.root)
+    append_access(vault.root, replacement)
+    chain = fvp.read_chain(vault.root)
+    assert len(chain) == replacement  # memfw itself accepts this log
+    with pytest.raises(fvp.ContinuityError, match="lost|forked"):
+        before.require_prefix_of(chain)
+
+    content = vault.content()
+    with pytest.raises(fvp.ContinuityError):
+        vault.publish(since=before)
+    assert vault.content() == content
+
+
+def test_a_change_before_the_last_known_event_is_refused() -> None:
+    before = fvp.Checkpoint.of(["a", "b", "c"])
+    before.require_prefix_of(["a", "b", "c", "d"])
+    with pytest.raises(fvp.ContinuityError, match="forked"):
+        before.require_prefix_of(["a", "X", "c", "d"])
+
+
+@pytest.mark.parametrize("name", ["events.jsonl", "events.state.json"])
+def test_missing_anchor_is_refused(vault: Vault, name: str) -> None:
+    """memfw reads an empty chain without its state as fine; the check must not."""
+
+    _reset_chain(vault.root)
+    (vault.root / name).unlink()
+    assert hashes(vault.root) == []
+    with pytest.raises(fvp.ContinuityError):
+        fvp.read_chain(vault.root)
+
+
+@pytest.mark.parametrize("key", ["event_count", "offset"])
+def test_state_that_disagrees_with_the_log_is_refused(vault: Vault, key: str) -> None:
+    """memfw reads this chain (it compares the head only), so the check must."""
+
+    path = vault.root / "events.state.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    state[key] += 1
+    path.write_text(json.dumps(state), encoding="utf-8")
+    assert hashes(vault.root) == vault.committed
+    with pytest.raises(fvp.ContinuityError, match=r"events\.state\.json"):
+        fvp.read_chain(vault.root)
+
+
+@pytest.mark.parametrize("name", [".pending.json", ".event-append.pending.json"])
+def test_unfinished_transaction_blocks_the_publish(vault: Vault, name: str) -> None:
+    """T06: the scene is kept as found."""
+
+    (vault.root / name).write_text("{}", encoding="utf-8")
+    content, events = vault.content(), _events(vault.root)
+    with pytest.raises(fvp.ContinuityError, match="unfinished"):
+        vault.publish()
+    assert (vault.content(), _events(vault.root)) == (content, events)
+    assert (vault.root / name).read_text(encoding="utf-8") == "{}"
+
+
+def test_archived_segments_count_as_history(vault: Vault) -> None:
+    """T07: compaction shortens events.jsonl but not the logical chain."""
+
+    before = fvp.Checkpoint.of(fvp.read_chain(vault.root))
+    Repository(vault.root).compact_log(keep_recent=2)
+    assert len((vault.root / "events.jsonl").read_text().splitlines()) == 2
+    vault.publish(since=before)
+    assert (vault.root / ".log" / "catalog.json").is_file()
+    vault.assert_usable()
+
+
+def test_checkpoint_and_verify_commands(vault: Vault, tmp_path: Path) -> None:
+    out = tmp_path / "checkpoint.json"
+    assert fvp.main(["checkpoint", str(vault.root), "--out", str(out)]) == 0
+    append_access(vault.root, 2)
+    verify = ["verify", str(vault.root), "--against", str(out), "--require-nonzero"]
+    assert fvp.main(verify) == 0
+    _reset_chain(vault.root)
+    assert fvp.main(verify) == 10
+    out.unlink()
+    assert fvp.main(["checkpoint", str(vault.root), "--out", str(out)]) == 0
+    assert fvp.main(verify) == 10  # an empty baseline proves nothing
+
+
+# -- publishing ----------------------------------------------------------------
+
+
+def test_publish_replaces_content_and_retires_old_caches(vault: Vault) -> None:
+    names = (".memory-hybrid.sqlite", ".memory-hybrid.manifest.json", "index.sqlite3-wal")
+    for name in names:
+        (vault.root / name).write_bytes(b"" if name.endswith("-wal") else b"stale")
+    events = _events(vault.root)
+    vault.publish()
+
+    assert _events(vault.root) == events
+    assert search_ids(vault.root, "walrus") == {"added"}
+    assert search_ids(vault.root, "gazelle") == set()
+    assert not any((vault.root / name).exists() for name in names)
+    vault.assert_usable()
+
+
+def test_old_generations_are_pruned(vault: Vault) -> None:
+    for _ in range(4):
+        vault.publish()
+    assert len(list((vault.state / "rollback").iterdir())) == fvp.KEEP_GENERATIONS
+
+
+@pytest.mark.parametrize("broken", ["memories", "index.sqlite3", "stale-index", "vault.yaml"])
+def test_bad_staging_is_refused_before_anything_moves(vault: Vault, broken: str) -> None:
+    content = vault.content()
+    generations = sorted((vault.state / "rollback").iterdir())
+    stage(vault.next, NEW)
+    if broken == "memories":
+        shutil.rmtree(vault.next / "memories")
+        (vault.next / "memories").mkdir()
+    elif broken == "stale-index":
+        (vault.next / "memories" / "added.md").unlink()
+    elif broken == "vault.yaml":
+        (vault.next / broken).write_text("history_keep: -1\n", encoding="utf-8")
+    else:
+        (vault.next / broken).unlink()
+    with pytest.raises(fvp.PublishError):
+        fvp.publish(vault.root, vault.next, vault.state)
+    assert sorted((vault.state / "rollback").iterdir()) == generations
+    assert vault.content() == content
+    vault.assert_usable()
+
+
+def test_busy_vault_times_out_without_publishing(vault: Vault) -> None:
+    content = vault.content()
+    held, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with Repository(vault.root)._locked():
+            held.set()
+            release.wait(30)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    try:
+        assert held.wait(10)
+        with pytest.raises(TimeoutError):
+            vault.publish(timeout=0.2)
+    finally:
+        release.set()
+        thread.join()
+    assert vault.content() == content
+    vault.assert_usable()
+
+
+# -- failure and crash ---------------------------------------------------------
+
+STEPS = ["journaled", "saved", *fvp.CONTENT, "verified"]
+
+
+@pytest.mark.parametrize("step", STEPS)
+def test_failure_during_publish_restores_the_old_content(vault: Vault, step: str) -> None:
+    """T08, in process: for example a full disk."""
+
+    (vault.root / ".memory-hybrid.sqlite").write_bytes(b"old cache")
+    content = vault.content()
+
+    def fail(current: str) -> None:
+        if current == step:
+            raise OSError(28, "No space left on device")
+
+    with pytest.raises(OSError, match="No space"):
+        vault.publish(on_step=fail)
+    assert vault.content() == content
+    assert (vault.root / ".memory-hybrid.sqlite").read_bytes() == b"old cache"
+    vault.assert_usable()
+    vault.publish()
+    assert search_ids(vault.root, "walrus") == {"added"}
+
+
+def _killed_before_call(number: int, action: Callable[[], Any]) -> bool:
+    """Run ``action`` in a child that dies before its Nth file-moving call."""
+
+    pid = os.fork()
+    if pid == 0:
+        status = 1
+        try:
+            left = [number]
+
+            def dying(real: Callable[..., Any]) -> Callable[..., Any]:
+                def call(*args: Any, **kwargs: Any) -> Any:
+                    left[0] -= 1
+                    if left[0] < 0:
+                        os._exit(9)
+                    return real(*args, **kwargs)
+
+                return call
+
+            for name in ("rename", "replace", "link", "unlink"):
+                setattr(os, name, dying(getattr(os, name)))
+            action()
+            status = 0
+        finally:
+            os._exit(status)
+    code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    assert code in (0, 9), f"child failed instead of being killed: {code}"
+    return code == 9
+
+
+def test_kill_at_every_file_operation_then_recover(tmp_path: Path) -> None:
+    """T08, killed: after ``recover`` the content is all old or all new, never mixed.
+
+    Another process commits events between the crash and the recovery, and the
+    recovery is itself killed once at a varying point.
+    """
+
+    (tmp_path / "reference").mkdir()
+    old = Vault(tmp_path / "reference")
+    outcomes: list[str] = []
+    for number in range(200):
+        base = tmp_path / str(number)
+        shutil.copytree(tmp_path / "reference", base, symlinks=True)
+        vault = Vault.__new__(Vault)
+        vault.root, vault.next, vault.state = (
+            base / "fleet-vault",
+            base / "fleet-vault.next",
+            base / "state",
+        )
+        vault.committed = list(old.committed)
+        before = vault.content()
+        stage(vault.next, NEW)
+        killed = _killed_before_call(number, lambda v=vault: fvp.publish(v.root, v.next, v.state))
+        shutil.rmtree(vault.next, ignore_errors=True)  # the next sync starts with this
+        vault.committed += append_access(vault.root, 2)
+        _killed_before_call(number % 7, lambda v=vault: fvp.recover(v.root, v.state))
+        fvp.recover(vault.root, vault.state)
+
+        if vault.content() == before:
+            outcomes.append("old")
+        else:
+            assert {p.stem for p in (vault.root / "memories").iterdir()} == set(NEW)
+            assert (vault.root / "concepts" / "new.md").is_file()
+            assert "# new" in (vault.root / "vault.yaml").read_text(encoding="utf-8")
+            assert search_ids(vault.root, "walrus") == {"added"}
+            outcomes.append("new")
+        vault.assert_usable()
+        if not killed:
+            break
+    else:
+        pytest.fail("the publish never ran to completion")
+    assert outcomes == sorted(outcomes, reverse=True)  # old..., then new...
+    assert outcomes.count("old") >= 8 and outcomes.count("new") >= 2
+
+
+def test_index_and_cache_built_by_another_process_after_a_crash_are_not_kept(
+    vault: Vault,
+) -> None:
+    """After a crash a search may index the half-published content; undo that too."""
+
+    content = vault.content()
+    stage(vault.next, NEW)
+
+    def die(step: str) -> None:
+        if step == "vault.yaml":
+            os._exit(9)
+
+    pid = os.fork()
+    if pid == 0:
+        try:
+            fvp.publish(vault.root, vault.next, vault.state, on_step=die)
+        finally:
+            os._exit(1)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 9
+    MemoryIndex(vault.root / "index.sqlite3").rebuild(Repository(vault.root))
+    assert search_ids(vault.root, "walrus") == {"added"}
+    (vault.root / ".memory-hybrid.sqlite").write_bytes(b"built from half-published content")
+    fvp.recover(vault.root, vault.state)
+    assert vault.content() == content
+    assert not (vault.root / ".memory-hybrid.sqlite").exists()
+    vault.assert_usable()
+
+
+# -- the commit point ----------------------------------------------------------
+
+
+def _phase(vault: Vault) -> str | None:
+    path = vault.state / "journal.json"
+    return json.loads(path.read_text(encoding="utf-8"))["phase"] if path.exists() else None
+
+
+def _checkpoint(vault: Vault) -> Any:
+    return fvp.Checkpoint.load(vault.state / "checkpoint.json")
+
+
+@pytest.mark.parametrize("rollback_fails", [False, True])
+def test_fsync_error_after_the_commit_record_does_not_undo_the_publish(
+    vault: Vault, monkeypatch: pytest.MonkeyPatch, rollback_fails: bool
+) -> None:
+    """The record is visible, so its directory fsync failing must not start a rollback.
+
+    The second fault hits any rename made after the commit. A rollback would stop
+    there, with ``memories`` gone and a journal that still says ``committed``.
+    """
+
+    stage(vault.next, NEW)
+    sync, rename = fvp._sync_directory, os.rename
+
+    def failing_sync(path: Path) -> None:
+        if path == vault.state and _phase(vault) == "committed":
+            raise OSError(5, "directory fsync")
+        sync(path)
+
+    renames: list[Any] = []
+
+    def failing_rename(source: Any, target: Any) -> None:
+        if _phase(vault) == "committed":
+            renames.append(source)
+            if rollback_fails and len(renames) > 1:
+                raise OSError(5, "rollback")
+        rename(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fvp, "_sync_directory", failing_sync)
+        patch.setattr(os, "rename", failing_rename)
+        code = fvp.main(["publish", str(vault.root), str(vault.next), str(vault.state)])
+    assert code == 13  # published, not fully recorded
+    assert renames == []
+    assert _phase(vault) == "committed"
+    assert search_ids(vault.root, "walrus") == {"added"}
+
+    fvp.recover(vault.root, vault.state)
+    assert {path.stem for path in (vault.root / "memories").iterdir()} == set(NEW)
+    assert _checkpoint(vault) == fvp.Checkpoint.of(vault.committed)
+    vault.assert_usable()
+
+
+@pytest.mark.parametrize("number", range(8))
+def test_rollback_that_fails_half_way_is_finished_by_recover(
+    vault: Vault, monkeypatch: pytest.MonkeyPatch, number: int
+) -> None:
+    """Before the commit the journal must keep saying so until the rollback is done."""
+
+    content = vault.content()
+    left = [number]
+    rename = os.rename
+
+    def failing_rename(source: Any, target: Any) -> None:
+        left[0] -= 1
+        if left[0] < 0:
+            raise OSError(5, "rollback")
+        rename(source, target)
+
+    def fail(step: str) -> None:
+        if step == "verified":
+            monkeypatch.setattr(os, "rename", failing_rename)
+            raise OSError(28, "No space left on device")
+
+    with pytest.raises(OSError, match="rollback"):
+        vault.publish(on_step=fail)
+    assert _phase(vault) == "publishing"
+    monkeypatch.setattr(os, "rename", rename)
+    fvp.recover(vault.root, vault.state)
+    assert vault.content() == content
+    vault.assert_usable()
+
+
+def _stop_after_commit(vault: Vault) -> None:
+    class Stop(BaseException):
+        pass
+
+    def stop(step: str) -> None:
+        if step == "committed":
+            raise Stop
+
+    with pytest.raises(Stop):
+        vault.publish(on_step=stop)
+    assert _phase(vault) == "committed"
+
+
+@pytest.mark.parametrize("name", fvp.CONTENT)
+@pytest.mark.parametrize("damage", ["live-missing", "backup-put-back"])
+def test_commit_record_that_contradicts_the_directory_is_kept(
+    vault: Vault, name: str, damage: str
+) -> None:
+    """``recover`` must not drop the journal on the word ``committed`` alone."""
+
+    _stop_after_commit(vault)
+    journal = json.loads((vault.state / "journal.json").read_text(encoding="utf-8"))
+    backup = vault.state / "rollback" / journal["generation"]
+    os.rename(vault.root / name, vault.state / "moved-away")
+    if damage == "backup-put-back":
+        os.rename(backup / name, vault.root / name)
+    for _ in range(2):
+        with pytest.raises(fvp.PublishError, match=name):
+            fvp.recover(vault.root, vault.state)
+        assert _phase(vault) == "committed"
+    assert backup.is_dir()
+    assert hashes(vault.root) == vault.committed
+
+
+def test_recover_checks_the_history_before_it_drops_a_commit_record(vault: Vault) -> None:
+    _stop_after_commit(vault)
+    assert _checkpoint(vault).event_count == 0
+    _reset_chain(vault.root)
+    append_access(vault.root, 8)
+    for _ in range(2):
+        with pytest.raises(fvp.ContinuityError, match="forked"):
+            fvp.recover(vault.root, vault.state)
+        assert _phase(vault) == "committed"
+
+
+def test_recover_does_not_weaken_a_newer_checkpoint(vault: Vault, tmp_path: Path) -> None:
+    _stop_after_commit(vault)
+    vault.committed += append_access(vault.root, 2)
+    newer = fvp.Checkpoint.of(vault.committed)
+    fvp._write_json(vault.state / "checkpoint.json", fvp.asdict(newer))
+    fvp.recover(vault.root, vault.state)
+    assert _checkpoint(vault) == newer
+    vault.assert_usable()
+
+
+def test_checkpoint_command_does_not_replace_a_stronger_anchor(
+    vault: Vault, tmp_path: Path
+) -> None:
+    out = tmp_path / "start.json"
+    command = ["checkpoint", str(vault.root), "--out", str(out)]
+    assert fvp.main(command) == 0
+    vault.committed += append_access(vault.root, 1)
+    assert fvp.main(command) == 0  # it may grow
+    anchor = out.read_bytes()
+    _reset_chain(vault.root)
+    assert fvp.main(command) == 10
+    assert out.read_bytes() == anchor
+
+
+def test_vault_that_vanished_with_an_open_journal_is_not_recreated(vault: Vault) -> None:
+    _stop_after_commit(vault)
+    shutil.rmtree(vault.root)
+    with pytest.raises(fvp.ContinuityError, match="journal"):
+        vault.publish()
+    assert not vault.root.exists()
+    assert _phase(vault) == "committed"
+
+
+# -- first install -------------------------------------------------------------
+
+
+def _kill_first_install(base: Path, number: int) -> bool:
+    """Die before the Nth file operation, with every mkdir counted as one."""
+
+    def install() -> None:
+        # Only here, in the child: _killed_before_call has wrapped os.unlink by now.
+        mkdir, counted = os.mkdir, os.unlink
+
+        def dying_mkdir(*args: Any, **kwargs: Any) -> None:
+            with contextlib.suppress(FileNotFoundError):
+                counted(base / "no-such-file")  # counts, and dies when it is the turn
+            mkdir(*args, **kwargs)
+
+        os.mkdir = dying_mkdir
+        fvp.publish(base / "fleet-vault", base / "fleet-vault.next", base / "state")
+
+    return _killed_before_call(number, install)
+
+
+def test_first_install_killed_anywhere_is_finished_by_the_next_sync(tmp_path: Path) -> None:
+    """A vault root without its event files would be refused (exit 10) for ever."""
+
+    stage(tmp_path / "staged", NEW)
+    for number in range(200):
+        base = tmp_path / str(number)
+        base.mkdir()
+        shutil.copytree(tmp_path / "staged", base / "fleet-vault.next")
+        killed = _kill_first_install(base, number)
+        vault, state = base / "fleet-vault", base / "state"
+        if vault.exists():  # what the script does before anything else
+            fvp.recover(vault, state)
+            assert fvp.read_chain(vault) == [], f"killed before call {number}"
+        shutil.rmtree(base / "fleet-vault.next")  # as the script does; consumed in part
+        shutil.copytree(tmp_path / "staged", base / "fleet-vault.next")
+        fvp.publish(vault, base / "fleet-vault.next", state)
+        assert search_ids(vault, "walrus") == {"added"}
+        assert vault.stat().st_mode & 0o777 == 0o700
+        assert not (state / "new-vault").exists()
+        if not killed:
+            break
+    else:
+        pytest.fail("the first install never ran to completion")
+    assert number >= 10
+
+
+def test_an_existing_root_without_event_files_is_still_refused(tmp_path: Path) -> None:
+    """It may be a damaged vault, so the publisher must not make a new history in it."""
+
+    stage(tmp_path / "next", NEW)
+    (tmp_path / "vault").mkdir()
+    with pytest.raises(fvp.ContinuityError):
+        fvp.publish(tmp_path / "vault", tmp_path / "next", tmp_path / "state")
+    assert not (tmp_path / "vault" / "memories").exists()
+
+
+# -- concurrency ---------------------------------------------------------------
+
+_WRITER = """
+import sys, time
+from pathlib import Path
+from tests.fleet_vault_sync_fixtures import append_access
+print("ready", flush=True)
+while not Path(sys.argv[2]).exists():
+    print(append_access(Path(sys.argv[1]), 1)[0], flush=True)
+    time.sleep(0.02)
+"""
+
+
+def test_events_committed_by_other_processes_during_publishes_survive(
+    vault: Vault, tmp_path: Path
+) -> None:
+    """T05: every acknowledged append is in the chain exactly once."""
+
+    stop = tmp_path / "stop"
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(map(str, (ROOT, *SOURCES))),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    writers = [
+        subprocess.Popen(
+            [sys.executable, "-c", _WRITER, str(vault.root), str(stop)],
+            env=env,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(2)
+    ]
+    during = 0
+    try:
+        for writer in writers:
+            assert writer.stdout is not None
+            assert writer.stdout.readline() == "ready\n"
+        for number in range(6):
+            before = fvp.Checkpoint.of(fvp.read_chain(vault.root))
+            vault.publish(NEW if number % 2 else OLD, since=before)
+            chain = fvp.read_chain(vault.root)
+            before.require_prefix_of(chain)
+            during += len(chain) - before.event_count
+    finally:
+        stop.touch()
+        acknowledged = [line for w in writers for line in w.communicate(timeout=60)[0].split()]
+    assert all(writer.returncode == 0 for writer in writers)
+    assert during > 0  # otherwise nothing raced
+    chain = hashes(vault.root)
+    assert len(chain) == len(set(chain)) == len(vault.committed) + len(acknowledged)
+    assert set(chain) == {*vault.committed, *acknowledged}
+
+
+def test_writer_blocked_by_a_publish_commits_after_it(vault: Vault) -> None:
+    """T05, fixed interleaving: the append starts while the content is half new."""
+
+    appended: list[str] = []
+    writer = threading.Thread(target=lambda: appended.extend(append_access(vault.root, 1)))
+    seen_blocked: list[bool] = []
+
+    def start(step: str) -> None:
+        if step == "memories":
+            writer.start()
+            writer.join(0.5)
+            seen_blocked.append(writer.is_alive())
+
+    vault.publish(on_step=start)
+    writer.join(30)
+    assert seen_blocked == [True]
+    vault.committed += appended
+    assert len(appended) == 1
+    vault.assert_usable()
+
+
+# -- candidates ----------------------------------------------------------------
+
+
+def test_candidate_staged_during_the_publish_is_kept(vault: Vault, tmp_path: Path) -> None:
+    ledger = tmp_path / "ledger.txt"
+    ledger.write_text("remember/sent.md\nremember/../../vault.yaml\n", encoding="utf-8")
+    remember = vault.root / "_candidates" / "remember"
+    remember.mkdir(parents=True)
+    (remember / "sent.md").write_text("sent", encoding="utf-8")
+    stage(vault.next, NEW)
+    (vault.next / "_candidates" / "remember").mkdir(parents=True)
+    (vault.next / "_candidates" / "remember" / "authority.md").write_text("a", encoding="utf-8")
+
+    def late(step: str) -> None:
+        if step == "committed":
+            (remember / "late.md").write_text("late", encoding="utf-8")
+
+    fvp.publish(vault.root, vault.next, vault.state, forwarded=ledger, on_step=late)
+    assert {path.name for path in remember.iterdir()} == {"late.md", "authority.md"}
+    assert (vault.root / "vault.yaml").is_file()
+    manifest = json.loads((vault.state / "authority-candidates.json").read_text(encoding="utf-8"))
+    assert manifest == ["remember/authority.md"]
+    vault.assert_usable()

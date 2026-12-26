@@ -1,0 +1,563 @@
+#!/usr/bin/env python3
+"""Publish derived content into a fixed local vault root, keeping its event chain.
+
+``fleet-vault-sync.sh`` used to replace the whole vault directory with a derived
+view whose event log is valid but empty, so every sync reset the local chain.
+Here the root, ``.memfw.lock``, ``events.*`` and ``.log/`` never move. Only the
+names in ``CONTENT`` are replaced and the caches in ``CACHES`` retired, under
+the vault lock every memfw writer takes.
+
+    checkpoint VAULT --out FILE       record the committed chain (count, head, digest)
+    verify VAULT --against FILE       exit 10 unless that chain is still a prefix
+    publish VAULT STAGED STATE_DIR    replace the content, or change nothing
+    recover VAULT STATE_DIR           undo a publish that was killed half-way
+
+A replacement of several names is not atomic. ``STATE_DIR/journal.json`` is
+written before the first rename and the old content is kept until the commit
+record, so a crash before that point is rolled back. Once the record is visible
+nothing is rolled back; ``recover`` finishes the bookkeeping instead, after it
+has checked the directory and the history. Events are never rolled back. A
+reader that takes no lock can see new and old content mixed during the renames;
+see ``_replace``.
+
+Exit status: 0 done, 10 history missing or unverifiable, 11 not published (the
+old content is live, or the journal is kept and ``recover`` must finish), 12
+vault lock not acquired in time, 13 published but the follow-up (checkpoint,
+pruning, candidates) failed; the next sync repeats it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from memfw.core.errors import MemfwError
+from memfw.core.repository import Repository
+from memfw.runtime.index import is_search_index_fresh
+from memfw.storage.transactions import bounded_lock_wait
+
+GENESIS = "0" * 64
+INDEX = "index.sqlite3"
+#: Everything a publish may replace. The index is placed last.
+CONTENT = ("memories", "concepts", "vault.yaml", INDEX)
+#: Derived from the previous content; memfw rebuilds them on demand. A SQLite
+#: sidecar must go with its database, or it would be replayed onto the new one.
+CACHES = (
+    *(f"{INDEX}{suffix}" for suffix in ("-wal", "-shm", "-journal")),
+    ".memory-hybrid.manifest.json",
+    *(
+        f"{name}{suffix}"
+        for name in (".memory-hybrid.sqlite", ".memory-entities.sqlite")
+        for suffix in ("", "-wal", "-shm", "-journal")
+    ),
+)
+#: Old generations kept under ``STATE_DIR/rollback`` (the former ``.prev``).
+KEEP_GENERATIONS = 2
+_GENERATION = re.compile(r"\d{8}T\d{12}Z")
+
+
+class ContinuityError(Exception):
+    """The committed history is missing, forked, or cannot be verified."""
+
+
+class PublishError(Exception):
+    """Nothing was published."""
+
+
+class FollowUpError(Exception):
+    """The content was published; a repeatable step after the commit failed."""
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    """The committed chain at one instant. ``digest`` covers every event hash."""
+
+    event_count: int
+    last_hash: str
+    digest: str
+
+    @classmethod
+    def of(cls, chain: Sequence[str]) -> Checkpoint:
+        digest = hashlib.sha256("\n".join(chain).encode("ascii")).hexdigest()
+        return cls(len(chain), chain[-1] if chain else GENESIS, digest)
+
+    @classmethod
+    def load(cls, path: Path) -> Checkpoint:
+        try:
+            return cls.parse(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise ContinuityError(f"unreadable checkpoint {path}: {exc}") from exc
+
+    @classmethod
+    def parse(cls, raw: Any) -> Checkpoint:
+        count, head, digest = raw["event_count"], raw["last_hash"], raw["digest"]
+        if (
+            type(count) is not int
+            or count < 0
+            or not all(isinstance(x, str) for x in (head, digest))
+        ):
+            raise ValueError("invalid checkpoint")
+        return cls(count, head, digest)
+
+    def require_prefix_of(self, chain: Sequence[str]) -> None:
+        """A valid chain with more events is not enough: these events must lead it."""
+
+        if len(chain) < self.event_count:
+            raise ContinuityError(f"history lost: {self.event_count} events -> {len(chain)}")
+        if Checkpoint.of(chain[: self.event_count]) != self:
+            raise ContinuityError(f"history forked within the first {self.event_count} events")
+
+
+# -- reading the chain ---------------------------------------------------------
+
+
+def _chain(repository: Repository) -> list[str]:
+    """Every committed event hash, archived segments included; read-only.
+
+    memfw checks the hashes and links. An absent anchor reads as an empty log
+    there, so this also requires the anchors and compares them with the chain.
+    """
+
+    root = repository.root
+    for name in (".pending.json", ".event-append.pending.json"):
+        if os.path.lexists(root / name):
+            raise ContinuityError(f"unfinished transaction {name}; run `memfw recover`")
+    try:
+        state = json.loads(repository.event_state_path.read_text(encoding="utf-8"))
+        size = repository.events_path.stat().st_size
+        catalog = repository.log_catalog_path
+        catalog_hash = hashlib.sha256(catalog.read_bytes() if catalog.exists() else b"").hexdigest()
+        chain = [event.event_hash for event in repository.events()]
+    except (OSError, ValueError, MemfwError) as exc:
+        raise ContinuityError(f"event chain cannot be verified: {exc}") from exc
+    expected = {
+        "event_count": len(chain),
+        "last_hash": chain[-1] if chain else GENESIS,
+        "offset": size,
+        "catalog_hash": catalog_hash,
+    }
+    if not isinstance(state, dict) or any(state.get(k) != v for k, v in expected.items()):
+        raise ContinuityError("events.state.json does not match the event chain")
+    return chain
+
+
+@contextlib.contextmanager
+def _locked(repository: Repository, timeout: float) -> Iterator[None]:
+    with bounded_lock_wait(time.monotonic() + timeout), repository._locked():
+        yield
+
+
+def read_chain(vault: Path, *, timeout: float = 30.0) -> list[str]:
+    """The verified chain of ``vault``. Creates no file in it."""
+
+    if not vault.is_dir():
+        raise ContinuityError(f"no vault at {vault}")
+    repository = Repository(vault)
+    if not (vault / ".memfw.lock").is_file():  # a copy no writer has opened
+        return _chain(repository)
+    with _locked(repository, timeout):
+        return _chain(repository)
+
+
+# -- small file helpers --------------------------------------------------------
+
+
+def _write_json(path: Path, value: Any) -> None:
+    temporary = path.with_name(f"{path.name}.tmp")
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(value, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+    _sync_directory(path.parent)
+
+
+def _sync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+# -- publish and roll back -----------------------------------------------------
+
+
+def _check_staged(vault: Path, staged: Path, state_dir: Path) -> None:
+    for name in CONTENT:
+        path = staged / name
+        wanted = path.is_file() if "." in name else path.is_dir()
+        if path.is_symlink() or not wanted:
+            raise PublishError(f"staged content has no usable {name}")
+    if not any((staged / "memories").glob("*.md")):
+        raise PublishError("staged content has no memories")
+    repository = Repository(staged)
+    try:
+        repository.read_config()
+    except MemfwError as exc:
+        raise PublishError(f"staged vault.yaml is invalid: {exc}") from exc
+    if not is_search_index_fresh(repository):
+        raise PublishError("staged index does not match the staged memories")
+    if len({path.stat().st_dev for path in (vault.parent, staged, state_dir)}) != 1:
+        raise PublishError("staging, state and vault must share one filesystem")
+
+
+def _save_files(vault: Path, backup: Path) -> None:
+    """Back up the plain files before any content moves.
+
+    After a crash another process may rebuild the index from half-published
+    content; recovery must then already hold the old one. Both files are only
+    ever replaced, never written in place, so a link keeps the old bytes.
+    """
+
+    for name in CONTENT:
+        live = vault / name
+        if live.is_file() and not live.is_symlink():
+            os.link(live, backup / name)
+
+
+def _replace(vault: Path, staged: Path, backup: Path, name: str) -> None:
+    """Swap one name in. A file has no gap; a directory is absent between two renames."""
+
+    live = vault / name
+    if os.path.lexists(live) and not os.path.lexists(backup / name):
+        os.rename(live, backup / name)
+    os.replace(staged / name, live)
+
+
+def _roll_back(vault: Path, state_dir: Path, journal: dict[str, Any]) -> None:
+    """Put the old content back. Safe to repeat after a crash at any point.
+
+    Each name is decided from what is in the backup, never from the staging
+    directory (the next sync wipes that). Whatever else is live is set aside,
+    not deleted: another process may have created it after a crash.
+    """
+
+    backup = state_dir / "rollback" / journal["generation"]
+    discarded = backup / "discarded"
+    for name in (*CACHES, *CONTENT):
+        live, old = vault / name, backup / name
+        saved = os.path.lexists(old)
+        if os.path.lexists(live) and (saved or name not in journal["had"]):
+            discarded.mkdir(exist_ok=True)
+            os.rename(live, discarded / f"{time.time_ns()}-{name}")
+        if saved:
+            os.rename(old, live)
+    _sync_directory(vault)
+    (state_dir / "journal.json").unlink()
+
+
+def _load_journal(path: Path) -> dict[str, Any]:
+    try:
+        journal = json.loads(path.read_text(encoding="utf-8"))
+        valid = (
+            journal["phase"] in ("publishing", "committed")
+            and _GENERATION.fullmatch(journal["generation"])
+            and isinstance(journal["had"], list)
+            and Checkpoint.parse(journal["kept"])
+        )
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise PublishError(f"unreadable publish journal {path}: {exc}") from exc
+    if not valid:
+        raise PublishError(f"invalid publish journal {path}")
+    return dict(journal)
+
+
+def _require_published(vault: Path, state_dir: Path, journal: dict[str, Any]) -> None:
+    """The directory must look the way the commit record says it does.
+
+    Undoing any name takes it out of the vault or out of the backup, so both
+    being in place shows that no rollback touched it. The bytes are not
+    compared: other processes may have written since the commit.
+    """
+
+    backup = state_dir / "rollback" / journal["generation"]
+    for name in CONTENT:
+        live = vault / name
+        if live.is_symlink() or not (live.is_file() if "." in name else live.is_dir()):
+            raise PublishError(f"the journal says committed, but {name} is not in the vault")
+    for name in journal["had"]:
+        if not os.path.lexists(backup / name):
+            raise PublishError(f"the journal says committed, but the old {name} left {backup}")
+
+
+def _record_checkpoint(state_dir: Path, kept: Checkpoint, chain: Sequence[str]) -> None:
+    """Store ``kept`` unless a checkpoint of more events of ``chain`` is there."""
+
+    path = state_dir / "checkpoint.json"
+    if path.exists():
+        known = Checkpoint.load(path)
+        known.require_prefix_of(chain)
+        if known.event_count > kept.event_count:
+            return
+    _write_json(path, asdict(kept))
+
+
+def _recover_locked(vault: Path, state_dir: Path) -> str:
+    path = state_dir / "journal.json"
+    if not path.exists():
+        return "nothing to recover"
+    journal = _load_journal(path)
+    if journal["phase"] == "publishing":
+        _roll_back(vault, state_dir, journal)
+        return "rolled back an interrupted publish"
+    # Any failure below keeps the journal: it may be the only record of ``kept``.
+    _require_published(vault, state_dir, journal)
+    kept, chain = Checkpoint.parse(journal["kept"]), _chain(Repository(vault))
+    kept.require_prefix_of(chain)
+    _record_checkpoint(state_dir, kept, chain)
+    path.unlink()
+    return "finished recording a committed publish"
+
+
+def recover(vault: Path, state_dir: Path, *, timeout: float = 30.0) -> str:
+    if not (state_dir / "journal.json").exists():
+        return "nothing to recover"
+    if not vault.is_dir():
+        raise PublishError(f"no vault at {vault}")
+    with _locked(Repository(vault), timeout):
+        return _recover_locked(vault, state_dir)
+
+
+def publish(
+    vault: Path,
+    staged: Path,
+    state_dir: Path,
+    *,
+    since: Checkpoint | None = None,
+    forwarded: Path | None = None,
+    timeout: float = 30.0,
+    on_step: Callable[[str], None] = lambda step: None,
+) -> Checkpoint:
+    """Replace the derived content of ``vault``; return the chain it kept.
+
+    ``since`` is a checkpoint from before the sync began. ``on_step`` lets the
+    tests stop at each point where a crash would leave a different state.
+    """
+
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _check_staged(vault, staged, state_dir)
+    checkpoint_path, journal_path = state_dir / "checkpoint.json", state_dir / "journal.json"
+    known = [Checkpoint.load(checkpoint_path)] if checkpoint_path.exists() else []
+    known += [since] if since is not None else []
+    if vault.is_symlink():
+        raise PublishError("the vault root must not be a symlink")
+    if not vault.exists():
+        for checkpoint in known:
+            checkpoint.require_prefix_of([])
+        if journal_path.exists():
+            raise ContinuityError(f"the vault is gone, but {journal_path} is still open")
+        _create(vault, state_dir)
+
+    repository = Repository(vault)
+    with _locked(repository, timeout):
+        _recover_locked(vault, state_dir)
+        chain = _chain(repository)
+        for checkpoint in known:
+            checkpoint.require_prefix_of(chain)
+        kept = Checkpoint.of(chain)
+        identity = _identity(vault)
+        generation = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        backup = state_dir / "rollback" / generation
+        backup.mkdir(mode=0o700, parents=True)
+        journal = {
+            "generation": generation,
+            "phase": "publishing",
+            "had": [name for name in (*CACHES, *CONTENT) if os.path.lexists(vault / name)],
+            "kept": asdict(kept),
+        }
+        _write_json(journal_path, journal)
+        try:
+            on_step("journaled")
+            for name in CACHES:
+                if name in journal["had"]:
+                    os.rename(vault / name, backup / name)
+            _save_files(vault, backup)
+            on_step("saved")
+            for name in CONTENT:
+                _replace(vault, staged, backup, name)
+                on_step(name)
+            if _identity(vault) != identity:
+                raise ContinuityError("the vault root or its lock file was replaced")
+            if _chain(repository) != chain:
+                raise ContinuityError("the event chain changed while the vault was locked")
+            if not is_search_index_fresh(repository):
+                raise PublishError("published index does not match the published memories")
+            _sync_directory(backup)
+            _sync_directory(vault)
+            on_step("verified")
+            _write_json(journal_path, {**journal, "phase": "committed"})
+        except BaseException as exc:
+            # The journal on disk decides, as it will for ``recover``: the write
+            # can fail after the commit record has already replaced the old one.
+            if _load_journal(journal_path)["phase"] == "committed":
+                raise FollowUpError(f"published, but the commit is not synced: {exc}") from exc
+            _roll_back(vault, state_dir, journal)
+            raise
+        on_step("committed")
+        try:
+            _record_checkpoint(state_dir, kept, chain)
+            journal_path.unlink()
+            _prune(state_dir / "rollback")
+        except OSError as exc:
+            raise FollowUpError(f"published, but not recorded: {exc}") from exc
+    try:
+        _merge_candidates(vault, staged, state_dir, forwarded)
+    except (OSError, ValueError) as exc:
+        raise FollowUpError(f"published, but candidates were not merged: {exc}") from exc
+    return kept
+
+
+def _create(vault: Path, state_dir: Path) -> None:
+    """Make an empty vault appear at ``vault`` complete, or not at all.
+
+    A root without its event files is refused as lost history, so a kill during
+    ``init`` in place would block every later sync.
+    """
+
+    new = state_dir / "new-vault"  # one name: the next run clears what a kill left
+    if new.exists():
+        shutil.rmtree(new)
+    new.mkdir(mode=0o700)
+    Repository(new).init()
+    _sync_directory(new)
+    os.rename(new, vault)
+    _sync_directory(vault.parent)
+
+
+def _identity(vault: Path) -> tuple[int, int]:
+    return vault.stat().st_ino, (vault / ".memfw.lock").stat().st_ino
+
+
+def _prune(rollback: Path) -> None:
+    generations = sorted(p for p in rollback.iterdir() if _GENERATION.fullmatch(p.name))
+    for path in generations[:-KEEP_GENERATIONS]:
+        shutil.rmtree(path)
+
+
+# -- candidates ----------------------------------------------------------------
+
+
+def _files(root: Path) -> set[str]:
+    return {
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*")
+        if path.is_file() and not path.is_symlink()
+    }
+
+
+def _merge_candidates(vault: Path, staged: Path, state_dir: Path, forwarded: Path | None) -> None:
+    """Mirror the authority's ``_candidates`` without dropping local-only files.
+
+    memfw stages candidates without the vault lock, so the directory is merged
+    file by file. A live file is deleted only if the authority is known to have
+    had it (the previous mirror, or the forwarding ledger) and no longer does.
+    Dreams are local and never deleted. Each step can be repeated.
+    """
+
+    source, target = staged / "_candidates", vault / "_candidates"
+    if not source.is_dir():
+        return
+    manifest = state_dir / "authority-candidates.json"
+    current = _files(source)
+    previous = set(json.loads(manifest.read_text("utf-8"))) if manifest.exists() else set()
+    _write_json(manifest, sorted(previous | current))
+    for name in sorted(current):
+        origin, live = source / name, target / name
+        if live.is_file() and live.read_bytes() == origin.read_bytes():
+            continue
+        live.parent.mkdir(parents=True, exist_ok=True)
+        temporary = live.with_name(f".{live.name}.sync.tmp")
+        shutil.copy2(origin, temporary)
+        os.replace(temporary, live)
+    if forwarded is not None and forwarded.exists():
+        previous |= {
+            line
+            for line in forwarded.read_text(encoding="utf-8").splitlines()
+            if line.startswith(("remember/", "proposals/"))
+        }
+    for name in previous - current:
+        if not name.startswith("dream/") and ".." not in Path(name).parts:
+            (target / name).unlink(missing_ok=True)
+    _write_json(manifest, sorted(current))
+
+
+# -- command line --------------------------------------------------------------
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("checkpoint", "verify", "publish", "recover"):
+        command = commands.add_parser(name)
+        command.add_argument("vault", type=Path)
+        command.add_argument("--timeout", type=float, default=30.0, help="lock wait in seconds")
+        if name == "checkpoint":
+            command.add_argument("--out", type=Path, required=True)
+        elif name == "verify":
+            command.add_argument("--against", type=Path, required=True)
+            command.add_argument("--require-nonzero", action="store_true")
+        else:
+            if name == "publish":
+                command.add_argument("staged", type=Path)
+                command.add_argument("--since", type=Path)
+                command.add_argument("--forwarded", type=Path, help="candidate forwarding ledger")
+            command.add_argument("state_dir", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "recover":
+            print(recover(args.vault, args.state_dir, timeout=args.timeout))
+        elif args.command == "publish":
+            kept = publish(
+                args.vault,
+                args.staged,
+                args.state_dir,
+                since=Checkpoint.load(args.since) if args.since else None,
+                forwarded=args.forwarded,
+                timeout=args.timeout,
+            )
+            print(f"published; kept {kept.event_count} events, head {kept.last_hash}")
+        elif args.command == "checkpoint":
+            chain = read_chain(args.vault, timeout=args.timeout)
+            if args.out.exists():  # an anchor is only ever replaced by a longer one
+                Checkpoint.load(args.out).require_prefix_of(chain)
+            kept = Checkpoint.of(chain)
+            args.out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _write_json(args.out, asdict(kept))
+            print(f"{kept.event_count} events, head {kept.last_hash}")
+        else:
+            before = Checkpoint.load(args.against)
+            if args.require_nonzero and not before.event_count:
+                raise ContinuityError("the checkpoint holds no events, so it proves nothing")
+            chain = read_chain(args.vault, timeout=args.timeout)
+            before.require_prefix_of(chain)
+            print(f"kept {before.event_count} events, {len(chain) - before.event_count} new")
+    except ContinuityError as exc:
+        print(f"HISTORY: {exc}", file=sys.stderr)
+        return 10
+    except TimeoutError as exc:
+        print(f"LOCK: {exc}", file=sys.stderr)
+        return 12
+    except FollowUpError as exc:
+        print(f"FOLLOW-UP: {exc}", file=sys.stderr)
+        return 13
+    except (PublishError, MemfwError, OSError) as exc:
+        print(f"PUBLISH: {exc}", file=sys.stderr)
+        return 11
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
