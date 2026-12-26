@@ -314,6 +314,200 @@ def test_start_checkpoint_of_an_unfinished_sync_is_not_thrown_away(host: SyncHos
         assert _count(start) == 5
 
 
+_DIES_BEFORE_COMMIT = """
+import importlib.util, os, sys
+from pathlib import Path
+from memfw.core.models import EventKind
+from memfw.core.repository import Repository
+spec = importlib.util.spec_from_file_location("publisher", {publisher!r})
+publisher = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = publisher
+spec.loader.exec_module(publisher)
+if sys.argv[1] == "publish":  # two more events were committed during the pull
+    for _ in range(2):
+        Repository(Path(sys.argv[2])).capture_event(
+            EventKind.MEMORY_ACCESS,
+            actor="mechanism",
+            details={{"memory_id": "m0", "operation": "fts_retrieve"}},
+        )
+write = publisher._write_json
+def dying(path, value):
+    if value.get("phase") == "committed":
+        os._exit(9)
+    write(path, value)
+publisher._write_json = dying
+sys.exit(publisher.main())
+"""
+
+
+def _events(root: Path) -> dict[str, bytes]:
+    return {name: (root / name).read_bytes() for name in ("events.jsonl", "events.state.json")}
+
+
+def _put_events(root: Path, events: dict[str, bytes]) -> None:
+    for name, data in events.items():
+        (root / name).write_bytes(data)
+
+
+def _record_remote_calls(host: SyncHost, log: Path) -> None:
+    """Make both transport stubs write down each call before they do anything."""
+
+    for tool in ("rsync", "ssh"):
+        stub = host.stubs / tool
+        body = stub.read_text(encoding="utf-8").removeprefix("#!/bin/bash\n")
+        stub.write_text(f"#!/bin/bash\necho \"{tool} $*\" >> '{log}'\n{body}", encoding="utf-8")
+
+
+def test_events_committed_during_a_killed_sync_are_not_forgotten(
+    host: SyncHost, tmp_path: Path
+) -> None:
+    """START knows 5 events and only the journal knows 7. Back at 5 is a loss."""
+
+    _ok(host, CANDIDATE)
+    append_access(host.vault, 5)
+    five = _events(host.vault)
+    dying = tmp_path / "dying_publisher.py"
+    publisher = str(ROOT / "scripts" / "fleet_vault_publish.py")
+    dying.write_text(_DIES_BEFORE_COMMIT.format(publisher=publisher), encoding="utf-8")
+    assert host.run(CANDIDATE, FLEET_SYNC_PUBLISHER=str(dying)).returncode == 9
+    journal = json.loads((host.state / "journal.json").read_text(encoding="utf-8"))
+    assert (journal["phase"], journal["kept"]["event_count"]) == ("publishing", 7)
+    assert _count(host.state / "sync-start.json") == 5
+    seven, committed = _events(host.vault), hashes(host.vault)
+
+    _put_events(host.vault, five)
+    for _ in range(2):
+        result = host.run(CANDIDATE)
+        assert result.returncode == 10, result.stdout + result.stderr
+        assert (host.state / "journal.json").exists()
+    _put_events(host.vault, seven)
+    _ok(host, CANDIDATE)
+    assert hashes(host.vault) == committed
+    assert _count(host.state / "checkpoint.json") == 7
+
+
+@pytest.mark.parametrize("count", [2, 3, 4], ids=["short", "same", "longer"])
+def test_forked_chain_stops_before_any_remote_call(
+    host: SyncHost, tmp_path: Path, count: int
+) -> None:
+    """No candidate leaves the machine and the fork does not become the baseline."""
+
+    _ok(host, CANDIDATE)
+    committed = append_access(host.vault, 3)
+    _ok(host, CANDIDATE)
+    good = _events(host.vault)
+    records = {path.name: path.read_bytes() for path in host.state.glob("*.json")}
+    assert "sync-start.json" not in records
+    _swap_in_an_empty_chain(host)
+    append_access(host.vault, count)
+    (host.vault / "_candidates" / "remember" / "local.md").write_text("local\n")
+    calls = tmp_path / "calls.log"
+    _record_remote_calls(host, calls)
+
+    for _ in range(2):
+        result = host.run(CANDIDATE)
+        assert result.returncode == 10, result.stdout + result.stderr
+        assert not calls.exists(), calls.read_text()
+        assert {path.name: path.read_bytes() for path in host.state.glob("*.json")} == records
+    assert not (host.authority / "_candidates" / "remember" / "local.md").exists()
+
+    _put_events(host.vault, good)
+    _ok(host, CANDIDATE)
+    assert "rsync" in calls.read_text() and "ssh" in calls.read_text()  # the log does work
+    assert (host.authority / "_candidates" / "remember" / "local.md").is_file()
+    assert hashes(host.vault) == committed
+
+
+def test_vanished_vault_stops_before_any_remote_call(host: SyncHost, tmp_path: Path) -> None:
+    _ok(host, CANDIDATE)
+    append_access(host.vault, 3)
+    _ok(host, CANDIDATE)
+    shutil.rmtree(host.vault)
+    calls = tmp_path / "calls.log"
+    _record_remote_calls(host, calls)
+    result = host.run(CANDIDATE)
+    assert result.returncode == 10, result.stdout + result.stderr
+    assert not calls.exists() and not host.vault.exists()
+
+
+# -- local failures ------------------------------------------------------------
+
+
+def _stub_failing(host: SyncHost, tool: str, match: str) -> None:
+    real = shutil.which(tool, path="/bin:/usr/bin")
+    host._script(
+        host.stubs / tool,
+        f'#!/bin/bash\ncase "$*" in *"{match}"*) echo "{tool}: boom" >&2; exit 1 ;; esac\n'
+        f'exec {real} "$@"\n',
+    )
+
+
+@pytest.mark.parametrize(
+    ("fault", "code", "message"),
+    [
+        ("no-view-config", 6, "the pulled view has no vault.yaml"),
+        ("no-memories", 3, "empty mirror"),
+        ("bad-setting", 6, "FLEET_SYNC_CJK_SCORING must be off or bm25"),
+        ("no-conversation-config", 6, "No such file or directory"),
+        ("copy", 6, "staging of the current content"),
+        ("no-python", 2, "FLEET_SYNC_VENV has no bin/python"),
+        ("no-publisher", 2, "there is no publisher"),
+    ],
+)
+def test_local_failure_has_its_own_status_and_one_fail_line(
+    host: SyncHost, fault: str, code: int, message: str
+) -> None:
+    _ok(host, CANDIDATE)
+    committed = append_access(host.vault, 2)
+    host.publish_view({**VIEW, "m50": "never published"})
+    extra: dict[str, str] = {}
+    if fault == "no-view-config":
+        (host.view / "vault.yaml").unlink()
+    elif fault == "no-memories":
+        shutil.rmtree(host.view / "memories")
+    elif fault == "bad-setting":
+        extra["FLEET_SYNC_CJK_SCORING"] = "bad"
+    elif fault == "no-conversation-config":
+        (host.data / "vault" / "vault.yaml").unlink()
+    elif fault == "copy":
+        _stub_failing(host, "cp", "/memories")
+    elif fault == "no-python":
+        extra["FLEET_SYNC_VENV"] = str(host.home / "nowhere")
+    else:
+        extra["FLEET_SYNC_PUBLISHER"] = str(host.home / "nowhere.py")
+    result = host.run(CANDIDATE, **extra)
+
+    assert result.returncode == code, result.stdout + result.stderr
+    failures = [line for line in result.stdout.splitlines() if " FAIL " in line]
+    assert len(failures) == 1 and message in failures[0], result.stdout
+    if fault == "copy":
+        assert "cp: boom" in result.stderr  # the original error is not swallowed
+    assert not (host.vault / "memories" / "m50.md").exists()
+    assert hashes(host.vault) == committed
+
+
+def test_failure_after_the_publish_does_not_claim_nothing_was_published(host: SyncHost) -> None:
+    _ok(host, CANDIDATE)
+    append_access(host.vault, 2)
+    host.publish_view({**VIEW, "m50": "published"})
+    _stub_failing(host, "rm", "sync-start.json")
+    result = host.run(CANDIDATE)
+    assert result.returncode == 13, result.stdout + result.stderr
+    assert "FAIL local step: cleanup after the publish" in result.stdout
+    assert (host.vault / "memories" / "m50.md").is_file()
+
+
+def test_every_exit_status_of_the_script_is_documented() -> None:
+    script = CANDIDATE.read_text(encoding="utf-8")
+    table = (ROOT / "docs" / "fleet-vault-sync.md").read_text(encoding="utf-8")
+    documented = {
+        int(code) for row in re.findall(r"(?m)^\| ([\d, ]+) \|", table) for code in row.split(",")
+    }
+    used = {int(code) for code in re.findall(r"\b(?:fail|unhandled=)\s*(\d+)", script)}
+    assert {2, 3, 4, 5, 6, 13, 20} <= used
+    assert used | {0, 10, 11, 12} == documented
+
+
 # -- acceptance runs -----------------------------------------------------------
 
 

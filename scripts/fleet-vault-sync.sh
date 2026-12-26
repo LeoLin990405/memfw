@@ -19,18 +19,22 @@
 #   --require-nonzero  for acceptance runs: exit 10 unless the vault already holds events. With none, "the history was
 #                      kept" is true of any history, so such a run proves nothing. Not for the first install.
 #
-# Exit status: 0 done, 2 bad argument or setting missing, 3 empty mirror, 4 index build failed, 5 mirror shrank, 10-13 only for
-# what fleet_vault_publish.py means by them (see there), 20 an rsync or ssh call failed (its own status is in the FAIL line).
+# Exit status: 0 done, 2 bad argument or setting, 3 empty mirror, 4 index build failed, 5 mirror shrank, 6 a local step
+# failed before anything was published, 10-13 only for what fleet_vault_publish.py means by them (see there), 20 an rsync
+# or ssh call failed (its own status is in the FAIL line). Every failure writes one FAIL line.
 set -euo pipefail
 log() { echo "$(date -u +%FT%TZ) $*"; }
+failed=; stage="setup"; unhandled=6
+fail() { failed=1; log "FAIL $2"; exit "$1"; }  # fail <status> <message>; not in a subshell, or the trap reports it again
+trap 'rc=$?; [ "$rc" -eq 0 ] || [ -n "$failed" ] || { log "FAIL local step: $stage (exit $rc)"; exit "$unhandled"; }' EXIT
 nonzero=()
 case "$#:${1:-}" in
   0:) ;;
   1:--require-nonzero) nonzero=(--require-nonzero) ;;
-  *) log "FAIL usage: fleet-vault-sync.sh [--require-nonzero]"; exit 2 ;;
+  *) fail 2 "usage: fleet-vault-sync.sh [--require-nonzero]" ;;
 esac
 for name in FLEET_SYNC_VENV FLEET_SYNC_VIEW_SRC FLEET_SYNC_CONCEPTS_SRC FLEET_SYNC_CAND_REMOTE FLEET_SYNC_NOTES_ENDPOINT; do
-  [ -n "${!name:-}" ] || { log "FAIL $name is not set"; exit 2; }
+  [ -n "${!name:-}" ] || fail 2 "$name is not set"
 done
 BASE=${FLEET_SYNC_BASE:-$HOME/.local/share/memfw}
 DST=$BASE/fleet-vault
@@ -48,29 +52,28 @@ NOTES_ENDPOINT=$FLEET_SYNC_NOTES_ENDPOINT
 CONV_STORE=${FLEET_SYNC_CONV_STORE:-$HOME/.local/share/memfw/conversations.sqlite}
 CJK_SCORING=${FLEET_SYNC_CJK_SCORING:-bm25}   # search.fts.cjk_short_scoring: off | bm25
 LIST_TIMEOUT_MS=${FLEET_SYNC_LIST_TIMEOUT_MS:-60000}   # runtime.conversations.list_timeout_ms: integer 1000..120000
+[ -x "$PY" ] || fail 2 "FLEET_SYNC_VENV has no bin/python"
+[ -f "$PUBLISHER" ] || fail 2 "there is no publisher at $PUBLISHER"
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 remote() {  # remote <what> <command...>: rsync has its own 10-13, so its status never becomes ours
   local what=$1 rc=0; shift
   "$@" || rc=$?
-  [ "$rc" -eq 0 ] || { log "FAIL $what ($1 exit $rc)"; exit 20; }
+  [ "$rc" -eq 0 ] || fail 20 "$what ($1 exit $rc)"
 }
 publisher() {  # publisher <what> <arguments...>
   local what=$1 rc=0; shift
   "$PY" -I "$PUBLISHER" "$@" >/dev/null || rc=$?
-  [ "$rc" -eq 0 ] || { log "FAIL $what (exit $rc)"; exit "$rc"; }
+  [ "$rc" -eq 0 ] || fail "$rc" "$what (exit $rc)"
 }
-# 0. undo a publish that was killed, then record the chain this sync must keep (exit 10 = history problem, stop)
+# 0. before anything is pulled or sent, under one vault lock: undo a publish that was killed, check the chain against
+#    checkpoint.json and a START left by a sync that did not finish, and only then record it as START (exit 10 = stop)
+stage="state directory"
 mkdir -p "$STATE"; chmod 700 "$STATE"
-#    A START left by a sync that did not finish is still evidence: checkpoint extends it or refuses, never resets it.
-if [ -d "$DST" ]; then
-  publisher "recovery" recover "$DST" "$STATE"
-  publisher "history check before sync" checkpoint "$DST" --out "$START"
-  publisher "baseline check" verify "$DST" --against "$START" ${nonzero[@]+"${nonzero[@]}"}
-elif [ ${#nonzero[@]} -gt 0 ]; then
-  log "FAIL baseline check: there is no vault yet, so no history to keep (exit 10)"; exit 10
-fi
+publisher "history check before sync" start "$DST" "$STATE" ${nonzero[@]+"${nonzero[@]}"}
+stage="staging directory"
 rm -rf "$NEXT"; mkdir -p "$NEXT"; chmod 700 "$NEXT"
 # 1. pull (seed from the current mirror so rsync only moves changes)
+stage="staging of the current content"
 [ -d "$DST/memories" ] && cp -a "$DST/memories" "$NEXT/memories"
 remote "pull of the view" rsync -a --delete --rsync-path="sudo -n rsync" -e "$SSH" \
   --include='/memories/***' --include='/vault.yaml' --exclude='*' \
@@ -80,9 +83,12 @@ remote "pull of the concepts" rsync -a --delete -e "$SSH" \
   --include='*/' --include='*.md' --exclude='*' "$CONCEPTS_SRC" "$NEXT/concepts/"
 n_concepts=$(find "$NEXT/concepts" -type f -name '*.md' | wc -l | tr -d ' ')
 [ "$n_concepts" -gt 0 ] || log "WARN no concepts pulled: recall alias expansion will be off"
+[ -f "$NEXT/vault.yaml" ] || fail 6 "the pulled view has no vault.yaml"
+[ -d "$NEXT/memories" ] || fail 3 "empty mirror: the pulled view has no memories directory"
 mv "$NEXT/vault.yaml" "$NEXT/view-vault.yaml"
 # 2. compose vault.yaml
-/usr/bin/python3 -I - "$NEXT/view-vault.yaml" "$CONV" "$NEXT/vault.yaml" "$NOTES_ENDPOINT" "$CONV_STORE" "$CJK_SCORING" "$LIST_TIMEOUT_MS" <<'PY'
+stage="composing vault.yaml"
+/usr/bin/python3 -I - "$NEXT/view-vault.yaml" "$CONV" "$NEXT/vault.yaml" "$NOTES_ENDPOINT" "$CONV_STORE" "$CJK_SCORING" "$LIST_TIMEOUT_MS" 2>"$NEXT/.compose.err" <<'PY' ||
 import sys, re, json
 view_text, conv_text = (open(p, encoding="utf-8").read() for p in sys.argv[1:3])
 out = sys.argv[3]
@@ -122,25 +128,28 @@ parts = [basics, "# --- local mirror config (fleet-vault-sync.sh); runtime.recal
          "mcp:\n  fleet_compat: true\n" + notes_gateway, conv_store_block, recall_block, search_block]
 open(out, "w", encoding="utf-8").write("".join(parts))
 PY
-rm -f "$NEXT/view-vault.yaml"
+  { cat "$NEXT/.compose.err" >&2; fail 6 "composing vault.yaml: $(tail -1 "$NEXT/.compose.err")"; }
+rm -f "$NEXT/view-vault.yaml" "$NEXT/.compose.err"
 # 3. checks + local index
+stage="checks and index"
 n_new=$(ls "$NEXT/memories" | wc -l | tr -d ' ')
 n_old=$( [ -d "$DST/memories" ] && ls "$DST/memories" | wc -l | tr -d ' ' || echo 0)
-[ "$n_new" -gt 0 ] || { log "FAIL empty mirror"; exit 3; }
-[ "$n_old" -eq 0 ] || [ $((n_new * 10)) -ge $((n_old * 9)) ] || { log "FAIL shrink refused: $n_old -> $n_new"; exit 5; }
-"$MEMFW" index rebuild -r "$NEXT" >/dev/null 2>"$NEXT/.rebuild.err" || { log "FAIL index rebuild: $(tail -1 "$NEXT/.rebuild.err")"; exit 4; }
+[ "$n_new" -gt 0 ] || fail 3 "empty mirror"
+[ "$n_old" -eq 0 ] || [ $((n_new * 10)) -ge $((n_old * 9)) ] || fail 5 "shrink refused: $n_old -> $n_new"
+"$MEMFW" index rebuild -r "$NEXT" >/dev/null 2>"$NEXT/.rebuild.err" || fail 4 "index rebuild: $(tail -1 "$NEXT/.rebuild.err")"
 rm -f "$NEXT/.rebuild.err"
 # 4. candidates. memory_remember (fleet-compat) stages _candidates/remember/*.md locally; memory_propose stages
 #    _candidates/proposals/*.json. Forward new ones to the authority (append-only, never overwrite), then mirror the
 #    authority's _candidates so candidates_stats matches what fleet-memory reports. Proposals go to a separate
 #    authority dir (proposals-memfw/) for manual review: no authority-side consumer for that json format yet.
+stage="candidates"
 LEDGER=$BASE/fleet-vault-forwarded.txt; touch "$LEDGER"
 fwd() {  # fwd <local subdir> <remote subdir> <glob>
   local d="$DST/_candidates/$1" f list
   [ -d "$d" ] || return 0
   list=$(cd "$d" && for f in $3; do [ -f "$f" ] && ! grep -qxF "$1/$f" "$LEDGER" && echo "$f"; done || true)
   [ -n "$list" ] || return 0
-  printf '%s\n' "$list" | remote "forwarding of $1" rsync -a --ignore-existing -e "$SSH" --files-from=- "$d/" "$RC/$2/"
+  remote "forwarding of $1" rsync -a --ignore-existing -e "$SSH" --files-from=- "$d/" "$RC/$2/" <<<"$list"
   printf '%s\n' "$list" | sed "s|^|$1/|" >> "$LEDGER"
   log "forwarded $(printf '%s\n' "$list" | wc -l | tr -d ' ') $1 -> authority $2"
 }
@@ -157,7 +166,8 @@ remote "pull of the candidates" rsync -a --delete -e "$SSH" "$RC/" "$NEXT/_candi
 #    by file, and only files the authority had (last mirror or ledger) and dropped are deleted.
 since=(); [ -f "$START" ] && since=(--since "$START")
 kept=$("$PY" -I "$PUBLISHER" publish "$DST" "$NEXT" "$STATE" ${since[@]+"${since[@]}"} --forwarded "$LEDGER") ||
-  { rc=$?; log "FAIL publish (exit $rc)"; exit "$rc"; }
+  { rc=$?; fail "$rc" "publish (exit $rc)"; }
+stage="cleanup after the publish"; unhandled=13
 rm -rf "$NEXT"
 if [ -f "$START" ]; then
   publisher "history check after publish" verify "$DST" --against "$START" ${nonzero[@]+"${nonzero[@]}"}

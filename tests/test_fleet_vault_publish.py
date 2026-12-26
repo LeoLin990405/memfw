@@ -541,6 +541,188 @@ def test_vault_that_vanished_with_an_open_journal_is_not_recreated(vault: Vault)
     assert _phase(vault) == "committed"
 
 
+# -- history evidence before the commit ----------------------------------------
+
+
+def _die_in_publish(vault: Vault, step: str) -> None:
+    """Kill a publish at ``step``, before its commit record."""
+
+    stage(vault.next, NEW)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            fvp.publish(
+                vault.root,
+                vault.next,
+                vault.state,
+                on_step=lambda current: os._exit(9) if current == step else None,
+            )
+        finally:
+            os._exit(1)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 9
+    assert _phase(vault) == "publishing"
+
+
+def _put_events(root: Path, events: dict[str, bytes]) -> None:
+    for name, data in events.items():
+        (root / name).write_bytes(data)
+
+
+def _damage_chain(vault: Vault, damage: str, five: dict[str, bytes]) -> None:
+    if damage == "short":
+        _put_events(vault.root, five)
+        return
+    _reset_chain(vault.root)
+    append_access(vault.root, {"forked": 7, "forked-longer": 9}[damage])
+
+
+def _recover(vault: Vault) -> int:
+    return int(fvp.main(["recover", str(vault.root), str(vault.state)]))
+
+
+@pytest.mark.parametrize("damage", ["short", "forked", "forked-longer"])
+@pytest.mark.parametrize("step", STEPS)
+def test_kill_before_the_commit_does_not_lose_the_history_evidence(
+    vault: Vault, step: str, damage: str
+) -> None:
+    """The journal saw 7 events; with 5, or 7 others, nothing may report success."""
+
+    content, five = vault.content(), _events(vault.root)
+    since = fvp.Checkpoint.of(vault.committed)
+    vault.committed += append_access(vault.root, 2)
+    seven = _events(vault.root)
+    _die_in_publish(vault, step)
+    _damage_chain(vault, damage, five)
+
+    for _ in range(2):  # refusing once must not use the evidence up
+        assert _recover(vault) == 10
+        assert _phase(vault) == "publishing"
+        assert vault.content() == content  # derived content is back all the same
+    with pytest.raises(fvp.ContinuityError):
+        vault.publish(since=since)
+    assert _phase(vault) == "publishing"
+
+    _put_events(vault.root, seven)
+    assert _recover(vault) == 0
+    assert _checkpoint(vault) == fvp.Checkpoint.of(vault.committed)
+    vault.publish(since=since)
+    vault.assert_usable()
+
+
+def test_recovery_keeps_the_evidence_of_an_undone_publish(vault: Vault) -> None:
+    """Control: the chain only grew. And the journal's evidence outlives the journal."""
+
+    five = _events(vault.root)
+    vault.committed += append_access(vault.root, 2)
+    seen = fvp.Checkpoint.of(vault.committed)
+    _die_in_publish(vault, "verified")
+    vault.committed += append_access(vault.root, 1)
+    assert _recover(vault) == 0
+    assert _checkpoint(vault) == seen
+    vault.assert_usable()
+
+    _put_events(vault.root, five)
+    assert _recover(vault) == 10  # no journal any more, the checkpoint speaks
+    with pytest.raises(fvp.ContinuityError, match="lost"):
+        vault.publish()
+
+
+def test_rollback_killed_anywhere_still_leaves_evidence(tmp_path: Path) -> None:
+    """Kill the recovery before each file operation, then shorten the chain."""
+
+    (tmp_path / "reference").mkdir()
+    reference = Vault(tmp_path / "reference")
+    five = _events(reference.root)
+    reference.committed += append_access(reference.root, 2)
+    _die_in_publish(reference, "verified")
+    for number in range(100):
+        base = tmp_path / str(number)
+        shutil.copytree(tmp_path / "reference", base, symlinks=True)
+        vault = Vault.__new__(Vault)
+        vault.root, vault.state = base / "fleet-vault", base / "state"
+        killed = _killed_before_call(number, lambda v=vault: fvp.recover(v.root, v.state))
+        seven = _events(vault.root)
+        _put_events(vault.root, five)
+        assert _recover(vault) == 10, f"killed before call {number}"
+        assert _recover(vault) == 10
+        _put_events(vault.root, seven)
+        assert _recover(vault) == 0
+        assert _checkpoint(vault).event_count == 7
+        if not killed:
+            break
+    else:
+        pytest.fail("the recovery never ran to completion")
+    assert number >= 8
+
+
+def test_failed_publish_records_the_history_before_it_drops_the_journal(vault: Vault) -> None:
+    def fail(step: str) -> None:
+        if step == "verified":
+            raise OSError(28, "No space left on device")
+
+    with pytest.raises(OSError, match="No space"):
+        vault.publish(on_step=fail)
+    assert _phase(vault) is None
+    assert _checkpoint(vault) == fvp.Checkpoint.of(vault.committed)
+
+
+def test_failed_publish_keeps_the_journal_if_the_history_is_gone(vault: Vault) -> None:
+    """The in-process rollback, with the chain replaced behind the lock's back."""
+
+    content, five = vault.content(), _events(vault.root)
+    vault.committed += append_access(vault.root, 2)
+    seven = _events(vault.root)
+
+    def swap(step: str) -> None:
+        if step == "saved":
+            _put_events(vault.root, five)
+
+    with pytest.raises(fvp.ContinuityError, match="lost"):
+        vault.publish(on_step=swap)
+    assert vault.content() == content
+    assert _phase(vault) == "publishing"
+    assert _recover(vault) == 10
+    _put_events(vault.root, seven)
+    assert _recover(vault) == 0
+    vault.assert_usable()
+
+
+# -- the check before a sync ---------------------------------------------------
+
+
+@pytest.mark.parametrize("damage", ["short", "forked", "forked-longer"])
+@pytest.mark.parametrize("record", ["checkpoint.json", "sync-start.json"])
+def test_start_checks_every_record_before_it_writes_a_baseline(
+    vault: Vault, record: str, damage: str
+) -> None:
+    five = _events(vault.root)
+    vault.committed += append_access(vault.root, 2)
+    seven = _events(vault.root)
+    fvp._write_json(vault.state / record, fvp.asdict(fvp.Checkpoint.of(vault.committed)))
+    records = {path.name: path.read_bytes() for path in vault.state.glob("*.json")}
+    _damage_chain(vault, damage, five)
+
+    command = ["start", str(vault.root), str(vault.state)]
+    for _ in range(2):
+        assert fvp.main(command) == 10
+        assert {path.name: path.read_bytes() for path in vault.state.glob("*.json")} == records
+    _put_events(vault.root, seven)
+    vault.committed += append_access(vault.root, 1)
+    assert fvp.main(command) == 0
+    start = fvp.Checkpoint.load(vault.state / "sync-start.json")
+    assert start == fvp.Checkpoint.of(vault.committed)
+
+
+@pytest.mark.parametrize("record", ["checkpoint.json", "sync-start.json"])
+def test_vault_that_vanished_is_not_a_first_install(vault: Vault, record: str) -> None:
+    fvp._write_json(vault.state / record, fvp.asdict(fvp.Checkpoint.of(vault.committed)))
+    shutil.rmtree(vault.root)
+    assert fvp.main(["start", str(vault.root), str(vault.state)]) == 10
+    with pytest.raises(fvp.ContinuityError, match="lost"):
+        vault.publish()
+    assert not vault.root.exists()
+
+
 # -- first install -------------------------------------------------------------
 
 
@@ -644,7 +826,10 @@ def test_events_committed_by_other_processes_during_publishes_survive(
             during += len(chain) - before.event_count
     finally:
         stop.touch()
-        acknowledged = [line for w in writers for line in w.communicate(timeout=60)[0].split()]
+        # Not communicate(): it skips what readline() above has already buffered.
+        acknowledged = [line for w in writers if w.stdout for line in w.stdout.read().split()]
+        for writer in writers:
+            writer.wait(timeout=60)
     assert all(writer.returncode == 0 for writer in writers)
     assert during > 0  # otherwise nothing raced
     chain = hashes(vault.root)

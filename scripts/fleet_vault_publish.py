@@ -11,6 +11,7 @@ the vault lock every memfw writer takes.
     verify VAULT --against FILE       exit 10 unless that chain is still a prefix
     publish VAULT STAGED STATE_DIR    replace the content, or change nothing
     recover VAULT STATE_DIR           undo a publish that was killed half-way
+    start VAULT STATE_DIR             before a sync: recover, check, record the chain
 
 A replacement of several names is not atomic. ``STATE_DIR/journal.json`` is
 written before the first rename and the old content is kept until the commit
@@ -19,6 +20,10 @@ nothing is rolled back; ``recover`` finishes the bookkeeping instead, after it
 has checked the directory and the history. Events are never rolled back. A
 reader that takes no lock can see new and old content mixed during the renames;
 see ``_replace``.
+
+The journal, ``checkpoint.json`` and ``sync-start.json`` are all evidence that
+events existed. None is removed or replaced before the chain on disk contains
+its events and, for the journal, before ``checkpoint.json`` covers them too.
 
 Exit status: 0 done, 10 history missing or unverifiable, 11 not published (the
 old content is live, or the journal is kept and ``recover`` must finish), 12
@@ -242,7 +247,8 @@ def _roll_back(vault: Path, state_dir: Path, journal: dict[str, Any]) -> None:
 
     Each name is decided from what is in the backup, never from the staging
     directory (the next sync wipes that). Whatever else is live is set aside,
-    not deleted: another process may have created it after a crash.
+    not deleted: another process may have created it after a crash. The journal
+    stays; only ``_settle`` may drop it.
     """
 
     backup = state_dir / "rollback" / journal["generation"]
@@ -256,7 +262,6 @@ def _roll_back(vault: Path, state_dir: Path, journal: dict[str, Any]) -> None:
         if saved:
             os.rename(old, live)
     _sync_directory(vault)
-    (state_dir / "journal.json").unlink()
 
 
 def _load_journal(path: Path) -> dict[str, Any]:
@@ -305,30 +310,88 @@ def _record_checkpoint(state_dir: Path, kept: Checkpoint, chain: Sequence[str]) 
     _write_json(path, asdict(kept))
 
 
+def _evidence(state_dir: Path) -> list[Checkpoint]:
+    """Every checkpoint an earlier sync left, a sync that did not finish included."""
+
+    paths = (state_dir / "checkpoint.json", state_dir / "sync-start.json")
+    return [Checkpoint.load(path) for path in paths if os.path.lexists(path)]
+
+
+def _settle(vault: Path, state_dir: Path, journal: dict[str, Any]) -> None:
+    """Drop the journal, once the chain and ``checkpoint.json`` both cover ``kept``.
+
+    Any failure keeps the journal: it may be the only record of those events.
+    """
+
+    kept, chain = Checkpoint.parse(journal["kept"]), _chain(Repository(vault))
+    for checkpoint in (kept, *_evidence(state_dir)):
+        checkpoint.require_prefix_of(chain)
+    _record_checkpoint(state_dir, kept, chain)
+    (state_dir / "journal.json").unlink()
+
+
 def _recover_locked(vault: Path, state_dir: Path) -> str:
     path = state_dir / "journal.json"
     if not path.exists():
+        if known := _evidence(state_dir):
+            chain = _chain(Repository(vault))
+            for checkpoint in known:
+                checkpoint.require_prefix_of(chain)
         return "nothing to recover"
     journal = _load_journal(path)
     if journal["phase"] == "publishing":
+        # The old content comes back even if the history check then fails.
         _roll_back(vault, state_dir, journal)
+        _settle(vault, state_dir, journal)
         return "rolled back an interrupted publish"
-    # Any failure below keeps the journal: it may be the only record of ``kept``.
     _require_published(vault, state_dir, journal)
-    kept, chain = Checkpoint.parse(journal["kept"]), _chain(Repository(vault))
-    kept.require_prefix_of(chain)
-    _record_checkpoint(state_dir, kept, chain)
-    path.unlink()
+    _settle(vault, state_dir, journal)
     return "finished recording a committed publish"
 
 
 def recover(vault: Path, state_dir: Path, *, timeout: float = 30.0) -> str:
-    if not (state_dir / "journal.json").exists():
+    """Finish or undo what a killed publish left; refuse if known events are gone."""
+
+    if not (state_dir / "journal.json").exists() and not _evidence(state_dir):
         return "nothing to recover"
     if not vault.is_dir():
         raise PublishError(f"no vault at {vault}")
     with _locked(Repository(vault), timeout):
         return _recover_locked(vault, state_dir)
+
+
+def _require_never_published(vault: Path, state_dir: Path) -> None:
+    """A vault that is not there is a first install only if nothing says otherwise."""
+
+    for checkpoint in _evidence(state_dir):
+        checkpoint.require_prefix_of([])
+    journal = state_dir / "journal.json"
+    if journal.exists():
+        raise ContinuityError(f"the vault is gone, but {journal} is still open")
+
+
+def start(
+    vault: Path, state_dir: Path, *, require_nonzero: bool = False, timeout: float = 30.0
+) -> Checkpoint | None:
+    """Before a sync pulls or sends anything: recover, check, record the chain.
+
+    One lock covers all three, and ``sync-start.json`` is written only after the
+    chain has passed every older record, so a forked chain never becomes the
+    baseline. Without a vault there is nothing to record and the result is None.
+    """
+
+    if not vault.exists():
+        _require_never_published(vault, state_dir)
+        if require_nonzero:
+            raise ContinuityError("there is no vault yet, so no history to keep")
+        return None
+    with _locked(Repository(vault), timeout):
+        _recover_locked(vault, state_dir)
+        now = Checkpoint.of(_chain(Repository(vault)))
+        if require_nonzero and not now.event_count:
+            raise ContinuityError("the vault holds no events, so the sync would prove nothing")
+        _write_json(state_dir / "sync-start.json", asdict(now))
+    return now
 
 
 def publish(
@@ -349,24 +412,21 @@ def publish(
 
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     _check_staged(vault, staged, state_dir)
-    checkpoint_path, journal_path = state_dir / "checkpoint.json", state_dir / "journal.json"
-    known = [Checkpoint.load(checkpoint_path)] if checkpoint_path.exists() else []
-    known += [since] if since is not None else []
+    journal_path = state_dir / "journal.json"
     if vault.is_symlink():
         raise PublishError("the vault root must not be a symlink")
     if not vault.exists():
-        for checkpoint in known:
-            checkpoint.require_prefix_of([])
-        if journal_path.exists():
-            raise ContinuityError(f"the vault is gone, but {journal_path} is still open")
+        _require_never_published(vault, state_dir)
+        if since is not None:
+            since.require_prefix_of([])
         _create(vault, state_dir)
 
     repository = Repository(vault)
     with _locked(repository, timeout):
-        _recover_locked(vault, state_dir)
+        _recover_locked(vault, state_dir)  # checks every record in state_dir as well
         chain = _chain(repository)
-        for checkpoint in known:
-            checkpoint.require_prefix_of(chain)
+        if since is not None:
+            since.require_prefix_of(chain)
         kept = Checkpoint.of(chain)
         identity = _identity(vault)
         generation = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
@@ -405,6 +465,7 @@ def publish(
             if _load_journal(journal_path)["phase"] == "committed":
                 raise FollowUpError(f"published, but the commit is not synced: {exc}") from exc
             _roll_back(vault, state_dir, journal)
+            _settle(vault, state_dir, journal)
             raise
         on_step("committed")
         try:
@@ -500,7 +561,7 @@ def _merge_candidates(vault: Path, staged: Path, state_dir: Path, forwarded: Pat
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("checkpoint", "verify", "publish", "recover"):
+    for name in ("checkpoint", "verify", "publish", "recover", "start"):
         command = commands.add_parser(name)
         command.add_argument("vault", type=Path)
         command.add_argument("--timeout", type=float, default=30.0, help="lock wait in seconds")
@@ -515,10 +576,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 command.add_argument("--since", type=Path)
                 command.add_argument("--forwarded", type=Path, help="candidate forwarding ledger")
             command.add_argument("state_dir", type=Path)
+            if name == "start":
+                command.add_argument("--require-nonzero", action="store_true")
     args = parser.parse_args(argv)
     try:
         if args.command == "recover":
             print(recover(args.vault, args.state_dir, timeout=args.timeout))
+        elif args.command == "start":
+            now = start(
+                args.vault,
+                args.state_dir,
+                require_nonzero=args.require_nonzero,
+                timeout=args.timeout,
+            )
+            print(f"{now.event_count} events, head {now.last_hash}" if now else "no vault yet")
         elif args.command == "publish":
             kept = publish(
                 args.vault,
