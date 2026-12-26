@@ -1759,7 +1759,7 @@ class ConversationWorker:
             if self.monotonic() - started > self.budgets.max_seconds:
                 report.stopped = "max_seconds"
                 return
-            outcome = self._run_job(job, report, first_in_run=not sessions_done)
+            outcome = self._run_job(job, report)
             if (
                 outcome == "budget"
                 or outcome in BACKEND_STOPS
@@ -1933,7 +1933,7 @@ class ConversationWorker:
             (status, error, self.now().isoformat(), job["job_id"]),
         )
 
-    def _run_job(self, job: sqlite3.Row, report: RunReport, *, first_in_run: bool = False) -> str:
+    def _run_job(self, job: sqlite3.Row, report: RunReport) -> str:
         kind = str(job["kind"])
         budget_oversized: bool | None = None
         with self.state.open() as connection:
@@ -1969,9 +1969,7 @@ class ConversationWorker:
                 residual_stop = summary_refused and budget_oversized is False
                 marker = job["error"]
                 if summary_refused:
-                    marker = (
-                        _BUDGET_RESIDUAL if residual_stop and not first_in_run else _BUDGET_YIELDED
-                    )
+                    marker = _BUDGET_YIELDED if budget_oversized is True else _BUDGET_RESIDUAL
                 connection.execute(
                     "UPDATE jobs SET status = 'pending', attempts = attempts - 1, tried_run = ?,"
                     " error = ? WHERE job_id = ?",

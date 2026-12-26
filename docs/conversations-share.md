@@ -305,19 +305,14 @@ episodes keep their vocabulary.
   worker still records that attempt as its own task error. The attempt does
   not stop the run; the next attempt stops only when it no longer fits.
   Raising the reserved cap from 1024 to 4000 makes each reservation larger,
-  so the same `max_run_tokens` has room for fewer calls. When the next attempt
-  does not fit, the run stops: `stopped: backend_budget`, recorded in the run
-  row, and the job waits for the next run without spending an attempt. Under
-  `conv-v2`, the backend identifies whether one reservation exceeds a whole-run
-  token or cost limit. If it does, and no other job has completed in this run,
-  the worker sets that job aside and goes on with other sessions. Older
-  backends without this classification keep the existing yield behavior. A
-  reservation that fits the whole backend budget but exceeds only its current
-  balance stops the run. Its job keeps its cross-run waiting priority and gets
-  a full-budget opportunity when it reaches the head of the backlog. If that
-  opportunity is also refused for remaining balance, the job yields its
-  priority. These queue markers use the existing `error` field and are cleared
-  when normal job processing finishes. HTTP 429 and 5xx (and network errors)
+  so the same `max_run_tokens` has room for fewer calls. A refusal records
+  `stopped: backend_budget` and leaves the job pending without charging an
+  attempt. It normally ends the run. Under `conv-v2`, if no job has settled
+  yet, the worker can skip a reservation larger than the entire token or cost
+  budget and try other jobs. The same fallback applies when an older backend
+  cannot classify the refusal. A confirmed shortage of remaining balance
+  always ends the run, even on a retry of the first job. `tried_run` prevents
+  another attempt at the same job in this run. HTTP 429 and 5xx (and network errors)
   are retried with exponential backoff
   (`max_retries` 3, `backoff` 1 s, at most `max_backoff` 30 s, `Retry-After`
   honoured up to that cap). When the retries are used up, or a key is rejected
@@ -381,15 +376,14 @@ episodes keep their vocabulary.
   newest plan). On the first opening of an unstarted session in a run, the
   oldest cross-run pending session goes first, ordered by its earliest pending
   job's `created_at`, then earlier `session_ts`, then `(app, session_id)`.
-  A confirmed too-large reservation counts from that refusal instead, so it
-  yields to sessions that waited meanwhile. A reservation refused only for the
-  remaining balance keeps its original waiting time until it receives a
-  full-budget opportunity. A started session refused for remaining balance,
-  and the oldest unstarted backlog session refused for remaining balance, may
-  get the first opening before other started work. A later new arrival cannot
-  jump ahead of that backlog head. Sessions
-  planned during the current run and later unstarted sessions keep newest-first
-  order. A session blocked on prerequisite jobs yields to a
+  Only a confirmed whole-budget refusal resets the wait among budget deferrals.
+  A job refused for insufficient remaining balance or without a classification
+  keeps its place. An ordinary error that leaves a job pending restarts its
+  wait at the time of failure. The worker stores budget markers in `jobs.error`
+  until the job finishes. A deferred started session or the oldest deferred
+  unstarted session at the head of the backlog can go before other started
+  work. Sessions planned during the current run and later unstarted sessions
+  keep newest-first order. A session blocked on prerequisite jobs yields to a
   runnable session. The existing started-session and budget rules still apply.
   `conv-v1` rows are kept, and switching back re-uses the `conv-v1` work already
   done.

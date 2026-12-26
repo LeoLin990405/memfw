@@ -820,6 +820,8 @@ class _Budgeted(_Tagged):
         reserved = len(blob.encode()) // 3 + 512
         if self.spent + reserved > self.max_run_tokens:
             self.refused_calls.append(len(self.calls))
+            if len(self.refused_calls) > 10:
+                pytest.fail("worker repeated backend refusals more than ten times in one run")
             exc = BackendBudgetExhausted("backend_tokens")
             exc.oversized = reserved > self.max_run_tokens
             raise exc
@@ -933,7 +935,7 @@ def test_conv_v2_budget_residual_does_not_starve_an_older_fitting_session(
     rows = _session("zz", "zz", 1, 2) + _session("z", "z", 1, 2)
 
     for minute in range(1, 9):
-        rows += _session(f"a{minute}", f"a{minute}", 1, 2)
+        rows += _session(f"a{minute:03d}", f"a{minute:03d}", 1, 2)
         backend, _report = _budget_run(tmp_path, rows, minute, 1500)
 
         if minute == 1:
@@ -942,6 +944,8 @@ def test_conv_v2_budget_residual_does_not_starve_an_older_fitting_session(
             assert _attempts(tmp_path, "z") == {0}
             assert len(backend.refused_calls) == 1
             assert backend.spent == 1085
+        if minute == 3:
+            assert _jobs(tmp_path)["session_summary:z"] == "done"
 
     # The ordinary fitting task must get a complete-budget opportunity despite arrivals.
     assert _jobs(tmp_path)["session_summary:z"] == "done"
@@ -999,6 +1003,86 @@ def test_conv_v2_residual_retry_does_not_hide_old_pending_sessions(tmp_path: Pat
             assert len(backend.refused_calls) == 1
     assert _jobs(tmp_path)["session_summary:old"] == "done"
     assert _jobs(tmp_path)["session_summary:middle"] == "done"
+
+
+def test_conv_v2_residual_refusal_keeps_the_original_waiting_order(tmp_path: Path) -> None:
+    """A residual refusal must not make an older queued task look newly delayed."""
+    rows = _session("first", "first", 1, 3) + _session("other", "other", 1, 2)
+    backend = _Budgeted(1500)
+    backend.spent = 1085
+    worker = _worker(tmp_path, backend, rows=rows, idle_minutes=0)
+    ticks = iter(range(100))
+    worker.now = lambda: NOW + timedelta(minutes=1, milliseconds=next(ticks))
+    assert worker.run().stopped == "backend_budget"
+    assert backend.refused_calls == [0]
+    assert _attempts(tmp_path, "first") == {0}
+
+    _backend, report = _budget_run(tmp_path, rows, 2, 1500, max_sessions=1)
+    assert report.sessions_summarised == 1
+    assert _jobs(tmp_path)["session_summary:first"] == "done"
+
+
+def test_conv_v1_backend_refusal_preserves_job_attempt_and_prior_try(tmp_path: Path) -> None:
+    rows = _session("legacy", "legacy", 1, 2)
+    backend = _Budgeted(0)
+    backend.prompt_version = "conv-v1"
+    report = _worker(tmp_path, backend, rows=rows, idle_minutes=0).run()
+    assert report.stopped == "backend_budget"
+    with sqlite3.connect(tmp_path / "data" / "work.sqlite") as connection:
+        status, attempts, tried_run = connection.execute(
+            "SELECT status, attempts, tried_run FROM jobs"
+            " WHERE session_id = 'legacy' AND kind = 'chunk_summary'"
+        ).fetchone()
+    assert (status, attempts, tried_run) == ("pending", 0, "")
+
+
+def test_conv_v2_worker_token_balance_refusal_preserves_job_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(worker_module, "CHUNK_CHARS", 40)
+    rows = _session("balance", "balance", 2, 2)
+    backend = _Tagged()
+    report = _worker(tmp_path, backend, rows=rows, max_tokens=1000, idle_minutes=0).run()
+    assert report.stopped == "max_tokens"
+    with sqlite3.connect(tmp_path / "data" / "work.sqlite") as connection:
+        chunks = connection.execute(
+            "SELECT status, attempts, tried_run FROM jobs"
+            " WHERE session_id = 'balance' AND kind = 'chunk_summary'"
+            " ORDER BY chunk_start"
+        ).fetchall()
+    assert chunks[0][:2] == ("done", 1)
+    assert chunks[1] == ("pending", 0, "")
+
+
+def test_conv_v2_focus_reset_after_oversize_refusal_yields_to_older_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(worker_module, "CHUNK_CHARS", 40)
+    rows = [
+        turn("codex", "s-big", 0, "user", OVERSIZED, "2026-01-05T03:00:00Z"),
+        turn("codex", "s-big", 1, "user", "small tail", "2026-01-05T03:01:00Z"),
+        turn("codex", "s-wait", 0, "user", "small waiting task", "2026-01-05T02:00:00Z"),
+    ]
+    seed = _worker(tmp_path, _Tagged(), rows=rows, max_seconds=1, idle_minutes=0)
+    ticks = iter((0.0, 2.0))
+    seed.monotonic = lambda: next(ticks, 2.0)
+    assert seed.run().stopped == "max_seconds"
+    with sqlite3.connect(tmp_path / "data" / "work.sqlite") as connection:
+        # Backdate only the first big chunk so it is chosen first. After it yields,
+        # the remaining jobs have equal creation times, so s-wait wins on session_ts.
+        connection.execute(
+            "UPDATE jobs SET created_at = ? WHERE session_id = 's-big'"
+            " AND kind = 'chunk_summary' AND chunk_start = 0",
+            ((NOW - timedelta(minutes=1)).isoformat(),),
+        )
+
+    backend = _Budgeted(2000)
+    worker = _worker(tmp_path, backend, rows=rows, idle_minutes=0, max_sessions=1)
+    assert worker.run().sessions_summarised == 1
+    assert backend.refused_calls == [0]
+    assert len(backend.calls) == 2
+    assert "small waiting task" in backend.calls[0][1]
+    assert "small tail" not in backend.calls[0][1]
 
 
 def test_new_session_floor_starts_a_fresh_session_before_the_reserve_is_spent(
