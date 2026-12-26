@@ -1570,6 +1570,86 @@ def test_an_acceptance_checkpoint_is_not_written_into_the_state_directory(site: 
     assert not site.view("mine.json").exists()
 
 
+# -- a fork that only the caller's receipts contradict --------------------------
+
+#: The process ends in the middle of a publish: its journal says ``publishing``.
+_DIES = """
+def die(paths):
+    if "/concepts" in paths:
+        os._exit(9)
+intercept(os, "replace", die)
+"""
+STATES = ["legacy", "committed", "publishing", "settled"]
+
+
+def _refused_fork(site: Site, state: str, command: str) -> dict[str, bytes]:
+    """``start`` reads chain A. Then an older state directory and chain B are put back.
+
+    What is on the disk fits B: only the receipts in the caller's memory tell of A. The
+    command must refuse B. Returns the files of A; the vault holds B.
+    """
+
+    site.append(1)
+    common, saved = site.events(), site.base / "saved"
+    if state == "legacy":
+        _as_the_version_before(site, {CHECKPOINT: site.hashes()[:5]})
+    elif state == "settled":
+        site.sync()
+    else:
+        fault, code = (fails("os.replace", CHECKPOINT), 13) if state == "committed" else (_DIES, 9)
+        assert site.code("publish", "--started", site.ok("start"), fault=fault) == code
+        assert json.loads(site.view("journal.json").read_text(encoding="utf-8"))["phase"] == state
+    shutil.copytree(site.state, saved)
+
+    site.append(2)
+    a, chain = site.events(), site.hashes()
+    options = ["--started", site.ok("start")]
+    if command == "finish":
+        options += ["--published", site.ok("publish", *options)]
+    shutil.rmtree(site.state)
+    saved.rename(site.state)
+    site.fork(common, 2)
+    assert site.hashes()[:6] == chain[:6] and site.hashes() != chain
+
+    result = site.run(command, *options)
+    assert (result.returncode, result.stdout) == (10, ""), result.stderr
+    records = site.records()
+    fork = [r["kind"] for r in records.values() if r["chain_hashes"] == site.hashes()]
+    assert fork == ["refused"]  # there to be looked at, and it binds nobody
+    receipts = [r["checkpoint"] for r in records.values() if r["kind"] == "handoff"]
+    assert json.loads(receipt(chain)) in receipts
+    assert site.code("start") == 10
+    return a
+
+
+@pytest.mark.parametrize("command", ["publish", "finish"])
+@pytest.mark.parametrize("state", STATES)
+def test_a_fork_that_the_receipt_refuses_binds_no_later_run(
+    site: Site, state: str, command: str
+) -> None:
+    """Restoring the events is all that is needed, wherever the command met the fork."""
+
+    a = _refused_fork(site, state, command)
+    site.put(a)
+    for _ in range(2):
+        site.sync()
+    assert site.count(CHECKPOINT) == 8
+    assert not site.view("journal.json").exists()
+
+
+@pytest.mark.parametrize("command", ["publish", "finish"])
+@pytest.mark.parametrize("state", STATES)
+def test_a_fork_that_the_receipt_refuses_can_still_be_accepted(
+    site: Site, state: str, command: str
+) -> None:
+    _refused_fork(site, state, command)
+    resolved = _resolve(site, site.id_of(site.hashes()))
+    assert resolved.returncode == 0, resolved.stderr
+    for _ in range(2):
+        site.sync()
+    assert site.count(CHECKPOINT) == 8
+
+
 # -- the script ----------------------------------------------------------------
 
 VIEW = {f"m{number}": f"original body {number}" for number in range(12)}
@@ -1798,3 +1878,64 @@ def test_a_sibling_sync_lock_stops_the_shell_before_remote_calls(
     assert result.returncode == 12, result.stdout + result.stderr
     assert "another fleet vault sync is running" in result.stdout
     assert not calls.exists()
+
+
+@needs_rsync
+@pytest.mark.parametrize("state", ["legacy", "committed"])
+def test_the_script_goes_on_once_the_events_are_back_after_a_refused_fork(
+    host: SyncHost, tmp_path: Path, state: str
+) -> None:
+    """While the script pulls, an older state directory and another chain are put back."""
+
+    _ok(host)
+    append_access(host.vault, 5)
+    _ok(host)
+    append_access(host.vault, 1)
+    saved = tmp_path / "saved"
+    if state == "legacy":
+        saved.mkdir()
+        shutil.copy2(host.state / CHECKPOINT, saved)
+    else:
+        broken = tmp_path / "broken.py"
+        fault = _FAULTY.format(fault=fails("os.replace", CHECKPOINT))
+        broken.write_text(
+            f"import sys\nsys.argv.insert(1, {str(PUBLISHER)!r})\n{fault}", encoding="utf-8"
+        )
+        assert host.run(CANDIDATE, FLEET_SYNC_PUBLISHER=str(broken)).returncode == 13
+        shutil.copytree(host.state, saved)
+        assert (saved / "journal.json").exists()
+
+    def events() -> dict[str, bytes]:
+        return {name: (host.vault / name).read_bytes() for name in CHAIN}
+
+    def put(files: dict[str, bytes]) -> None:
+        for name, data in files.items():
+            (host.vault / name).write_bytes(data)
+
+    common, other = events(), tmp_path / "other"
+    append_access(host.vault, 2)
+    other.mkdir()
+    for name, data in events().items():
+        (other / name).write_bytes(data)
+    put(common)
+    append_access(host.vault, 2)
+    a, chain = events(), hashes(host.vault)
+
+    stub = host.stubs / "rsync"
+    body = stub.read_text(encoding="utf-8").removeprefix("#!/bin/bash\n")
+    swap = f"rm -rf '{host.state}'; mv '{saved}' '{host.state}'; cp '{other}'/* '{host.vault}/'"
+    guard = f'case "$*" in *"/view/"*) if [ -d \'{saved}\' ]; then {swap}; fi ;; esac\n'
+    stub.write_text(f"#!/bin/bash\n{guard}{body}", encoding="utf-8")
+    result = host.run(CANDIDATE)
+    assert result.returncode == 10, result.stdout + result.stderr
+    assert not saved.exists() and hashes(host.vault) != chain
+
+    calls = tmp_path / "calls.log"
+    _log_remote_calls(host, calls)
+    assert host.run(CANDIDATE).returncode == 10
+    assert not calls.exists()
+    put(a)
+    for _ in range(2):
+        assert "kept 8 events" in _ok(host)
+        assert "/view/" in calls.read_text(encoding="utf-8")
+        calls.unlink()

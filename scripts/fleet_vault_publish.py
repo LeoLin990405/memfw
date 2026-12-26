@@ -754,12 +754,16 @@ def _state_of(path: Path) -> Path | None:
 # -- the state directory of the version before ---------------------------------
 
 
-def _prepare(state_dir: Path, chain: Sequence[str], *, command: str) -> None:
+def _prepare(
+    state_dir: Path, chain: Sequence[str], claims: Iterable[Checkpoint] = (), *, command: str
+) -> None:
     """Bring ``state_dir`` to this protocol. The marker is last, so a kill repeats it.
 
     The version before had its evidence in the views. Each becomes an observation; the
     files go to ``legacy`` once the chain is proven to contain all of them, and is on
     record itself. One that cannot be read stops this, after the others are on record.
+    ``claims`` are the caller's receipts. The chain binds every later run once it is on
+    record, so it must have passed them before that, too.
     """
 
     if _has_marker(state_dir):
@@ -767,7 +771,7 @@ def _prepare(state_dir: Path, chain: Sequence[str], *, command: str) -> None:
     if unreadable := _import_views(state_dir, chain):
         kept = _refuse(state_dir, chain, command)
         raise ContinuityError(f"{unreadable[0]}; the chain in the vault is on record as {kept}")
-    _prove(state_dir, chain, command=command)
+    _prove(state_dir, chain, claims, command=command)
     # The files may refuse to move for days. What each run reads must not wait for that.
     _observe(state_dir, "publish-observed", chain, command=command)
     _finish_import(state_dir)
@@ -1043,20 +1047,23 @@ def _require_published(vault: Path, state_dir: Path, journal: dict[str, Any]) ->
             raise PublishError(f"the journal says committed, but the old {name} left {backup}")
 
 
-def _settle(vault: Path, state_dir: Path, journal: dict[str, Any]) -> None:
+def _settle(
+    vault: Path, state_dir: Path, journal: dict[str, Any], claims: Iterable[Checkpoint] = ()
+) -> None:
     """Drop the journal, once the chain and ``checkpoint.json`` both cover ``kept``.
 
-    Any failure keeps the journal: it may be the only record of those events.
+    Any failure keeps the journal: it may be the only record of those events. ``claims``
+    are the caller's receipts, which the chain must pass before it is on record.
     """
 
     kept, chain = Checkpoint.parse(journal["kept"]), _chain(Repository(vault))
-    _prove(state_dir, chain, (kept, *_evidence(state_dir)), command="recover")
+    _prove(state_dir, chain, (kept, *_evidence(state_dir), *claims), command="recover")
     _observe(state_dir, "publish-observed", chain, command="recover")
     _record_checkpoint(state_dir, kept, chain)
     (state_dir / JOURNAL).unlink()
 
 
-def _recover_locked(vault: Path, state_dir: Path) -> str:
+def _recover_locked(vault: Path, state_dir: Path, claims: Sequence[Checkpoint] = ()) -> str:
     path, journal = state_dir / JOURNAL, None
     if _recorded(path):
         journal = _load_journal(path)
@@ -1066,15 +1073,15 @@ def _recover_locked(vault: Path, state_dir: Path) -> str:
         else:
             _require_published(vault, state_dir, journal)
     chain = _chain(Repository(vault))
-    _prepare(state_dir, chain, command="recover")
+    _prepare(state_dir, chain, claims, command="recover")
     if journal is None:
-        _prove(state_dir, chain, _evidence(state_dir), command="recover")
+        _prove(state_dir, chain, (*_evidence(state_dir), *claims), command="recover")
         return "nothing to recover"
     if journal["phase"] == "publishing":
-        _settle(vault, state_dir, journal)
+        _settle(vault, state_dir, journal, claims)
         return "rolled back an interrupted publish"
     try:
-        _settle(vault, state_dir, journal)
+        _settle(vault, state_dir, journal, claims)
     except OSError as exc:
         raise FollowUpError(f"an earlier publish is live, but not recorded: {exc}") from exc
     return "finished recording a committed publish"
@@ -1188,8 +1195,8 @@ def finish(
             if earlier is not None:
                 seen.append(earlier)
             chain = _chain(repository)
-            _prepare(state_dir, chain, command="finish")
             claims = seen if latest is None else [latest, *seen]
+            _prepare(state_dir, chain, claims, command="finish")
             checked = _prove(state_dir, chain, claims, command="finish")
             try:
                 run_id = _run_of(state_dir, started)
@@ -1260,13 +1267,14 @@ def _publish(
         _create(vault, state_dir)
 
     repository = Repository(vault)
+    claims = () if since is None else (since,)
     with _locked(repository, timeout):
         try:
-            _recover_locked(vault, state_dir)  # checks every record in state_dir as well
+            _recover_locked(vault, state_dir, claims)  # checks every record in state_dir, too
         except FollowUpError as exc:  # the earlier content is live, ``staged`` is not
             raise PublishError(f"not published: {exc}") from exc
         chain = _chain(repository)
-        checked = _prove(state_dir, chain, () if since is None else (since,), command="publish")
+        checked = _prove(state_dir, chain, claims, command="publish")
         kept, run_id = Checkpoint.of(chain), _run_of(state_dir, since)
         _observe(state_dir, "publish-observed", chain, command="publish", run_id=run_id)
         identity = _identity(vault)

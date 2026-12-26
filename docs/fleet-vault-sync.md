@@ -86,10 +86,14 @@ missing one.
 
 `start`, `publish` and `finish` record the chain they have read first, and write
 `checkpoint.json` after that. While that file cannot be written, each run still records
-what it reads. An observation moves to `archive/` only when `checkpoint.json` and a longer
-observation both cover it, and only if this very command has checked it. `archive/` grows
-by about 68 bytes per event for each sync that saw new events. If it has to be moved to
-other storage, do that by hand, while no sync is running.
+what it reads. Before that, the chain must pass every older observation, the views, the
+journal and the checkpoints the caller passed on, also while an older state directory is
+taken over or an open journal is closed. A chain that does not is recorded as `refused`.
+
+An observation moves to `archive/` only when `checkpoint.json` and a longer observation
+both cover it, and only if this very command has checked it. `archive/` grows by about
+68 bytes per event for each sync that saw new events. If it has to be moved to other
+storage, do that by hand, while no sync is running.
 
 ### Locks
 
