@@ -2,7 +2,7 @@
 # fleet-vault-sync.sh: local read-only mirror of an authority's admitted memory view, for memfw-mcp --fleet-compat.
 # The vault root is fixed: fleet_vault_publish.py replaces only the derived content in it. The local event chain
 # (events.*, .log/) and .memfw.lock never move and are never pulled.
-# State (journal, checkpoints, last two old generations): fleet-vault-sync-state/.
+# State (journal, checkpoint view, observations, archive and resolutions): fleet-vault-sync-state/.
 # vault.yaml is composed locally: view basics, conversation sharing from the conversation vault, mcp.fleet_compat,
 # mcp.notes_gateway, conversation_store.path, search.fts.cjk_short_scoring and the runtime timeouts. The view's own
 # runtime.recall adapters are dropped: they point at services local to the authority.
@@ -21,7 +21,8 @@
 #
 # Exit status: 0 done, 2 bad argument or setting, 3 empty mirror, 4 index build failed, 5 mirror shrank, 6 a local step
 # failed before anything was published (candidates may have been sent by then, see step 4), 10-13 only for what
-# fleet_vault_publish.py means by them (see there), 20 an rsync or ssh call failed (its own status is in the FAIL line),
+# fleet_vault_publish.py means by them (see there; 12 is also another run of this script),
+# 20 an rsync or ssh call failed (its own status is in the FAIL line),
 # 21 everything was done, but a candidate is held: nobody knows whether it reached the authority (see step 4). Every run
 # exits 21 until a person settles it. Every failure writes one FAIL line; only exit 0 writes the ok line.
 set -euo pipefail
@@ -55,6 +56,14 @@ CJK_SCORING=${FLEET_SYNC_CJK_SCORING:-bm25}   # search.fts.cjk_short_scoring: of
 LIST_TIMEOUT_MS=${FLEET_SYNC_LIST_TIMEOUT_MS:-60000}   # runtime.conversations.list_timeout_ms: integer 1000..120000
 [ -x "$PY" ] || fail 2 "FLEET_SYNC_VENV has no bin/python"
 [ -f "$PUBLISHER" ] || fail 2 "there is no publisher at $PUBLISHER"
+# Refuse a mixed install before state creation or any call to the authority. A sentinel keeps
+# command substitution from stripping the one required trailing newline from the response.
+protocol=$(
+  if "$PY" -I "$PUBLISHER" protocol 2; then rc=0; else rc=$?; fi
+  printf '\034'
+  exit "$rc"
+) || fail 2 "publisher protocol handshake failed"
+[ "$protocol" = $'2\n\034' ] || fail 2 "publisher protocol mismatch (expected 2)"
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 remote() {  # remote <what> <command...>: rsync has its own 10-13, so its status never becomes ours
   local what=$1 rc=0; shift
@@ -66,14 +75,48 @@ count() {  # count <variable> <directory>: 0 only if the directory is absent; no
   n=$("$PY" -I "$PUBLISHER" count "$2") && [[ $n =~ ^[0-9]+$ ]] || fail 6 "cannot count the memories in $2"
   printf -v "$1" %s "$n"
 }
-# 0. before anything is pulled or sent, under one vault lock: undo a publish that was killed, check the chain against
-#    checkpoint.json and a START left by a sync that did not finish, and only then record it as START (exit 10 = stop).
-#    sync-start.json is for the next run, should this one be killed. This run keeps START in the variable: the file could
-#    be replaced together with the chain while it is pulling
+# Serialize complete shell runs because they share NEXT and the forwarding ledger. Bash keeps
+# fd 9 open while child processes run; the kernel releases the lock when this shell exits.
+mkdir -p "$BASE"
+exec 9>>"$BASE/.fleet-vault-sync.lock"
+if "$PY" -I -c 'import fcntl
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    raise SystemExit(12)
+except OSError:
+    raise SystemExit(6)' 2>/dev/null; then
+  :
+else
+  rc=$?
+  [ "$rc" -eq 12 ] && fail 12 "another fleet vault sync is running"
+  fail 6 "cannot acquire the sync lock (exit $rc)"
+fi
+export FLEET_SYNC_PROTOCOL=2
+# Before anything is pulled or sent, start checks every saved observation against the live
+# chain and durably records this full chain. Validate stdout before remote work, then retain
+# the exact text so publish and finish receive the same START value.
 stage="state directory"
 mkdir -p "$STATE"; chmod 700 "$STATE"
 started=$("$PY" -I "$PUBLISHER" start "$DST" "$STATE" ${nonzero[@]+"${nonzero[@]}"}) ||
   { rc=$?; fail "$rc" "history check before sync (exit $rc)"; }
+if ! printf '%s' "$started" | "$PY" -I -c 'import json, os, re, sys
+try:
+    value = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(1)
+if value is None:
+    raise SystemExit(0 if not os.path.lexists(sys.argv[1]) else 1)
+if not isinstance(value, dict):
+    raise SystemExit(1)
+if type(value.get("event_count")) is not int or value["event_count"] < 0:
+    raise SystemExit(1)
+if not isinstance(value.get("last_hash"), str) or not re.fullmatch(r"[0-9a-f]{64}", value["last_hash"]):
+    raise SystemExit(1)
+if not isinstance(value.get("digest"), str) or not re.fullmatch(r"[0-9a-f]{64}", value["digest"]):
+    raise SystemExit(1)' "$DST" >/dev/null 2>&1; then
+  fail 10 "history check before sync returned an invalid checkpoint"
+fi
 stage="staging directory"
 rm -rf "$NEXT"; mkdir -p "$NEXT"; chmod 700 "$NEXT"
 # 1. pull (seed from the current mirror so rsync only moves changes)
@@ -183,14 +226,12 @@ pull_candidates
 done <<<"$held"
 # 5. publish. Local-only candidates, staged dreams and _okf_proposals stay where they are: _candidates is merged file
 #    by file, and only files the authority had (last mirror or ledger) and dropped are deleted.
-# what the publish kept stays in a variable too, for the same reason as START
+# Keep publish's original stdout checkpoint value for finish.
 published=$("$PY" -I "$PUBLISHER" publish "$DST" "$NEXT" "$STATE" --started "$started" --forwarded "$LEDGER") ||
   { rc=$?; fail "$rc" "publish (exit $rc)"; }
 stage="cleanup after the publish"; unhandled=13
 rm -rf "$NEXT"
-# the chain and checkpoint.json must both cover START and what the publish kept, which includes the events committed
-# while this run was pulling. This check records the chain it has read as checkpoint.json, drops the records which that
-# covers (sync-start.json, published.json), and gives the count for the last line
+# finish records the whole chain it reads before checkpoint materialization. Its output supplies the count for the ok line.
 kept=$("$PY" -I "$PUBLISHER" finish "$DST" "$STATE" --started "$started" --published "$published" ${nonzero[@]+"${nonzero[@]}"}) ||
   { rc=$?; fail "$rc" "history check after publish (exit $rc)"; }
 [ -z "$held" ] || fail 21 "published, $kept, but $(printf '%s\n' "$held" | wc -l | tr -d ' ') candidate(s) held, see WARN"

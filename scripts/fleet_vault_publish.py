@@ -15,9 +15,13 @@ the vault lock every memfw writer takes.
     finish VAULT STATE_DIR --started CHECKPOINT --published CHECKPOINT
                                       after a sync: check the chain against every record
                                       and against what ``start`` and ``publish`` printed,
-                                      then record it and drop the records it covers
+                                      then record it and retire the records it contains
+    resolve VAULT STATE_DIR --keep-observation ID --reason-file FILE
+                                      a person accepts the chain on disk; the records that
+                                      contradict it are void from then on, and stay
     count DIRECTORY                   number of memories in it; 0 only if it is absent
     ledger FILE ACTION ...            the candidates that were sent, see ``_read_ledger``
+    protocol N                        print ``PROTOCOL``; exit 2 if it is not N
 
 A replacement of several names is not atomic. ``STATE_DIR/journal.json`` is
 written before the first rename and the old content is kept until the commit
@@ -27,28 +31,42 @@ has checked the directory and the history. Events are never rolled back. A
 reader that takes no lock can see new and old content mixed during the renames;
 see ``_replace``.
 
-The journal, ``checkpoint.json``, ``sync-start.json`` and ``published.json`` (left
-by a ``finish`` that failed) are all evidence that events existed. None is
-removed before the chain on disk contains its events and ``checkpoint.json``
-covers them too, and none is replaced by a record of fewer events. One that cannot
-be read is never taken for one that is not there.
+Whatever a command has read of the event chain is evidence that these events
+existed. It goes into a new file in ``STATE_DIR/observations``, with every event
+hash, before the command reports success or replaces anything. Such a file is never
+changed. It moves on to ``archive`` only when a longer one is proven to start with
+the same hashes. Every command holds all of them against the chain, and one that the
+chain does not start with stops the sync: a higher count or a later time does not
+make another chain the right one. It stays that way until the chain is back or a
+person calls ``resolve``.
+
+``checkpoint.json``, ``sync-start.json`` and ``published.json`` only show this, for
+tools and for the version before, which had its evidence there. They may be lost, or
+fail to be written. What they say is still checked, and one that cannot be read is
+never taken for one that is not there.
+
+All of it happens under ``STATE_DIR/lock``, which is taken before the vault lock and
+held to the end of the command. The one exception is in ``_holding``: a command that
+cannot get the lock adds what its caller passed on as a new file.
 
 ``start`` and ``publish`` print the checkpoint they checked (``null`` without a
 vault). The caller keeps it in memory and passes it on, so that no later step has
 to trust a file that may have been replaced in between.
 
-Exit status: 0 done, 10 history missing or unverifiable, 11 not published (the
-old content is live, or the journal is kept and ``recover`` must finish), 12
-vault lock not acquired in time, 13 published but the follow-up (checkpoint,
-pruning, candidates) failed; the next sync repeats it. From ``start`` and
-``recover`` 13 is about an earlier publish that they could not finish recording.
-``ledger`` has only 0 and 6: the ledger is damaged, or was not read or written.
+Exit status: 0 done, 2 the call is wrong, 10 history missing, contradictory or
+unverifiable, 11 not published (the old content is live, or the journal is kept and
+``recover`` must finish), 12 a lock was not acquired in time, 13 published but the
+follow-up (last check, checkpoint, pruning, candidates) failed; the next sync repeats
+it. From ``start`` and ``recover`` 13 is about an earlier publish that they could not
+finish recording. ``ledger`` has only 0 and 6: the ledger is damaged, or was not read
+or written.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import getpass
 import hashlib
 import json
 import os
@@ -56,17 +74,23 @@ import re
 import shutil
 import sys
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+import uuid
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from filelock import FileLock
 
 from memfw.core.errors import MemfwError
 from memfw.core.repository import Repository
 from memfw.runtime.index import is_search_index_fresh
 from memfw.storage.transactions import bounded_lock_wait
 
+#: The sync script and this file must agree on the commands, on what they print and on the
+#: layout of the state directory. They are installed, and rolled back, together.
+PROTOCOL = 2
 GENESIS = "0" * 64
 INDEX = "index.sqlite3"
 #: Everything a publish may replace. The index is placed last.
@@ -86,6 +110,28 @@ CACHES = (
 KEEP_GENERATIONS = 2
 _GENERATION = re.compile(r"\d{8}T\d{12}Z")
 
+# The names in ``STATE_DIR``. The marker is written last, once the rest is in place.
+MARKER, LOCK, JOURNAL = "protocol", "lock", "journal.json"
+OBSERVATIONS, ARCHIVE, RESOLUTIONS, LEGACY = "observations", "archive", "resolutions", "legacy"
+CHECKPOINT, START, PUBLISHED = "checkpoint.json", "sync-start.json", "published.json"
+VIEWS = (CHECKPOINT, START, PUBLISHED)
+#: Next to ``STATE_DIR``: the script holds it for a whole run, ``resolve`` for itself.
+SYNC_LOCK = ".fleet-vault-sync.lock"
+HANDOFF, IMPORT, REFUSED = "handoff", "legacy-import", "refused"
+#: The kinds that may lack the event hashes: the command had only a checkpoint to go by.
+CLAIMS = (HANDOFF, IMPORT)
+#: Every kind of observation, and how far it was checked when it was made. A refused
+#: chain contradicted the others: it is there for ``resolve``, and it binds nobody.
+KINDS = {
+    "start": "live-chain",
+    "publish-observed": "live-chain",
+    "finish-observed": "live-chain",
+    "resolve-observed": "live-chain",
+    HANDOFF: "unverified-against-live-chain",
+    IMPORT: "unverified-against-live-chain",
+    REFUSED: "contradicts-other-observations",
+}
+
 
 class ContinuityError(Exception):
     """The committed history is missing, forked, or cannot be verified."""
@@ -101,6 +147,10 @@ class FollowUpError(Exception):
 
 class LedgerError(ValueError):
     """The forwarding ledger is damaged, or could not be read or written."""
+
+
+class UsageError(Exception):
+    """The call is wrong, and nothing was done for it."""
 
 
 @dataclass(frozen=True)
@@ -224,19 +274,37 @@ def read_chain(vault: Path, *, timeout: float = 30.0) -> list[str]:
 
 
 def _write_json(path: Path, value: Any) -> None:
-    _write_file(path, json.dumps(value, sort_keys=True).encode("utf-8"))
+    """All of ``value`` or the old file, whenever this stops."""
+
+    _place(path, json.dumps(value, sort_keys=True).encode("utf-8"), os.replace)
 
 
-def _write_file(path: Path, data: bytes) -> None:
-    """All of ``data`` or the old file, whenever this stops."""
+def _create_json(path: Path, value: Any) -> None:
+    """A new file, complete or not at all. ``link`` fails if there is one; a rename would not."""
 
-    temporary = path.with_name(f"{path.name}.tmp")
-    with temporary.open("wb") as stream:
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    _place(path, json.dumps(value, sort_keys=True).encode("utf-8"), os.link)
+
+
+def _place(
+    path: Path, data: bytes, put: Callable[[Path, Path], None], temporary: Path | None = None
+) -> None:
+    if temporary is None:  # a name that no other process has
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        put(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
     _sync_directory(path.parent)
+
+
+def _make_directory(path: Path, *, parents: bool = False) -> None:
+    if not _present(path):
+        path.mkdir(mode=0o700, parents=parents, exist_ok=True)
+        _sync_directory(path.parent)
 
 
 def _sync_directory(path: Path) -> None:
@@ -245,6 +313,629 @@ def _sync_directory(path: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+# -- the evidence --------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _lock(path: Path, timeout: float) -> Iterator[None]:
+    """``filelock`` raises a ``TimeoutError``, as the vault lock does."""
+
+    with FileLock(str(path), timeout=timeout):
+        yield
+
+
+@dataclass(frozen=True)
+class Observation:
+    """One immutable file: a chain that a command has read, or a claim about one.
+
+    ``chain`` is None if the command never saw the chain itself and only has the
+    checkpoint its caller passed on.
+    """
+
+    path: Path
+    kind: str
+    run_id: str
+    checkpoint: Checkpoint
+    chain: tuple[str, ...] | None
+
+    @property
+    def id(self) -> str:
+        return self.path.stem
+
+    @classmethod
+    def load(cls, path: Path) -> Observation:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            checkpoint, hashes = Checkpoint.parse(raw["checkpoint"]), raw["chain_hashes"]
+            if raw["protocol"] != PROTOCOL or raw["kind"] not in KINDS:
+                raise ValueError("unknown protocol or kind")
+            if not isinstance(raw["run_id"], str):
+                raise ValueError("invalid run_id")
+            if hashes is None:
+                if raw["kind"] not in CLAIMS:
+                    raise ValueError("the event hashes are missing")
+            elif not isinstance(hashes, list) or not all(isinstance(x, str) for x in hashes):
+                raise ValueError("invalid event hashes")
+            elif Checkpoint.of(hashes) != checkpoint:
+                raise ValueError("the checkpoint does not match the event hashes")
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise ContinuityError(f"unreadable observation {path.stem}: {exc!r}") from exc
+        chain = None if hashes is None else tuple(hashes)
+        return cls(path, raw["kind"], raw["run_id"], checkpoint, chain)
+
+
+def verify_prefix(observation: Observation, chain: Sequence[str]) -> None:
+    """Every hash of ``observation``, in order, leads ``chain``; or ContinuityError.
+
+    The count only makes the refusal quick. It never decides for a chain. A claim
+    has no hashes; its digest covers all of them and is recomputed from ``chain``.
+    """
+
+    count = observation.checkpoint.event_count
+    try:
+        observation.checkpoint.require_prefix_of(chain)
+        if observation.chain is not None and tuple(chain[:count]) != observation.chain:
+            raise ContinuityError(f"history forked within the first {count} events")
+    except ContinuityError as exc:
+        raise ContinuityError(f"{exc} (observation {observation.id})") from exc
+
+
+def _leads(checkpoint: Checkpoint, chain: Sequence[str] | None) -> bool:
+    if chain is None:
+        return False
+    try:
+        checkpoint.require_prefix_of(chain)
+    except ContinuityError:
+        return False
+    return True
+
+
+def _json_files(directory: Path) -> list[Path]:
+    """The complete files in ``directory``; what a kill left of others starts with a dot."""
+
+    if not _recorded(directory):
+        return []
+    try:
+        names = os.listdir(directory)
+    except OSError as exc:
+        raise ContinuityError(f"cannot list {directory}: {exc}") from exc
+    return [
+        directory / name
+        for name in sorted(names)
+        if name.endswith(".json") and not name.startswith(".")
+    ]
+
+
+def _voided(state_dir: Path) -> set[str]:
+    """The observations that a person has declared void. Exactly these, and no others."""
+
+    ids: set[str] = set()
+    for path in _json_files(state_dir / RESOLUTIONS):
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            valid = (
+                raw["protocol"] == PROTOCOL
+                and raw["resolution_id"] == path.stem
+                and isinstance(raw["kept"], str)
+                and isinstance(raw["reason_sha256"], str)
+                and isinstance(raw["voided"], list)
+                and all(isinstance(item, str) for item in raw["voided"])
+                and raw["kept"] not in raw["voided"]
+            )
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise ContinuityError(f"unreadable resolution {path.stem}: {exc!r}") from exc
+        if not valid:
+            raise ContinuityError(f"invalid resolution {path.stem}")
+        ids.update(raw["voided"])
+    return ids
+
+
+def _observations(state_dir: Path) -> list[Observation]:
+    """Everything in ``observations`` that is not void, the oldest first.
+
+    ``archive`` is not read. What is there is a proven prefix of a record that is
+    here, so without any record here somebody has taken the evidence away.
+    """
+
+    voided = _voided(state_dir)
+    paths = _json_files(state_dir / OBSERVATIONS)
+    if not paths and _json_files(state_dir / ARCHIVE):
+        raise ContinuityError(f"the records in {state_dir / OBSERVATIONS} are gone")
+    return [Observation.load(path) for path in paths if path.stem not in voided]
+
+
+def _binding(state_dir: Path) -> list[Observation]:
+    """The observations that the chain must contain."""
+
+    return [record for record in _observations(state_dir) if record.kind != REFUSED]
+
+
+def _append(
+    state_dir: Path,
+    kind: str,
+    checkpoint: Checkpoint,
+    chain: Sequence[str] | None,
+    *,
+    command: str,
+    run_id: str | None = None,
+    file: str | None = None,
+) -> str:
+    """Add one observation. No existing file is changed, so this is safe without the lock."""
+
+    now, run_id = datetime.now(UTC), run_id or uuid.uuid4().hex
+    name = f"{now.strftime('%Y%m%dT%H%M%S%fZ')}-{run_id}-{kind}-{uuid.uuid4().hex[:8]}"
+    origin = {"command": command, "verification": KINDS[kind], **({"file": file} if file else {})}
+    record = {
+        "protocol": PROTOCOL,
+        "run_id": run_id,
+        "kind": kind,
+        "observed_at": now.isoformat().replace("+00:00", "Z"),
+        "checkpoint": asdict(checkpoint),
+        "chain_hashes": None if chain is None else list(chain),
+        "origin": origin,
+    }
+    _make_directory(state_dir / OBSERVATIONS)
+    _create_json(state_dir / OBSERVATIONS / f"{name}.json", record)
+    return name
+
+
+def _observe(
+    state_dir: Path, kind: str, chain: Sequence[str], *, command: str, run_id: str | None = None
+) -> None:
+    """Put the whole chain on record before anything depends on it. The same chain once."""
+
+    if any(record.chain == tuple(chain) for record in _binding(state_dir)):
+        _sync_directory(state_dir / OBSERVATIONS)  # its writer may have been killed before this
+        return
+    try:
+        _append(state_dir, kind, Checkpoint.of(chain), chain, command=command, run_id=run_id)
+    except OSError as exc:
+        known = max((r.checkpoint.event_count for r in _binding(state_dir)), default=0)
+        _report_unsaved(Checkpoint.of(chain), exc, chain[known:])
+        raise
+
+
+def _report_unsaved(checkpoint: Checkpoint, exc: Exception, tail: Sequence[str] = ()) -> None:
+    print(
+        f"UNSAVED EVIDENCE: {checkpoint} is not on record: {exc}. Stop the sync and make a copy "
+        "of the vault and of the state directory now: if the chain falls back behind these "
+        "events, nothing in the state directory will show it."
+        + "".join(f"\n  unrecorded event hash {event_hash}" for event_hash in tail),
+        file=sys.stderr,
+    )
+
+
+def _refuse(state_dir: Path, chain: Sequence[str], command: str) -> str:
+    """Record a chain that contradicts the observations, for the person who decides.
+
+    It binds nobody: the chain that was lost is accepted as soon as it is back. A
+    fork that goes on is one fork, unless its record could be any chain's beginning.
+    """
+
+    records = _observations(state_dir)
+    binding = [record for record in records if record.kind != REFUSED]
+    for record in records:
+        if record.chain is None:
+            continue
+        same_fork = (
+            record.kind == REFUSED
+            and _leads(record.checkpoint, chain)
+            and not any(_leads(record.checkpoint, other.chain) for other in binding)
+        )
+        if record.chain == tuple(chain) or same_fork:
+            return record.id
+    return _append(state_dir, REFUSED, Checkpoint.of(chain), chain, command=command)
+
+
+def _prove(
+    state_dir: Path, chain: Sequence[str], claims: Iterable[Checkpoint] = (), *, command: str
+) -> list[Observation]:
+    """Hold every observation and ``claims`` against ``chain``; return what was checked.
+
+    One that is not a prefix stops the sync, now and in every later run. Nothing is
+    chosen, changed or removed.
+    """
+
+    records = _binding(state_dir)
+    try:
+        for claim in claims:
+            claim.require_prefix_of(chain)
+        for record in records:
+            verify_prefix(record, chain)
+    except ContinuityError as exc:
+        try:
+            kept = _refuse(state_dir, chain, command)
+        except OSError as error:
+            raise ContinuityError(
+                f"{exc}; the chain in the vault is not on record: {error}"
+            ) from exc
+        raise ContinuityError(f"{exc}; the chain in the vault is on record as {kept}") from exc
+    return records
+
+
+def _longest(records: Iterable[Observation]) -> Observation | None:
+    """Of records that all lead one chain. For any others this says nothing."""
+
+    whole = (record for record in records if record.chain is not None)
+    return max(whole, key=lambda record: record.checkpoint.event_count, default=None)
+
+
+def _retire(
+    state_dir: Path, chain: Sequence[str], checked: Sequence[Observation], *, run_id: str = ""
+) -> None:
+    """Move exactly those of ``checked`` that a longer record and checkpoint.json cover.
+
+    ``checked`` was read before checkpoint.json was written. A file that has come since
+    is not in it and stays. Nothing is deleted: the name in ``archive`` is synced first.
+    ``run_id`` is a sync that still needs its records.
+    """
+
+    cover = _longest(record for record in _binding(state_dir) if _leads(record.checkpoint, chain))
+    shown = _known(state_dir / CHECKPOINT)
+    if cover is None or shown is None or not _leads(shown, chain):
+        return
+    limit = min(cover.checkpoint.event_count, shown.event_count)
+    old = [
+        record
+        for record in checked
+        if record.id != cover.id
+        and record.run_id != run_id
+        and record.checkpoint.event_count <= limit
+        and _leads(record.checkpoint, cover.chain)
+    ]
+    if not old:
+        return
+    archive = state_dir / ARCHIVE
+    _make_directory(archive)
+    for record in old:
+        target = archive / record.path.name
+        if not _present(target):  # else a move that was killed half-way
+            os.link(record.path, target)
+        elif target.read_bytes() != record.path.read_bytes():
+            raise ContinuityError(f"{target} is not the observation of that name")
+    _sync_directory(archive)
+    for record in old:
+        os.unlink(record.path)
+    _sync_directory(state_dir / OBSERVATIONS)
+
+
+def _run_of(state_dir: Path, started: Checkpoint | None) -> str:
+    """The sync that ``started`` belongs to. It only labels the records."""
+
+    if started is not None:
+        for record in reversed(_binding(state_dir)):
+            if record.checkpoint == started:
+                return record.run_id
+    return uuid.uuid4().hex
+
+
+# -- the views -----------------------------------------------------------------
+
+
+def _known(path: Path) -> Checkpoint | None:
+    return Checkpoint.load(path) if _recorded(path) else None
+
+
+def _evidence(state_dir: Path) -> list[Checkpoint]:
+    """What the three views say. It is checked too: an older version kept its evidence there."""
+
+    known = (_known(state_dir / name) for name in VIEWS)
+    return [checkpoint for checkpoint in known if checkpoint is not None]
+
+
+def _record_checkpoint(state_dir: Path, kept: Checkpoint, chain: Sequence[str]) -> None:
+    """Show ``kept`` unless a checkpoint of more events of ``chain`` is there."""
+
+    path = state_dir / CHECKPOINT
+    if _recorded(path):
+        known = Checkpoint.load(path)
+        known.require_prefix_of(chain)
+        if known.event_count >= kept.event_count:
+            return
+    _write_json(path, asdict(kept))
+
+
+def _hand_on(path: Path, record: Checkpoint, *, refused: bool = False) -> None:
+    """Show ``record`` in ``path``, unless that has more events. Only a view: see ``_claim``.
+
+    ``refused``: what is in ``path`` belongs to a chain that contradicts the evidence, so
+    its count does not matter. The one that is not shown is printed.
+    """
+
+    dropped: Checkpoint | None = record
+    try:
+        known = _known(path)
+        if known == record:
+            return
+        if known is None or refused or known.event_count < record.event_count:
+            _write_json(path, asdict(record))
+            dropped = known
+    except (OSError, ContinuityError) as exc:
+        print(f"{path.name} was not updated: {exc}", file=sys.stderr)
+    if dropped is not None:
+        print(f"{path.name} does not hold this record, keep it: {dropped}", file=sys.stderr)
+
+
+def _claim(state_dir: Path, name: str, record: Checkpoint) -> None:
+    """The caller's ``record``, or what a view said, becomes an observation of its own."""
+
+    if not any(
+        record == known.checkpoint or _leads(record, known.chain) for known in _binding(state_dir)
+    ):
+        _append(state_dir, HANDOFF, record, None, command="handoff", file=name)
+
+
+def _save_claims(state_dir: Path, claims: Mapping[str, Checkpoint | None]) -> None:
+    """After a failure, under the state lock: what only the caller has in memory."""
+
+    for name, record in claims.items():
+        if record is None:
+            continue
+        try:
+            _claim(state_dir, name, record)
+            shown, refused = None, False
+            with contextlib.suppress(ContinuityError):  # unreadable: it stays, and stops the next
+                shown = _known(state_dir / name)
+            if shown is not None and shown != record:
+                refused = any(
+                    known.kind == REFUSED and _leads(shown, known.chain)
+                    for known in _observations(state_dir)
+                )
+                if not refused:
+                    _claim(state_dir, name, shown)  # it may be replaced now
+        except ContinuityError:
+            # The other records cannot be read. That stops the next sync, and this one is added.
+            refused = False
+            _append_or_report(state_dir, name, record)
+        except OSError as exc:
+            refused = False
+            _report_unsaved(record, exc)
+        _hand_on(state_dir / name, record, refused=refused)
+
+
+def _append_or_report(state_dir: Path, name: str, record: Checkpoint) -> None:
+    try:
+        _append(state_dir, HANDOFF, record, None, command="handoff", file=name)
+    except OSError as exc:
+        _report_unsaved(record, exc)
+
+
+@contextlib.contextmanager
+def _holding(
+    state_dir: Path, timeout: float, claims: Mapping[str, Checkpoint | None] | None = None
+) -> Iterator[None]:
+    """The state lock, for one whole command. ``claims`` are saved if the command fails.
+
+    If another command keeps the lock, this one waits for it once more to save its
+    claims. After that it adds them without the lock, as new files with names of their
+    own: they are in the memory of this process only, and its caller is about to end.
+    No view is touched then. The holder cannot remove such a file, because ``_retire``
+    moves only what the holder itself has checked.
+    """
+
+    claims = claims or {}
+    _make_directory(state_dir, parents=True)
+    path = state_dir / LOCK
+    lock = FileLock(str(path), timeout=timeout)
+    try:
+        lock.acquire()
+    except TimeoutError:
+        if any(record is not None for record in claims.values()):
+            try:
+                with _lock(path, timeout):
+                    _save_claims(state_dir, claims)
+            except TimeoutError:
+                records = {record: name for name, record in claims.items() if record is not None}
+                for record, name in records.items():
+                    _append_or_report(state_dir, name, record)
+        raise
+    try:
+        try:
+            yield
+        except Exception:
+            _save_claims(state_dir, claims)
+            raise
+    finally:
+        lock.release()
+
+
+def _state_of(path: Path) -> Path | None:
+    """The state directory that ``path`` is in, if it is in one."""
+
+    parent = path.parent.resolve()
+    for directory in (parent, *parent.parents):
+        if _present(directory / MARKER) and _present(directory / OBSERVATIONS):
+            return directory
+    return None
+
+
+# -- the state directory of the version before ---------------------------------
+
+
+def _prepare(state_dir: Path, chain: Sequence[str], *, command: str) -> None:
+    """Bring ``state_dir`` to this protocol. The marker is last, so a kill repeats it.
+
+    The version before had its evidence in the views. Each becomes an observation; the
+    files go to ``legacy`` once the chain is proven to contain all of them. One that
+    cannot be read stops this, after the others are on record.
+    """
+
+    if _has_marker(state_dir):
+        return
+    if unreadable := _import_views(state_dir, chain):
+        kept = _refuse(state_dir, chain, command)
+        raise ContinuityError(f"{unreadable[0]}; the chain in the vault is on record as {kept}")
+    _prove(state_dir, chain, command=command)
+    _finish_import(state_dir)
+
+
+def _has_marker(state_dir: Path) -> bool:
+    marker = state_dir / MARKER
+    if not _recorded(marker):
+        return False
+    try:
+        version = json.loads(marker.read_text(encoding="utf-8"))["protocol"]
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise ContinuityError(f"unreadable {marker}: {exc!r}") from exc
+    if version != PROTOCOL:
+        raise ContinuityError(f"{marker} says protocol {version!r}, this is {PROTOCOL}")
+    if not _recorded(state_dir / OBSERVATIONS):
+        raise ContinuityError(f"{state_dir / OBSERVATIONS} is gone")
+    return True
+
+
+def _import_views(state_dir: Path, chain: Sequence[str]) -> list[ContinuityError]:
+    """Put what the old files say on record, once each. Returns what could not be read."""
+
+    batch, errors = uuid.uuid4().hex, []
+    known = {
+        (
+            json.loads(record.path.read_text(encoding="utf-8"))["origin"].get("file"),
+            record.checkpoint,
+        )
+        for record in _observations(state_dir)
+        if record.kind == IMPORT
+    }
+    for name in (*VIEWS, JOURNAL):
+        path = state_dir / name
+        try:
+            if not _recorded(path):
+                continue
+            if name == JOURNAL:
+                record = Checkpoint.parse(_load_journal(path)["kept"])
+            else:
+                record = Checkpoint.load(path)
+        except ContinuityError as exc:
+            errors.append(exc)
+            continue
+        if (name, record) not in known:
+            events = chain[: record.event_count] if _leads(record, chain) else None
+            _append(state_dir, IMPORT, record, events, command="migration", run_id=batch, file=name)
+    return errors
+
+
+def _set_aside(state_dir: Path, name: str) -> None:
+    """Move a file to ``legacy``. An earlier one of that name stays."""
+
+    target = state_dir / LEGACY / name
+    if _present(target):
+        target = target.with_name(f"{name}-{uuid.uuid4().hex}")
+    os.rename(state_dir / name, target)
+    _sync_directory(state_dir / LEGACY)
+    _sync_directory(state_dir)
+
+
+def _finish_import(state_dir: Path) -> None:
+    for name in (OBSERVATIONS, ARCHIVE, RESOLUTIONS, LEGACY):
+        _make_directory(state_dir / name)
+    old = [name for name in VIEWS if _recorded(state_dir / name)]
+    for name in old:
+        _set_aside(state_dir, name)
+    imported = [record.checkpoint for record in _binding(state_dir) if record.kind == IMPORT]
+    if imported and not _recorded(state_dir / CHECKPOINT):
+        longest = max(imported, key=lambda checkpoint: checkpoint.event_count)
+        _write_json(state_dir / CHECKPOINT, asdict(longest))
+    _create_json(state_dir / MARKER, {"protocol": PROTOCOL})
+
+
+# -- a person decides ----------------------------------------------------------
+
+
+def resolve(
+    vault: Path, state_dir: Path, keep: str, reason_file: Path, *, timeout: float = 30.0
+) -> tuple[Checkpoint, list[str]]:
+    """Accept the chain in ``vault``, which must contain the observation ``keep``.
+
+    The observations that contradict the chain are listed in a new file in
+    ``resolutions`` and are void from then on. They stay where they are, and any that
+    is not listed still stops the sync. Without a conflict nothing is written.
+    """
+
+    try:
+        reason = reason_file.read_bytes()
+    except OSError as exc:
+        raise UsageError(f"cannot read the reason: {exc}") from exc
+    if not reason.strip():
+        raise UsageError(f"there is no reason in {reason_file}")
+    if not vault.is_dir() or vault.is_symlink():
+        raise ContinuityError(f"no usable vault at {vault}")
+    if not state_dir.is_dir():
+        raise UsageError(f"there is no state directory at {state_dir}")
+    repository = Repository(vault)
+    with (
+        _lock(state_dir.parent / SYNC_LOCK, timeout),
+        _holding(state_dir, timeout),
+        _locked(repository, timeout),
+    ):
+        chain = _chain(repository)
+        migrated = _has_marker(state_dir)
+        if not migrated:
+            _import_views(state_dir, chain)
+        records = {record.id: record for record in _observations(state_dir)}
+        if keep not in records:
+            raise UsageError(f"there is no observation {keep!r} to keep")
+        verify_prefix(records[keep], chain)
+        if chain and not records[keep].checkpoint.event_count:
+            raise ContinuityError("an observation without events does not confirm any chain")
+        voided = [
+            record.id
+            for record in records.values()
+            if record.kind != REFUSED and not _leads(record.checkpoint, chain)
+        ]
+        aside = [name for name in (*VIEWS, JOURNAL) if not _agrees(state_dir / name, chain)]
+        now = Checkpoint.of(chain)
+        if not voided and not aside:
+            return now, []
+        if JOURNAL in aside:
+            # Only its history is void. The content must be whole before the journal goes.
+            journal = _load_journal(state_dir / JOURNAL)
+            if journal["phase"] == "publishing":
+                _roll_back(vault, state_dir, journal)
+            else:
+                _require_published(vault, state_dir, journal)
+        known = _voided(state_dir)
+        for path in _json_files(state_dir / ARCHIVE):  # they bind nobody, but the list is whole
+            if path.stem not in known and not _leads(Observation.load(path).checkpoint, chain):
+                voided.append(path.stem)
+        _observe(state_dir, "resolve-observed", chain, command="resolve")
+        for name in (RESOLUTIONS, LEGACY):
+            _make_directory(state_dir / name)
+        resolution = uuid.uuid4().hex
+        _create_json(
+            state_dir / RESOLUTIONS / f"{resolution}.json",
+            {
+                "protocol": PROTOCOL,
+                "resolution_id": resolution,
+                "kept": keep,
+                "accepted": asdict(now),
+                "voided": sorted(voided),
+                "set_aside": aside,
+                "reason_sha256": hashlib.sha256(reason).hexdigest(),
+                "resolved_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                "operator": getpass.getuser(),
+            },
+        )
+        for name in aside:
+            _set_aside(state_dir, name)
+        if not migrated:
+            _finish_import(state_dir)
+        _write_json(state_dir / CHECKPOINT, asdict(now))
+    return now, sorted(voided)
+
+
+def _agrees(path: Path, chain: Sequence[str]) -> bool:
+    """Whether a view or the journal is absent, or tells of events that ``chain`` has."""
+
+    try:
+        if not _recorded(path):
+            return True
+        if path.name == JOURNAL:
+            return _leads(Checkpoint.parse(_load_journal(path)["kept"]), chain)
+        return _leads(Checkpoint.load(path), chain)
+    except ContinuityError:
+        return False
 
 
 # -- publish and roll back -----------------------------------------------------
@@ -350,65 +1041,6 @@ def _require_published(vault: Path, state_dir: Path, journal: dict[str, Any]) ->
             raise PublishError(f"the journal says committed, but the old {name} left {backup}")
 
 
-def _record_checkpoint(state_dir: Path, kept: Checkpoint, chain: Sequence[str]) -> None:
-    """Store ``kept`` unless a checkpoint of more events of ``chain`` is there."""
-
-    path = state_dir / "checkpoint.json"
-    if _recorded(path):
-        known = Checkpoint.load(path)
-        known.require_prefix_of(chain)
-        if known.event_count > kept.event_count:
-            return
-    _write_json(path, asdict(kept))
-
-
-def _known(path: Path) -> Checkpoint | None:
-    return Checkpoint.load(path) if _recorded(path) else None
-
-
-def _hand_on(path: Path, record: Checkpoint) -> None:
-    """Leave ``record`` to the next sync, unless ``path`` holds one of more events.
-
-    Without the chain nobody can tell whether the longer record contains the other,
-    so the one that is not kept is printed. A record that cannot be read stays where
-    it is: it stops the next sync by itself.
-    """
-
-    dropped: Checkpoint | None = record
-    try:
-        known = _known(path)
-        if known == record:
-            return
-        if known is None or known.event_count < record.event_count:
-            _write_json(path, asdict(record))
-            dropped = known
-    except (OSError, ContinuityError) as exc:
-        print(f"{path.name} was not updated: {exc}", file=sys.stderr)
-    if dropped is not None:
-        print(f"{path.name} does not hold this record, keep it: {dropped}", file=sys.stderr)
-
-
-@contextlib.contextmanager
-def _handing_on(state_dir: Path, records: dict[str, Checkpoint | None]) -> Iterator[None]:
-    """If the step fails, save what the caller has in memory: it dies with this sync."""
-
-    try:
-        yield
-    except Exception:
-        for name, record in records.items():
-            if record is not None:
-                _hand_on(state_dir / name, record)
-        raise
-
-
-def _evidence(state_dir: Path) -> list[Checkpoint]:
-    """Every checkpoint an earlier sync left, a sync that did not finish included."""
-
-    names = ("checkpoint.json", "sync-start.json", "published.json")
-    known = (_known(state_dir / name) for name in names)
-    return [checkpoint for checkpoint in known if checkpoint is not None]
-
-
 def _settle(vault: Path, state_dir: Path, journal: dict[str, Any]) -> None:
     """Drop the journal, once the chain and ``checkpoint.json`` both cover ``kept``.
 
@@ -416,27 +1048,28 @@ def _settle(vault: Path, state_dir: Path, journal: dict[str, Any]) -> None:
     """
 
     kept, chain = Checkpoint.parse(journal["kept"]), _chain(Repository(vault))
-    for checkpoint in (kept, *_evidence(state_dir)):
-        checkpoint.require_prefix_of(chain)
+    _prove(state_dir, chain, (kept, *_evidence(state_dir)), command="recover")
     _record_checkpoint(state_dir, kept, chain)
-    (state_dir / "journal.json").unlink()
+    (state_dir / JOURNAL).unlink()
 
 
 def _recover_locked(vault: Path, state_dir: Path) -> str:
-    path = state_dir / "journal.json"
-    if not _recorded(path):
-        if known := _evidence(state_dir):
-            chain = _chain(Repository(vault))
-            for checkpoint in known:
-                checkpoint.require_prefix_of(chain)
+    path, journal = state_dir / JOURNAL, None
+    if _recorded(path):
+        journal = _load_journal(path)
+        if journal["phase"] == "publishing":
+            # The old content comes back even if the history check then fails.
+            _roll_back(vault, state_dir, journal)
+        else:
+            _require_published(vault, state_dir, journal)
+    chain = _chain(Repository(vault))
+    _prepare(state_dir, chain, command="recover")
+    if journal is None:
+        _prove(state_dir, chain, _evidence(state_dir), command="recover")
         return "nothing to recover"
-    journal = _load_journal(path)
     if journal["phase"] == "publishing":
-        # The old content comes back even if the history check then fails.
-        _roll_back(vault, state_dir, journal)
         _settle(vault, state_dir, journal)
         return "rolled back an interrupted publish"
-    _require_published(vault, state_dir, journal)
     try:
         _settle(vault, state_dir, journal)
     except OSError as exc:
@@ -447,22 +1080,31 @@ def _recover_locked(vault: Path, state_dir: Path) -> str:
 def recover(vault: Path, state_dir: Path, *, timeout: float = 30.0) -> str:
     """Finish or undo what a killed publish left; refuse if known events are gone."""
 
-    if not _recorded(state_dir / "journal.json") and not _evidence(state_dir):
-        return "nothing to recover"
-    if not vault.is_dir():
-        raise PublishError(f"no vault at {vault}")
-    with _locked(Repository(vault), timeout):
-        return _recover_locked(vault, state_dir)
+    with _holding(state_dir, timeout):
+        if not _recorded(vault):
+            _require_never_published(vault, state_dir)
+            return "nothing to recover"
+        if not vault.is_dir():
+            raise PublishError(f"no vault at {vault}")
+        with _locked(Repository(vault), timeout):
+            return _recover_locked(vault, state_dir)
 
 
 def _require_never_published(vault: Path, state_dir: Path) -> None:
     """A vault that is not there is a first install only if nothing says otherwise."""
 
-    for checkpoint in _evidence(state_dir):
-        checkpoint.require_prefix_of([])
-    journal = state_dir / "journal.json"
+    journal = state_dir / JOURNAL
     if _recorded(journal):
         raise ContinuityError(f"the vault is gone, but {journal} is still open")
+    if not _has_marker(state_dir):
+        if unreadable := _import_views(state_dir, []):
+            raise unreadable[0]
+    for checkpoint in _evidence(state_dir):
+        checkpoint.require_prefix_of([])
+    for record in _binding(state_dir):
+        verify_prefix(record, [])
+    if not _has_marker(state_dir):
+        _finish_import(state_dir)
 
 
 def start(
@@ -470,27 +1112,37 @@ def start(
 ) -> Checkpoint | None:
     """Before a sync pulls or sends anything: recover, check, record the chain.
 
-    One lock covers all three, and ``sync-start.json`` is written only after the
-    chain has passed every older record, so a forked chain never becomes the
-    baseline. Without a vault there is nothing to record and the result is None.
+    One lock covers all three, and the chain becomes an observation only after it has
+    passed every older one, so a forked chain never becomes the baseline. Without a
+    vault there is nothing to record and the result is None.
     """
 
-    if not _recorded(vault):
-        _require_never_published(vault, state_dir)
-        if require_nonzero:
-            raise ContinuityError("there is no vault yet, so no history to keep")
-        return None
-    if not vault.is_dir():  # taking the lock would create what a dangling link points to
-        raise ContinuityError(f"{vault} is not a readable directory")
-    if vault.is_symlink():  # ``publish`` would refuse it, but only after the remote calls
-        raise PublishError("the vault root must not be a symlink")
-    with _locked(Repository(vault), timeout):
-        _recover_locked(vault, state_dir)
-        now = Checkpoint.of(_chain(Repository(vault)))
-        if require_nonzero and not now.event_count:
-            raise ContinuityError("the vault holds no events, so the sync would prove nothing")
-        _write_json(state_dir / "sync-start.json", asdict(now))
-    return now
+    with _holding(state_dir, timeout):
+        if not _recorded(vault):
+            _require_never_published(vault, state_dir)
+            if require_nonzero:
+                raise ContinuityError("there is no vault yet, so no history to keep")
+            return None
+        if not vault.is_dir():  # taking the lock would create what a dangling link points to
+            raise ContinuityError(f"{vault} is not a readable directory")
+        if vault.is_symlink():  # ``publish`` would refuse it, but only after the remote calls
+            raise PublishError("the vault root must not be a symlink")
+        with _locked(Repository(vault), timeout):
+            _recover_locked(vault, state_dir)
+            chain = _chain(Repository(vault))
+            checked = _prove(state_dir, chain, command="start")
+            now = Checkpoint.of(chain)
+            if require_nonzero and not now.event_count:
+                raise ContinuityError("the vault holds no events, so the sync would prove nothing")
+            if (earlier := _longest(checked)) is not None:  # a run that failed did not get to it
+                try:
+                    _record_checkpoint(state_dir, earlier.checkpoint, chain)
+                    _retire(state_dir, chain, checked)
+                except OSError as exc:
+                    raise FollowUpError(f"an earlier sync is not recorded: {exc}") from exc
+            _observe(state_dir, "start", chain, command="start")
+            _write_json(state_dir / START, asdict(now))
+        return now
 
 
 def finish(
@@ -509,44 +1161,56 @@ def finish(
     checked here. ``checkpoint.json`` must cover every other record even if the
     chain is whole: it was written by the publish, so a weaker one was put back.
 
-    The chain may have grown since the publish. All of it has been read here, so
-    all of it becomes ``checkpoint.json``; otherwise nothing would miss the new
-    events later. Only then are the other records dropped, under the same lock.
-    Each record is read once: the one that was checked is the one that counts.
+    The chain may have grown since the publish. All of it has been read here, so all
+    of it goes on record first; checkpoint.json, which may fail, only shows it. Then
+    the observations are read again for one that has come in between, and only those
+    that were checked are retired. Each view is read once: what was checked counts.
     """
 
-    if not vault.is_dir():
-        raise ContinuityError(f"no vault at {vault}")
-    repository = Repository(vault)
     checkpoint_path, start_path, published_path = (
-        state_dir / name for name in ("checkpoint.json", "sync-start.json", "published.json")
+        state_dir / name for name in (CHECKPOINT, START, PUBLISHED)
     )
-    with _locked(repository, timeout):
-        latest = _known(checkpoint_path)
-        if latest is None:
-            raise ContinuityError("there is no checkpoint.json, so nothing shows what was kept")
-        seen = [published, *(x for x in (started, _known(start_path)) if x is not None)]
-        if require_nonzero and not all(checkpoint.event_count for checkpoint in (latest, *seen)):
-            raise ContinuityError("a record of this sync holds no events, so it proves nothing")
-        earlier = _known(published_path)  # of a sync that failed; it may well hold no events
-        if earlier is not None:
-            seen.append(earlier)
-        chain = _chain(repository)
-        for checkpoint in (latest, *seen):
-            checkpoint.require_prefix_of(chain)
-        # All are prefixes of one chain, so the one with the most events covers the others.
-        needed = max(checkpoint.event_count for checkpoint in seen)
-        if latest.event_count < needed:
-            raise ContinuityError(
-                f"checkpoint.json fell back: {needed} events -> {latest.event_count}"
-            )
-        now = Checkpoint.of(chain)
-        try:
-            _write_json(checkpoint_path, asdict(now))
-            start_path.unlink(missing_ok=True)
-            published_path.unlink(missing_ok=True)
-        except OSError as exc:
-            raise FollowUpError(f"published, but the last check is not recorded: {exc}") from exc
+    with _holding(state_dir, timeout, {PUBLISHED: published, START: started}):
+        if not vault.is_dir() or vault.is_symlink():
+            raise ContinuityError(f"no usable vault at {vault}")
+        repository = Repository(vault)
+        with _locked(repository, timeout):
+            latest = _known(checkpoint_path)
+            seen = [published, *(x for x in (started, _known(start_path)) if x is not None)]
+            nonzero = all(checkpoint.event_count for checkpoint in seen)
+            earlier = _known(published_path)  # of a sync that failed; it may well hold no events
+            if earlier is not None:
+                seen.append(earlier)
+            chain = _chain(repository)
+            _prepare(state_dir, chain, command="finish")
+            claims = seen if latest is None else [latest, *seen]
+            checked = _prove(state_dir, chain, claims, command="finish")
+            try:
+                run_id = _run_of(state_dir, started)
+                _observe(state_dir, "finish-observed", chain, command="finish", run_id=run_id)
+            except OSError as exc:
+                raise FollowUpError(f"published, but the last check is not saved: {exc}") from exc
+            if latest is None:
+                raise ContinuityError("there is no checkpoint.json, so nothing shows what was kept")
+            if require_nonzero and not (nonzero and latest.event_count):
+                raise ContinuityError("a record of this sync holds no events, so it proves nothing")
+            # All are prefixes of one chain, so the one with the most events covers the others.
+            needed = max(checkpoint.event_count for checkpoint in seen)
+            if latest.event_count < needed:
+                raise ContinuityError(
+                    f"checkpoint.json fell back: {needed} events -> {latest.event_count}"
+                )
+            now = Checkpoint.of(chain)
+            try:
+                _write_json(checkpoint_path, asdict(now))
+                _prove(state_dir, chain, command="finish")
+                _retire(state_dir, chain, checked)
+                start_path.unlink(missing_ok=True)
+                published_path.unlink(missing_ok=True)
+            except OSError as exc:
+                raise FollowUpError(
+                    f"published, but the last check is not recorded: {exc}"
+                ) from exc
     return now
 
 
@@ -566,9 +1230,21 @@ def publish(
     tests stop at each point where a crash would leave a different state.
     """
 
-    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _holding(state_dir, timeout, {START: since}):
+        return _publish(vault, staged, state_dir, since, forwarded, timeout, on_step)
+
+
+def _publish(
+    vault: Path,
+    staged: Path,
+    state_dir: Path,
+    since: Checkpoint | None,
+    forwarded: Path | None,
+    timeout: float,
+    on_step: Callable[[str], None],
+) -> Checkpoint:
     _check_staged(vault, staged, state_dir)
-    journal_path = state_dir / "journal.json"
+    journal_path = state_dir / JOURNAL
     if vault.is_symlink():
         raise PublishError("the vault root must not be a symlink")
     if not _recorded(vault):
@@ -584,9 +1260,9 @@ def publish(
         except FollowUpError as exc:  # the earlier content is live, ``staged`` is not
             raise PublishError(f"not published: {exc}") from exc
         chain = _chain(repository)
-        if since is not None:
-            since.require_prefix_of(chain)
-        kept = Checkpoint.of(chain)
+        checked = _prove(state_dir, chain, () if since is None else (since,), command="publish")
+        kept, run_id = Checkpoint.of(chain), _run_of(state_dir, since)
+        _observe(state_dir, "publish-observed", chain, command="publish", run_id=run_id)
         identity = _identity(vault)
         generation = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         backup = state_dir / "rollback" / generation
@@ -629,6 +1305,7 @@ def publish(
         on_step("committed")
         try:
             _settle(vault, state_dir, journal)
+            _retire(state_dir, chain, checked, run_id=run_id)
             _prune(state_dir / "rollback")
         except OSError as exc:
             raise FollowUpError(f"published, but not recorded: {exc}") from exc
@@ -715,7 +1392,10 @@ def _write_ledger(path: Path, entries: dict[str, bool]) -> None:
         raise LedgerError("a candidate has a line break in its name")
     text = "".join(f"{_PENDING if wait else ''}{entry}\n" for entry, wait in entries.items())
     try:
-        _write_file(path, text.encode("utf-8", "surrogateescape"))
+        # One script writes this at a time, so the temporary name can be a fixed one.
+        temporary = path.with_name(f"{path.name}.tmp")
+        temporary.unlink(missing_ok=True)
+        _place(path, text.encode("utf-8", "surrogateescape"), os.replace, temporary)
     except OSError as exc:
         raise LedgerError(f"cannot write {path}: {exc}") from exc
 
@@ -819,6 +1499,23 @@ def _merge_candidates(vault: Path, staged: Path, state_dir: Path, forwarded: Pat
     _write_json(manifest, sorted(current))
 
 
+# -- a checkpoint outside of the sync -------------------------------------------
+
+
+def save_checkpoint(vault: Path, out: Path, *, timeout: float = 30.0) -> Checkpoint:
+    """An anchor of one's own, only ever replaced by a longer one of the same chain."""
+
+    if (state_dir := _state_of(out)) is not None:
+        raise PublishError(f"{state_dir} belongs to the sync; keep {out.name} somewhere else")
+    chain = read_chain(vault, timeout=timeout)
+    if _recorded(out):
+        Checkpoint.load(out).require_prefix_of(chain)
+    kept = Checkpoint.of(chain)
+    out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _write_json(out, asdict(kept))
+    return kept
+
+
 # -- command line --------------------------------------------------------------
 
 
@@ -849,9 +1546,45 @@ def _argument(option: str, text: str) -> Checkpoint | None:
         raise ContinuityError(f"unusable {option}: {exc!r}") from exc
 
 
+def _receipts(args: argparse.Namespace) -> tuple[Checkpoint | None, Checkpoint | None]:
+    """``--started`` and ``--published``. One that is unusable must not cost the other one."""
+
+    claims: dict[str, Checkpoint | None] = {}
+    problem: ContinuityError | None = None
+    for name, option in ((START, "started"), (PUBLISHED, "published")):
+        if not hasattr(args, option):
+            continue
+        try:
+            claims[name] = _argument(f"--{option}", getattr(args, option))
+            if name == PUBLISHED and claims[name] is None:
+                raise ContinuityError("unusable --published: a publish always keeps a chain")
+        except ContinuityError as exc:
+            problem = problem or exc
+    if problem is not None:
+        with _holding(args.state_dir, args.timeout, claims):
+            raise problem
+    return claims[START], claims.get(PUBLISHED)
+
+
+def _require_protocol(args: argparse.Namespace) -> None:
+    """Refuse a script of another version at its first command, before it sends anything."""
+
+    if args.command == "protocol":
+        if args.expected != PROTOCOL:
+            raise UsageError(f"this is protocol {PROTOCOL}, not {args.expected}")
+    elif args.command in ("start", "recover", "publish", "finish"):
+        # The script has its settings in the environment; since protocol 2 this is one more.
+        said = os.environ.get("FLEET_SYNC_PROTOCOL")
+        if said != str(PROTOCOL) and (said or os.environ.get("FLEET_SYNC_VIEW_SRC")):
+            raise UsageError(
+                f"the sync script does not use protocol {PROTOCOL}; install both files"
+            )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("protocol").add_argument("expected", type=int)
     for name in ("checkpoint", "verify", "publish", "recover", "start", "finish"):
         command = commands.add_parser(name)
         command.add_argument("vault", type=Path)
@@ -872,6 +1605,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             if name == "finish":
                 command.add_argument("--started", required=True, help="the output of start")
                 command.add_argument("--published", required=True, help="the output of publish")
+    resolve_parser = commands.add_parser("resolve")
+    resolve_parser.add_argument("vault", type=Path)
+    resolve_parser.add_argument("state_dir", type=Path)
+    resolve_parser.add_argument("--keep-observation", required=True)
+    resolve_parser.add_argument("--reason-file", type=Path, required=True)
+    resolve_parser.add_argument("--timeout", type=float, default=30.0)
     commands.add_parser("count").add_argument("directory", type=Path)
     ledger = commands.add_parser("ledger")
     ledger.add_argument("ledger", type=Path)
@@ -887,7 +1626,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     record.add_argument("pulled", type=Path)
     args = parser.parse_args(argv)
     try:
-        if args.command == "recover":
+        _require_protocol(args)
+        if args.command == "protocol":
+            print(PROTOCOL)
+        elif args.command == "resolve":
+            kept, voided = resolve(
+                args.vault,
+                args.state_dir,
+                args.keep_observation,
+                args.reason_file,
+                timeout=args.timeout,
+            )
+            print(f"accepted {kept.event_count} events, void: {', '.join(voided) or 'nothing'}")
+        elif args.command == "recover":
             print(recover(args.vault, args.state_dir, timeout=args.timeout))
         elif args.command == "start":
             now = start(
@@ -898,53 +1649,47 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             print(json.dumps(asdict(now) if now else None, sort_keys=True))  # for ``--started``
         elif args.command == "finish":
-            started = _argument("--started", args.started)
-            published = _argument("--published", args.published)
-            if published is None:
-                raise ContinuityError("unusable --published: a publish always keeps a chain")
-            with _handing_on(
-                args.state_dir, {"published.json": published, "sync-start.json": started}
-            ):
-                kept = finish(
-                    args.vault,
-                    args.state_dir,
-                    published,
-                    started,
-                    require_nonzero=args.require_nonzero,
-                    timeout=args.timeout,
-                )
+            started, published = _receipts(args)
+            assert published is not None
+            kept = finish(
+                args.vault,
+                args.state_dir,
+                published,
+                started,
+                require_nonzero=args.require_nonzero,
+                timeout=args.timeout,
+            )
             print(f"kept {kept.event_count} events, head {kept.last_hash}")
         elif args.command == "count":
             print(count_memories(args.directory))
         elif args.command == "ledger":
             _ledger_command(args)
         elif args.command == "publish":
-            started = _argument("--started", args.started)
-            with _handing_on(args.state_dir, {"sync-start.json": started}):
-                kept = publish(
-                    args.vault,
-                    args.staged,
-                    args.state_dir,
-                    since=started,
-                    forwarded=args.forwarded,
-                    timeout=args.timeout,
-                )
+            started, _ = _receipts(args)
+            kept = publish(
+                args.vault,
+                args.staged,
+                args.state_dir,
+                since=started,
+                forwarded=args.forwarded,
+                timeout=args.timeout,
+            )
             print(json.dumps(asdict(kept), sort_keys=True))  # for ``finish --published``
         elif args.command == "checkpoint":
-            chain = read_chain(args.vault, timeout=args.timeout)
-            if _recorded(args.out):  # an anchor is only ever replaced by a longer one
-                Checkpoint.load(args.out).require_prefix_of(chain)
-            kept = Checkpoint.of(chain)
-            args.out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            _write_json(args.out, asdict(kept))
+            kept = save_checkpoint(args.vault, args.out, timeout=args.timeout)
             print(f"{kept.event_count} events, head {kept.last_hash}")
         else:
-            before = Checkpoint.load(args.against)
+            state_dir = _state_of(args.against)
+            with _holding(state_dir, args.timeout) if state_dir else contextlib.nullcontext():
+                before = Checkpoint.load(args.against)
             if args.require_nonzero and not before.event_count:
                 raise ContinuityError("the checkpoint holds no events, so it proves nothing")
             chain = read_chain(args.vault, timeout=args.timeout)
             before.require_prefix_of(chain)
             print(f"kept {before.event_count} events, {len(chain) - before.event_count} new")
+    except UsageError as exc:
+        print(f"USAGE: {exc}", file=sys.stderr)
+        return 2
     except LedgerError as exc:
         print(f"LEDGER: {exc}", file=sys.stderr)
         return 6

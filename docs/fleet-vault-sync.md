@@ -1,7 +1,11 @@
 # Fleet vault sync
 
 `scripts/fleet-vault-sync.sh` keeps a local, read-only mirror of an authority's
-admitted memories for `memfw-mcp --fleet-compat`. The vault root is fixed:
+admitted memories for `memfw-mcp --fleet-compat`. Install or roll back the shell
+script and `fleet_vault_publish.py` as a pair, see
+[Upgrade and rollback](#upgrade-and-rollback).
+
+The vault root is fixed:
 `scripts/fleet_vault_publish.py` replaces only the derived content (`memories/`,
 `concepts/`, `vault.yaml`, the search index). The local event chain (`events.*`,
 `.log/`) stays where it is and is never pulled. Keep both files in one directory,
@@ -27,55 +31,140 @@ definition), not in this repository.
 | Code | Meaning | What to do |
 |---|---|---|
 | 0 | done | |
-| 2 | bad argument, or a setting is missing or points nowhere | fix the call |
+| 2 | bad argument, a setting is missing or points nowhere, or publisher protocol handshake failed | fix the call or install the matching pair |
 | 3, 5 | the mirror is empty, or below 90 % of the current memories | check the authority |
 | 4 | the index build failed | see the `FAIL` line |
 | 6 | a local step failed before anything was published: a view without `vault.yaml`, a rejected setting, a full disk, memories that cannot be counted, a forwarding ledger that is damaged or cannot be written | the `FAIL` line names the step, stderr has the original error; fix that and run again. The live vault still has the old content, but **candidates may already have reached the authority**, see [Forwarded candidates](#forwarded-candidates) |
-| 10 | history missing, forked, or not verifiable | stop and investigate, see below |
+| 10 | history missing, forked, or not verifiable | stop, see [Exit 10](#exit-10-what-to-do) |
 | 11 | not published | the next run recovers; look at the `FAIL` line if it repeats |
-| 12 | the vault lock was not acquired in time | the next run repeats it |
+| 12 | another sync is running, or a lock was not acquired in time | let it finish, then run again |
 | 13 | published, but the follow-up failed; with `history check before sync` in the `FAIL` line, that is an earlier publish and this run pulled nothing | the next run repeats it; look at the `FAIL` line if it repeats |
 | 20 | an `rsync` or `ssh` call failed; the line names the call and its own status | check the connection |
-| 21 | everything was done and the new content is live, but a candidate is held: nobody knows whether it reached the authority. Every run exits 21 until it is settled, and there is no `ok` line | settle the candidates in the `WARN` lines, see [Forwarded candidates](#forwarded-candidates) |
+| 21 | the sync completed and the new content is live, but a candidate is held: nobody knows whether it reached the authority. A later run also exits 21 only if the rest of that run succeeds | settle the candidates in the `WARN` lines, see [Forwarded candidates](#forwarded-candidates) |
 
-`rsync` has its own 10 to 13. They are always reported as 20, so 10 to 13 keep
+`rsync` and `ssh` errors are always reported as 20, so 10 to 13 keep
 the meaning above, and 20 is used for nothing but a remote call. Any other status
 means that the publisher itself did not start or was killed; the `FAIL` line has
 the status and stderr the reason. The next run recovers.
 
-The history is checked before anything is pulled or sent: under one vault lock
-the chain must contain what `journal.json`, `checkpoint.json` and a left-over
-`sync-start.json` or `published.json` recorded. Only then does it become the
-baseline of this run. The publish checks it again, before and after its commit, and
-returns the checkpoint it kept, which also covers events committed while the run was
-pulling. The run holds the baseline and that checkpoint in memory and passes them on;
-it does not read them back from a file that could have been replaced.
+Collect both stdout and stderr on failure. The script writes its one `FAIL` line to
+stdout; the publisher writes `UNSAVED EVIDENCE` and observation IDs to stderr.
 
-At the end the chain must contain both, and what the three files say, and
-`checkpoint.json` must cover all the others. Then the whole chain, with the events
-that arrived after the publish, becomes the new `checkpoint.json`, and
-`sync-start.json` and `published.json` are removed. So events that this check has
-read cannot disappear unnoticed later. Events that arrive after it are first seen by
-the next run; if they are lost before that, nothing here can tell.
+The publisher's own commands:
 
-If a check fails, the run exits 10 and saves what it has in memory as
-`sync-start.json` and `published.json`, so that the next run checks against it as
-well. A record already there is replaced only by one of more events, and the one
-that is not kept is printed to stderr. If the `FAIL` line of an exit 10 says
-`history check after publish`, the new content is already live, but the history or
-its records are not what the publish saw. The event count in the `ok` line comes
-from this last check.
+| Command | 10 | 11 | 12 | 13 |
+|---|---|---|---|---|
+| `start` | history missing, forked or unreadable | this run's observation or `sync-start.json` could not be written | a lock was not acquired in time | an earlier run could not be brought up to date in `checkpoint.json` or `archive/` |
+| `recover` | history missing, forked or unreadable | the interrupted publish could not be undone | a lock was not acquired in time | an earlier publish is live, but not recorded |
+| `publish` | history missing, forked or unreadable | not published | a lock was not acquired in time | published, but `checkpoint.json`, `archive/` or the candidates are behind |
+| `finish` | history missing, forked or unreadable | - | a lock was not acquired in time | the observation, `checkpoint.json` or `archive/` could not be written |
+| `resolve` | the chain does not contain the chosen observation | the decision or `checkpoint.json` could not be written; run it again | a lock was not acquired in time, or a sync is running | - |
 
-A record that exists but cannot be read (an I/O or permission error, a dangling
-link) also ends in exit 10. It is not treated as missing and not overwritten.
+All of them exit 2 if the call is wrong.
 
-After exit 10, do not delete `checkpoint.json`, `sync-start.json`,
-`published.json` or `journal.json` in `fleet-vault-sync-state/` to make the sync
-run again. They are the evidence that events existed; without them any valid chain
-is accepted, an empty one included. Copy the vault and the state directory first,
-then find out what replaced the chain. Once the right chain is back, the next run continues by
-itself. An interrupted publish has its old content restored even then; only the
-journal stays.
+## History evidence
+
+Whatever a command has read of the event chain goes on record before the command
+reports success or replaces anything. `fleet-vault-sync-state/` holds:
+
+| Name | Content |
+|---|---|
+| `observations/` | one file per chain that was read: every event hash in order, with count, head, digest, time, command and run ID. A file is never changed |
+| `archive/` | observations that a longer one is proven to start with. Kept, not read by a sync, and never deleted by the publisher |
+| `resolutions/` | decisions of a person, see below. A file is never changed |
+| `legacy/` | files of the version before, and views that a person's decision has set aside |
+| `checkpoint.json`, `sync-start.json`, `published.json` | views for tools and for older versions. They may be lost or fail to be written without any loss of evidence |
+| `journal.json`, `rollback/` | the open publish and the last two old generations |
+| `protocol`, `lock` | the version of this layout, and the state lock |
+
+Every command holds every file in `observations/` against the chain in the vault, hash
+by hash. If the chain is shorter than one of them, or differs from it anywhere, the
+command exits 10, and so does every later run. **Count and time decide nothing**: a
+chain of the same length, or a longer one, with other events is a fork. The views are
+checked as well. A file that cannot be read, or a dangling link, is never taken for a
+missing one.
+
+`finish` records the chain it has read first, and writes `checkpoint.json` after that. An
+observation moves to `archive/` only when `checkpoint.json` and a longer observation
+both cover it, and only if this very command has checked it. `archive/` grows by about
+68 bytes per event for each sync that saw new events. If it has to be moved to other
+storage, do that by hand, while no sync is running.
+
+### Locks
+
+The order is `.fleet-vault-sync.lock` next to the state directory (held by the script for
+its whole run, and by `resolve`), then `fleet-vault-sync-state/lock`, then the vault's
+`.memfw.lock`. A second script run exits 12 at once. The system releases the locks of a
+process that is killed.
+
+If `publish` or `finish` fails, it saves the checkpoints its caller passed on as `handoff`
+observations, under the state lock. If another command holds that lock, it waits for the
+lock once more. If that fails too, it adds them **without the lock**, each as a new file
+with a random name. This is the only write without the lock. It replaces nothing, and
+the holder cannot remove it, because it archives only files that it has checked itself.
+A handoff has `chain_hashes: null`: that process did not see the chain. Its digest covers
+all the hashes, so it is checked as strictly as the others.
+
+### Exit 10: what to do
+
+If the `FAIL` line says `history check after publish`, the new content is already live,
+but the history is not what the publish saw. In every other case the old content is live.
+
+1. Stop the scheduled job. Copy the vault and the state directory.
+2. The `HISTORY` line names the observation that does not fit, and the ID under which
+   the chain now in the vault is on record. An ID is a file name without `.json`. A
+   chain that was refused has the kind `refused`; it is there to be looked at, and it
+   does not block anything.
+3. If the old events can be restored, restore **all** event files (`events.*` and
+   `.log/`) from one backup. The next run continues. Nothing else is needed.
+4. If the chain in the vault is the one to keep, write the reason to a file and accept it:
+
+   ```bash
+   STATE=~/.local/share/memfw/fleet-vault-sync-state
+   "$FLEET_SYNC_VENV/bin/python" -I <installed directory>/fleet_vault_publish.py \
+     resolve ~/.local/share/memfw/fleet-vault "$STATE" \
+     --keep-observation <ID> --reason-file reason.txt
+   ```
+
+`<ID>` is an observation in `observations/` that the chain in the vault contains,
+normally the one from step 2. `resolve` exits 10 if the chain does not contain it, and 2
+for an unknown ID or an empty reason. It writes a file to `resolutions/` with the kept ID,
+**every ID that is void from now on**, the SHA-256 of the reason (not its text; keep the
+file), the time and the user. The void observations stay where they are. Views and a
+journal that contradict the chain move to `legacy/`; an interrupted publish is undone
+first. An observation that is not listed still blocks, and so does one that arrives
+later. There is no option to force anything or to clear the state.
+
+An observation, resolution or `protocol` file that cannot be read cannot be resolved.
+Restore it from a copy. Never edit or delete anything in the state directory to make a
+sync go on.
+
+### What this does not cover
+
+- the vault and the whole state directory falling back together, for example by restoring
+  one backup of both. Only a checkpoint kept elsewhere shows that, see
+  [Acceptance](#acceptance-of-a-deployment);
+- a power loss before an observation was synced to the disk, and events that were gone
+  before any command had read them;
+- somebody who edits or deletes observations;
+- an observation that cannot be written, for example on a full disk. The command then
+  fails, and stderr has `UNSAVED EVIDENCE` with the count, head and digest, and the
+  event hashes if the command has read them. Stop the sync and copy both directories at
+  once: **no later run can notice if these events go missing.** If the output is lost
+  as well, only the exit status is left.
+
+### Upgrade and rollback
+
+Install the script and the publisher together, and roll them back together. The script
+asks for `protocol 2` before it creates or sends anything, and exits 2 if the publisher
+answers anything else. The publisher refuses an older script at its first command,
+which comes before the first remote call.
+
+The first run takes over the three files of the version before and the open journal as
+`legacy-import` observations, and moves the three files to `legacy/` once the chain is
+proven to contain all of them. If they contradict each other or the chain, the run exits
+10, the files stay in place, and the steps above apply. Before a rollback, copy the state
+directory: the version before does not know the observations and checks only the views.
 
 ## Forwarded candidates
 
