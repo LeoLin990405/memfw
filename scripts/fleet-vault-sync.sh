@@ -153,7 +153,12 @@ LEDGER=$BASE/fleet-vault-forwarded.txt; touch "$LEDGER"
 fwd() {  # fwd <local subdir> <remote subdir> <glob>
   local d="$DST/_candidates/$1" f list
   [ -d "$d" ] || return 0
-  list=$(cd "$d" && for f in $3; do [ -f "$f" ] && ! grep -qxF "$1/$f" "$LEDGER" && echo "$f"; done || true)
+  list=$(cd "$d" || exit; for f in $3; do
+    [ -f "$f" ] || continue
+    rc=0; grep -qxF "$1/$f" "$LEDGER" || rc=$?   # 1 = not in the ledger, more = the ledger was not searched
+    [ "$rc" -le 1 ] || exit "$rc"
+    [ "$rc" -eq 0 ] || echo "$f"
+  done) || fail 6 "cannot look up $1 in the forwarding ledger"
   [ -n "$list" ] || return 0
   remote "forwarding of $1" rsync -a --ignore-existing -e "$SSH" --files-from=- "$d/" "$RC/$2/" <<<"$list"
   printf '%s\n' "$list" | sed "s|^|$1/|" >> "$LEDGER"
@@ -167,15 +172,22 @@ fi
 mkdir -p "$NEXT/_candidates"
 remote "pull of the candidates" rsync -a --delete -e "$SSH" "$RC/" "$NEXT/_candidates/"
 # files that came FROM the authority are never forwarded back (else an approved/rejected candidate could reappear)
-(cd "$NEXT/_candidates" && find remember -type f 2>/dev/null) | grep -vxF -f "$LEDGER" >> "$LEDGER" || true
+# and one that cannot be recorded must not reach the mirror, where the next run would take it for a local one
+if [ -d "$NEXT/_candidates/remember" ]; then
+  pulled=$(cd "$NEXT/_candidates" && find remember -type f)
+  rc=0; unrecorded=$(printf '%s\n' "$pulled" | grep -vxF -f "$LEDGER") || rc=$?   # 1 = all are recorded
+  [ "$rc" -le 1 ] || fail 6 "cannot compare the pulled candidates with the forwarding ledger (exit $rc)"
+  [ -z "$unrecorded" ] || printf '%s\n' "$unrecorded" >> "$LEDGER"
+fi
 # 5. publish. Local-only candidates, staged dreams and _okf_proposals stay where they are: _candidates is merged file
 #    by file, and only files the authority had (last mirror or ledger) and dropped are deleted.
 since=(); [ -f "$START" ] && since=(--since "$START")
-kept=$("$PY" -I "$PUBLISHER" publish "$DST" "$NEXT" "$STATE" ${since[@]+"${since[@]}"} --forwarded "$LEDGER") ||
-  { rc=$?; fail "$rc" "publish (exit $rc)"; }
+publisher "publish" publish "$DST" "$NEXT" "$STATE" ${since[@]+"${since[@]}"} --forwarded "$LEDGER"
 stage="cleanup after the publish"; unhandled=13
 rm -rf "$NEXT"
 # against checkpoint.json as well as START: only the former knows the events committed while this run was pulling
-publisher "history check after publish" finish "$DST" "$STATE" ${nonzero[@]+"${nonzero[@]}"}
+# the success line gives the count of this check, not the one the publish saw
+kept=$("$PY" -I "$PUBLISHER" finish "$DST" "$STATE" ${nonzero[@]+"${nonzero[@]}"}) ||
+  { rc=$?; fail "$rc" "history check after publish (exit $rc)"; }
 rm -f "$START"   # used up: checkpoint.json now covers at least these events
-log "ok memories=$n_new (was $n_old) concepts=$n_concepts; $kept"
+log "ok memories=$n_new (was $n_old) concepts=$n_concepts; published; $kept"

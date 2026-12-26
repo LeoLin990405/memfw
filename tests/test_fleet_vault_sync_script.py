@@ -537,6 +537,48 @@ def test_events_lost_after_the_commit_fail_the_same_run(
     assert _count(host.state / "checkpoint.json") == 7
 
 
+_WEAKENS_THE_CHECKPOINT = """
+root, state = Path(sys.argv[2]), Path(sys.argv[-1])
+if sys.argv[1] == "publish":
+    names = ("events.jsonl", "events.state.json")
+    five = {{name: (root / name).read_bytes() for name in names}}
+    append_access(root, 2)
+    status = publisher.main()
+    assert status == 0
+    for name, data in five.items():
+        (root / name).write_bytes(data)
+    sys.exit(status)
+if sys.argv[1] == "finish":
+    (state / "checkpoint.json").write_bytes((state / "sync-start.json").read_bytes())
+sys.exit(publisher.main())
+"""
+
+
+def test_success_line_reports_the_count_that_was_checked_last(
+    host: SyncHost, tmp_path: Path
+) -> None:
+    """The publish saw 7 events, the last check only 5: "kept 7 events" would be false."""
+
+    _ok(host, CANDIDATE)
+    append_access(host.vault, 5)
+    result = host.run(CANDIDATE, **_publisher(tmp_path / "weak.py", _WEAKENS_THE_CHECKPOINT))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(hashes(host.vault)) == 5
+    assert "; published; kept 5 events, head " in result.stdout
+    assert "kept 7" not in result.stdout
+
+
+def test_linked_vault_root_stops_before_any_remote_call(host: SyncHost, tmp_path: Path) -> None:
+    _ok(host, CANDIDATE)
+    host.vault.rename(tmp_path / "moved-away")
+    host.vault.symlink_to(tmp_path / "moved-away")
+    calls = tmp_path / "calls.log"
+    _record_remote_calls(host, calls)
+    result = host.run(CANDIDATE)
+    assert result.returncode == 11, result.stdout + result.stderr
+    assert not calls.exists(), calls.read_text()
+
+
 def test_vanished_vault_stops_before_any_remote_call(host: SyncHost, tmp_path: Path) -> None:
     _ok(host, CANDIDATE)
     append_access(host.vault, 3)
@@ -559,6 +601,51 @@ def _stub_failing(host: SyncHost, tool: str, match: str) -> None:
         f'#!/bin/bash\ncase "$*" in *"{match}"*) echo "{tool}: boom" >&2; exit 1 ;; esac\n'
         f'exec {real} "$@"\n',
     )
+
+
+@pytest.mark.parametrize("match", ["-vxF", "-qxF"], ids=["record", "lookup"])
+def test_ledger_that_cannot_be_searched_stops_the_sync(
+    host: SyncHost, tmp_path: Path, match: str
+) -> None:
+    """Unrecorded, an authority candidate would be forwarded back once it was consumed."""
+
+    _ok(host, CANDIDATE)
+    committed = append_access(host.vault, 2)
+    remember = host.authority / "_candidates" / "remember"
+    (remember / "second.md").write_text("second\n")
+    host.publish_view({**VIEW, "m50": "never published"})
+    ledger = host.data / "fleet-vault-forwarded.txt"
+    recorded = ledger.read_bytes()
+    calls = tmp_path / "calls.log"
+    _record_remote_calls(host, calls)
+    host._script(
+        host.stubs / "grep",
+        f'#!/bin/bash\ncase "$1" in {match}) echo "grep: boom" >&2; exit 2 ;; esac\n'
+        'exec /usr/bin/grep "$@"\n',
+    )
+    result = host.run(CANDIDATE)
+    assert result.returncode == 6, result.stdout + result.stderr
+    failures = [line for line in result.stdout.splitlines() if " FAIL " in line]
+    assert len(failures) == 1 and "ledger" in failures[0], result.stdout
+    assert ledger.read_bytes() == recorded
+    assert "--files-from" not in calls.read_text()
+    assert not (host.vault / "_candidates" / "remember" / "second.md").exists()
+    assert not (host.vault / "memories" / "m50.md").exists()
+
+    (host.stubs / "grep").unlink()
+    _ok(host, CANDIDATE)
+    assert "remember/second.md" in ledger.read_text().splitlines()
+    (remember / "second.md").unlink()  # consumed
+    _ok(host, CANDIDATE)
+    assert not (remember / "second.md").exists()
+    assert hashes(host.vault) == committed
+
+
+def test_authority_without_candidates_is_not_a_ledger_failure(host: SyncHost) -> None:
+    shutil.rmtree(host.authority / "_candidates" / "remember")
+    _ok(host, CANDIDATE)
+    (host.authority / "_candidates" / "remember").mkdir()
+    _ok(host, CANDIDATE)
 
 
 @pytest.mark.parametrize(

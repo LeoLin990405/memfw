@@ -509,6 +509,46 @@ def test_recover_checks_the_history_before_it_drops_a_commit_record(vault: Vault
         assert _phase(vault) == "committed"
 
 
+@pytest.mark.parametrize("step", ["checkpoint", "journal"])
+@pytest.mark.parametrize(("command", "code"), [("start", 13), ("recover", 13), ("publish", 11)])
+def test_disk_full_while_a_committed_publish_is_recorded_is_a_follow_up_failure(
+    vault: Vault, monkeypatch: pytest.MonkeyPatch, command: str, code: int, step: str
+) -> None:
+    """The earlier content is live. Only ``publish`` has new content that is not."""
+
+    _stop_after_commit(vault)
+    stage(vault.next, OLD)
+    content, journal = vault.content(), vault.state / "journal.json"
+    arguments = [command, str(vault.root), str(vault.state)]
+    if command == "publish":
+        arguments.insert(2, str(vault.next))
+    write, unlink = fvp._write_json, Path.unlink
+
+    def full(path: Path) -> None:
+        if path == (journal if step == "journal" else vault.state / "checkpoint.json"):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(path))
+
+    def failing_write(path: Path, value: Any) -> None:
+        full(path)
+        write(path, value)
+
+    def failing_unlink(path: Path, missing_ok: bool = False) -> None:
+        full(path)
+        unlink(path, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fvp, "_write_json", failing_write)
+        patch.setattr(Path, "unlink", failing_unlink)
+        for _ in range(2):
+            assert fvp.main(arguments) == code
+            assert _phase(vault) == "committed"
+            assert vault.content() == content
+    assert _recover(vault) == 0
+    assert _checkpoint(vault) == fvp.Checkpoint.of(vault.committed)
+    assert vault.content() == content
+    vault.assert_usable()
+
+
 def test_recover_does_not_weaken_a_newer_checkpoint(vault: Vault, tmp_path: Path) -> None:
     _stop_after_commit(vault)
     vault.committed += append_access(vault.root, 2)
@@ -819,6 +859,16 @@ def test_vault_root_that_is_a_dangling_link_is_refused_and_not_filled_in(
     assert not (tmp_path / "not-there").exists()
 
 
+def test_start_refuses_a_linked_vault_root_as_the_publish_does(
+    vault: Vault, tmp_path: Path
+) -> None:
+    vault.root.rename(tmp_path / "moved-away")
+    vault.root.symlink_to(tmp_path / "moved-away")
+    records = _records(vault)
+    assert fvp.main(["start", str(vault.root), str(vault.state)]) == 11
+    assert _records(vault) == records
+
+
 @pytest.mark.parametrize("fault", ["EIO", "dangling"])
 def test_checkpoint_command_does_not_replace_an_anchor_it_cannot_read(
     vault: Vault, tmp_path: Path, fault: str
@@ -877,6 +927,70 @@ def test_finish_needs_the_checkpoint_of_the_publish(vault: Vault) -> None:
     assert fvp.main(command) == 0
     assert fvp.main([*command, "--require-nonzero"]) == 10  # it holds no events
     (vault.state / "checkpoint.json").unlink()
+    assert fvp.main(command) == 10
+
+
+@contextlib.contextmanager
+def _after_first_load(path: Path, change: Callable[[], None]) -> Iterator[None]:
+    """Run ``change`` once, right after ``path`` has been read as a checkpoint."""
+
+    load, pending = fvp.Checkpoint.load, [change]
+
+    def racing(target: Path) -> Any:
+        loaded = load(target)
+        if target == path and pending:
+            pending.pop()()
+        return loaded
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(fvp.Checkpoint, "load", racing)
+        yield
+    assert not pending  # otherwise nothing raced
+
+
+@pytest.mark.parametrize("race", ["none", "removed", "weakened"])
+def test_finish_checks_the_checkpoint_it_reports(
+    vault: Vault, capsys: pytest.CaptureFixture[str], race: str
+) -> None:
+    """5 -> 7 -> 5: a second read of the record must not decide what is checked."""
+
+    command = ["finish", str(vault.root), str(vault.state), "--require-nonzero"]
+    five = _events(vault.root)
+    assert fvp.main(["start", str(vault.root), str(vault.state)]) == 0
+    vault.committed += append_access(vault.root, 2)
+    vault.publish()
+    _put_events(vault.root, five)
+    start, latest = vault.state / "sync-start.json", vault.state / "checkpoint.json"
+    assert fvp.Checkpoint.load(start).event_count == 5
+    assert _checkpoint(vault).event_count == 7
+    capsys.readouterr()
+
+    changes: dict[str, Callable[[], Any]] = {
+        "removed": latest.unlink,
+        "weakened": lambda: shutil.copy2(start, latest),
+    }
+    racing = _after_first_load(latest, changes[race]) if race in changes else None
+    with racing or contextlib.nullcontext():
+        code = fvp.main(command)
+    output = capsys.readouterr()
+    assert (code, output.out) == (10, "")
+    assert "history lost: 7 events -> 5" in output.err
+
+
+def test_finish_does_not_pass_require_nonzero_without_any_record(vault: Vault) -> None:
+    """``all([])`` is true, so records that vanish must not count as nonzero ones."""
+
+    command = ["finish", str(vault.root), str(vault.state), "--require-nonzero"]
+    latest, start = vault.state / "checkpoint.json", vault.state / "sync-start.json"
+    assert fvp.main(["start", str(vault.root), str(vault.state)]) == 0
+    assert _checkpoint(vault).event_count == 0
+
+    def vanish() -> None:
+        latest.unlink()
+        start.unlink()
+
+    with _after_first_load(latest, vanish):
+        assert fvp.main(command) == 10
     assert fvp.main(command) == 10
 
 
@@ -1009,6 +1123,34 @@ while not Path(sys.argv[2]).exists():
 """
 
 
+@contextlib.contextmanager
+def _killed_after(seconds: float, processes: list[subprocess.Popen[str]]) -> Iterator[None]:
+    """Bound blocking reads from ``processes``: a kill closes the pipes, so they end."""
+
+    def kill() -> None:
+        for process in processes:
+            process.kill()
+
+    watchdog = threading.Timer(seconds, kill)
+    watchdog.start()
+    try:
+        yield
+    finally:
+        watchdog.cancel()
+
+
+def test_a_stuck_writer_cannot_block_the_reader() -> None:
+    code = "import time; print('ready', flush=True); time.sleep(20)"
+    with subprocess.Popen(
+        [sys.executable, "-c", code], stdout=subprocess.PIPE, text=True
+    ) as process:
+        assert process.stdout is not None
+        assert process.stdout.readline() == "ready\n"
+        with _killed_after(0.2, [process]):
+            assert process.stdout.read() == ""
+            assert process.wait(timeout=10) < 0  # by the signal, not by finishing
+
+
 def test_events_committed_by_other_processes_during_publishes_survive(
     vault: Vault, tmp_path: Path
 ) -> None:
@@ -1031,9 +1173,10 @@ def test_events_committed_by_other_processes_during_publishes_survive(
     ]
     during = 0
     try:
-        for writer in writers:
-            assert writer.stdout is not None
-            assert writer.stdout.readline() == "ready\n"
+        with _killed_after(60, writers):
+            for writer in writers:
+                assert writer.stdout is not None
+                assert writer.stdout.readline() == "ready\n"
         for number in range(6):
             before = fvp.Checkpoint.of(fvp.read_chain(vault.root))
             vault.publish(NEW if number % 2 else OLD, since=before)
@@ -1043,9 +1186,10 @@ def test_events_committed_by_other_processes_during_publishes_survive(
     finally:
         stop.touch()
         # Not communicate(): it skips what readline() above has already buffered.
-        acknowledged = [line for w in writers if w.stdout for line in w.stdout.read().split()]
-        for writer in writers:
-            writer.wait(timeout=60)
+        with _killed_after(60, writers):
+            acknowledged = [line for w in writers if w.stdout for line in w.stdout.read().split()]
+            for writer in writers:
+                writer.wait(timeout=90)
     assert all(writer.returncode == 0 for writer in writers)
     assert during > 0  # otherwise nothing raced
     chain = hashes(vault.root)

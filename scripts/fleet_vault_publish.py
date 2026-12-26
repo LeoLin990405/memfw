@@ -31,7 +31,8 @@ that cannot be read is never taken for one that is not there.
 Exit status: 0 done, 10 history missing or unverifiable, 11 not published (the
 old content is live, or the journal is kept and ``recover`` must finish), 12
 vault lock not acquired in time, 13 published but the follow-up (checkpoint,
-pruning, candidates) failed; the next sync repeats it.
+pruning, candidates) failed; the next sync repeats it. From ``start`` and
+``recover`` 13 is about an earlier publish that they could not finish recording.
 """
 
 from __future__ import annotations
@@ -341,11 +342,15 @@ def _record_checkpoint(state_dir: Path, kept: Checkpoint, chain: Sequence[str]) 
     _write_json(path, asdict(kept))
 
 
+def _known(path: Path) -> Checkpoint | None:
+    return Checkpoint.load(path) if _recorded(path) else None
+
+
 def _evidence(state_dir: Path) -> list[Checkpoint]:
     """Every checkpoint an earlier sync left, a sync that did not finish included."""
 
-    paths = (state_dir / "checkpoint.json", state_dir / "sync-start.json")
-    return [Checkpoint.load(path) for path in paths if _recorded(path)]
+    known = (_known(state_dir / name) for name in ("checkpoint.json", "sync-start.json"))
+    return [checkpoint for checkpoint in known if checkpoint is not None]
 
 
 def _settle(vault: Path, state_dir: Path, journal: dict[str, Any]) -> None:
@@ -376,7 +381,10 @@ def _recover_locked(vault: Path, state_dir: Path) -> str:
         _settle(vault, state_dir, journal)
         return "rolled back an interrupted publish"
     _require_published(vault, state_dir, journal)
-    _settle(vault, state_dir, journal)
+    try:
+        _settle(vault, state_dir, journal)
+    except OSError as exc:
+        raise FollowUpError(f"an earlier publish is live, but not recorded: {exc}") from exc
     return "finished recording a committed publish"
 
 
@@ -418,6 +426,8 @@ def start(
         return None
     if not vault.is_dir():  # taking the lock would create what a dangling link points to
         raise ContinuityError(f"{vault} is not a readable directory")
+    if vault.is_symlink():  # ``publish`` would refuse it, but only after the remote calls
+        raise PublishError("the vault root must not be a symlink")
     with _locked(Repository(vault), timeout):
         _recover_locked(vault, state_dir)
         now = Checkpoint.of(_chain(Repository(vault)))
@@ -434,11 +444,15 @@ def finish(
 
     ``sync-start.json`` alone is too weak, because it does not know the events
     committed while the sync was pulling; ``checkpoint.json`` does. That one must
-    be there, since the publish has just written it.
+    be there, since the publish has just written it. Each record is read once:
+    the one returned is the one that was checked, whatever happens to the file.
     """
 
-    latest = Checkpoint.load(state_dir / "checkpoint.json")
-    known = _evidence(state_dir)
+    latest = _known(state_dir / "checkpoint.json")
+    if latest is None:
+        raise ContinuityError("there is no checkpoint.json, so nothing shows what was kept")
+    baseline = _known(state_dir / "sync-start.json")
+    known = [latest] if baseline is None else [latest, baseline]
     if require_nonzero and not all(checkpoint.event_count for checkpoint in known):
         raise ContinuityError("a record of this sync holds no events, so it proves nothing")
     chain = read_chain(vault, timeout=timeout)
@@ -476,7 +490,10 @@ def publish(
 
     repository = Repository(vault)
     with _locked(repository, timeout):
-        _recover_locked(vault, state_dir)  # checks every record in state_dir as well
+        try:
+            _recover_locked(vault, state_dir)  # checks every record in state_dir as well
+        except FollowUpError as exc:  # the earlier content is live, ``staged`` is not
+            raise PublishError(f"not published: {exc}") from exc
         chain = _chain(repository)
         if since is not None:
             since.require_prefix_of(chain)
