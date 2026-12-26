@@ -8,7 +8,7 @@ import sqlite3
 import stat
 import sys
 import types
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -749,6 +749,60 @@ def test_finish_started_beats_the_page_of_chunks(
     assert report.stopped == "max_tokens"
     assert _jobs(tmp_path)["session_summary:s-new"] == "done"
     assert _jobs(tmp_path)["session_summary:s-old"] == "pending"
+
+
+def test_conv_v2_services_oldest_waiting_session_as_new_sessions_arrive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(worker_module, "CHUNK_CHARS", 40)
+    backend = _Tagged()
+    rows = [
+        *_session("s-old", "old-harbor", 2, 10),
+        *_session("s-mid", "mid-harbor", 2, 11),
+        *_session("s-newest", "newest-harbor", 2, 12),
+    ]
+
+    # Finish planning the initial batch, then let the finite execution budget
+    # expire before it runs a job. This leaves several fresh sessions pending.
+    seed = _worker(tmp_path, backend, rows=rows, max_seconds=1, idle_minutes=0)
+    ticks = iter((0.0, 2.0))
+    seed.monotonic = lambda: next(ticks, 2.0)
+    planned = seed.run()
+    assert planned.sessions_queued == 3
+    assert planned.stopped == "max_seconds"
+    assert backend.calls == []
+    pending = _jobs(tmp_path)
+    assert all(
+        pending[f"session_summary:{session}"] == "pending"
+        for session in ("s-old", "s-mid", "s-newest")
+    )
+    # Pending time must outrank session activity time when an old session waits.
+    with sqlite3.connect(tmp_path / "data" / "work.sqlite") as connection:
+        connection.execute(
+            "UPDATE jobs SET created_at = ? WHERE session_id = ?",
+            ((NOW - timedelta(minutes=1)).isoformat(), "s-mid"),
+        )
+
+    for round_number, (session, marker, hour, expected, session_budget) in enumerate(
+        [
+            ("s-new-1", "new-lumen", 14, ("mid-harbor",), 1),
+            ("s-new-2", "new-cobalt", 15, ("old-harbor", "new-cobalt"), 2),
+        ],
+        start=1,
+    ):
+        rows.extend(_session(session, marker, 2, hour))
+        worker = _worker(tmp_path, backend, rows=rows, max_sessions=session_budget, idle_minutes=0)
+        worker.now = lambda round_number=round_number: NOW + timedelta(minutes=round_number)
+        before = len(backend.calls)
+        report = worker.run()
+        called = backend.calls[before:]
+
+        assert report.sessions_queued == 1
+        assert report.sessions_summarised == session_budget
+        summaries = [
+            json.loads(blob)["first_user"] for task, blob in called if task == "session_summary"
+        ]
+        assert summaries == [_line(name, 0) for name in expected], called
 
 
 def test_new_session_floor_starts_a_fresh_session_before_the_reserve_is_spent(
