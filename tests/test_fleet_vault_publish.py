@@ -907,11 +907,12 @@ def test_rollback_stops_at_a_backup_it_cannot_read(vault: Vault) -> None:
 # -- the check after a sync ----------------------------------------------------
 
 
-def _finish(vault: Vault, published: Any, *options: str) -> list[str]:
-    """The command line of ``finish`` with ``published`` as what the publish returned."""
+def _finish(vault: Vault, published: Any, *options: str, started: Any = None) -> list[str]:
+    """The command line of ``finish``; ``started`` and ``published`` are the caller's copies."""
 
-    receipt = json.dumps(fvp.asdict(published))
-    return ["finish", str(vault.root), str(vault.state), "--published", receipt, *options]
+    before, receipt = (json.dumps(x and fvp.asdict(x)) for x in (started, published))
+    command = ["finish", str(vault.root), str(vault.state)]
+    return [*command, "--started", before, "--published", receipt, *options]
 
 
 @pytest.mark.parametrize("record", ["checkpoint.json", "sync-start.json"])
@@ -981,11 +982,121 @@ def test_finish_holds_the_records_against_what_the_publish_returned(
         assert fvp.main(["start", str(vault.root), str(vault.state)]) == 0
 
 
+@pytest.mark.parametrize("option", ["--started", "--published"])
 @pytest.mark.parametrize("receipt", ["", "{}", "[]", '{"event_count": 5}', "kept 5 events"])
-def test_finish_refuses_an_unusable_receipt(vault: Vault, receipt: str) -> None:
+def test_finish_refuses_an_unusable_receipt(vault: Vault, receipt: str, option: str) -> None:
     command = _finish(vault, _checkpoint(vault))
-    command[command.index("--published") + 1] = receipt
+    command[command.index(option) + 1] = receipt
     assert fvp.main(command) == 10
+
+
+def test_only_the_start_may_have_had_no_vault(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A first install starts with ``null``. A publish never ends with it."""
+
+    root, state = tmp_path / "vault", tmp_path / "state"
+    state.mkdir()
+    assert fvp.main(["start", str(root), str(state)]) == 0
+    started = capsys.readouterr().out.strip()
+    assert started == "null"
+    staged = stage(tmp_path / "next", NEW)
+    assert fvp.main(["publish", str(root), str(staged), str(state), "--started", started]) == 0
+    published = capsys.readouterr().out.strip()
+    command = ["finish", str(root), str(state), "--started", started, "--published"]
+    assert fvp.main([*command, "null"]) == 10
+    assert fvp.main([*command, published]) == 0
+
+
+@pytest.mark.parametrize("command", ["publish", "finish"])
+def test_what_the_start_returned_outlives_a_failure(vault: Vault, command: str) -> None:
+    """START and the chain went back to 5 events; only the caller's copy still says 7."""
+
+    five, weak = _events(vault.root), fvp.Checkpoint.of(vault.committed)
+    vault.publish()
+    vault.committed += append_access(vault.root, 2)
+    seven, started = _events(vault.root), fvp.Checkpoint.of(vault.committed)
+    start = vault.state / "sync-start.json"
+    fvp._write_json(start, fvp.asdict(weak))
+    _put_events(vault.root, five)
+    if command == "publish":
+        stage(vault.next, NEW)
+        arguments = [command, str(vault.root), str(vault.next), str(vault.state)]
+        arguments += ["--started", json.dumps(fvp.asdict(started))]
+    else:
+        arguments = _finish(vault, weak, started=started)
+    assert fvp.main(arguments) == 10
+    assert fvp.Checkpoint.load(start) == started
+    assert fvp.main(["start", str(vault.root), str(vault.state)]) == 10
+    _put_events(vault.root, seven)
+    assert fvp.main(["start", str(vault.root), str(vault.state)]) == 0
+
+
+@pytest.mark.parametrize("known", [None, 3, 5, 7, "unreadable"])
+def test_a_record_is_never_replaced_by_a_weaker_one(
+    vault: Vault, capsys: pytest.CaptureFixture[str], known: Any
+) -> None:
+    path, record = vault.state / "published.json", fvp.Checkpoint.of(vault.committed)
+    vault.committed += append_access(vault.root, 2)
+    if known == "unreadable":
+        path.write_text("{", encoding="utf-8")
+    elif known is not None:
+        fvp._write_json(path, fvp.asdict(fvp.Checkpoint.of(vault.committed[:known])))
+    fvp._hand_on(path, record)
+    if known == "unreadable":
+        assert path.read_text(encoding="utf-8") == "{"
+    else:
+        assert fvp.Checkpoint.load(path).event_count == max(known or 0, 5)
+    # Whichever of two records is not in the file is in the log.
+    dropped = {3: 3, 7: 5, "unreadable": 5}.get(known)
+    error = capsys.readouterr().err
+    assert (f"event_count={dropped}," in error) if dropped else error == ""
+
+
+@pytest.mark.parametrize("step", ["write", "unlink"])
+def test_finish_that_cannot_record_is_a_follow_up_failure(
+    vault: Vault, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    """The content is live, so it is 13 and not 11, and no record is given up."""
+
+    vault.publish()
+    published = _checkpoint(vault)
+    assert fvp.main(["start", str(vault.root), str(vault.state)]) == 0
+    append_access(vault.root, 2)
+    write, unlink = fvp._write_json, Path.unlink
+
+    def full(path: Path, value: Any) -> None:
+        if path.name == "checkpoint.json":
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        write(path, value)
+
+    def failing(path: Path, missing_ok: bool = False) -> None:
+        if path.name == "sync-start.json":
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        unlink(path, missing_ok=missing_ok)
+
+    command = _finish(vault, published, started=published)
+    with monkeypatch.context() as patch:
+        if step == "write":
+            patch.setattr(fvp, "_write_json", full)
+        else:
+            patch.setattr(Path, "unlink", failing)
+        assert fvp.main(command) == 13
+    assert _checkpoint(vault).event_count == (5 if step == "write" else 7)
+    for name in ("sync-start.json", "published.json"):
+        assert fvp.Checkpoint.load(vault.state / name) == published
+    assert fvp.main(command) == 0
+    assert _checkpoint(vault).event_count == 7
+    assert set(_records(vault)) == {"checkpoint.json"}
+
+
+def test_finish_accepts_an_earlier_receipt_without_events(vault: Vault) -> None:
+    """It says nothing about this sync, so ``--require-nonzero`` is not about it."""
+
+    vault.publish()
+    fvp._write_json(vault.state / "published.json", fvp.asdict(fvp.Checkpoint.of([])))
+    assert fvp.main(_finish(vault, _checkpoint(vault), "--require-nonzero")) == 0
+    assert not (vault.state / "published.json").exists()
 
 
 def test_publish_prints_the_checkpoint_it_kept(

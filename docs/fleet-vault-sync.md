@@ -36,6 +36,7 @@ definition), not in this repository.
 | 12 | the vault lock was not acquired in time | the next run repeats it |
 | 13 | published, but the follow-up failed; with `history check before sync` in the `FAIL` line, that is an earlier publish and this run pulled nothing | the next run repeats it; look at the `FAIL` line if it repeats |
 | 20 | an `rsync` or `ssh` call failed; the line names the call and its own status | check the connection |
+| 21 | everything was done and the new content is live, but a candidate is held: nobody knows whether it reached the authority. Every run exits 21 until it is settled, and there is no `ok` line | settle the candidates in the `WARN` lines, see [Forwarded candidates](#forwarded-candidates) |
 
 `rsync` has its own 10 to 13. They are always reported as 20, so 10 to 13 keep
 the meaning above, and 20 is used for nothing but a remote call. Any other status
@@ -44,16 +45,26 @@ the status and stderr the reason. The next run recovers.
 
 The history is checked before anything is pulled or sent: under one vault lock
 the chain must contain what `journal.json`, `checkpoint.json` and a left-over
-`sync-start.json` recorded. Only then does it become the baseline of this run. The
-publish checks it again, before and after its commit, and returns the checkpoint it
-kept, which also covers events committed while the run was pulling. The run holds
-that one in memory. At the end the chain must contain it, `sync-start.json` and
-`checkpoint.json`, and `checkpoint.json` must cover the other two. Otherwise the
-run exits 10, keeps `sync-start.json` and saves the checkpoint from memory as
-`published.json`, so that the next run checks against it as well. If the `FAIL`
-line of an exit 10 says `history check after publish`, the new content is already
-live, but the history or its records are not what the publish saw. The event count
-in the `ok` line comes from this last check.
+`sync-start.json` or `published.json` recorded. Only then does it become the
+baseline of this run. The publish checks it again, before and after its commit, and
+returns the checkpoint it kept, which also covers events committed while the run was
+pulling. The run holds the baseline and that checkpoint in memory and passes them on;
+it does not read them back from a file that could have been replaced.
+
+At the end the chain must contain both, and what the three files say, and
+`checkpoint.json` must cover all the others. Then the whole chain, with the events
+that arrived after the publish, becomes the new `checkpoint.json`, and
+`sync-start.json` and `published.json` are removed. So events that this check has
+read cannot disappear unnoticed later. Events that arrive after it are first seen by
+the next run; if they are lost before that, nothing here can tell.
+
+If a check fails, the run exits 10 and saves what it has in memory as
+`sync-start.json` and `published.json`, so that the next run checks against it as
+well. A record already there is replaced only by one of more events, and the one
+that is not kept is printed to stderr. If the `FAIL` line of an exit 10 says
+`history check after publish`, the new content is already live, but the history or
+its records are not what the publish saw. The event count in the `ok` line comes
+from this last check.
 
 A record that exists but cannot be read (an I/O or permission error, a dangling
 link) also ends in exit 10. It is not treated as missing and not overwritten.
@@ -83,17 +94,18 @@ An exit 6 or 20, or a kill, can come after the candidate has arrived. The next r
 then looks for each `pending` file in the authority's `_candidates`. If it is
 there, it is settled. If not, it either never arrived or has already been approved
 or rejected, and the script cannot tell which. It does not send that candidate
-again, keeps the local file, writes a `WARN not sent again` line in every run and
-goes on with the rest. Look at the authority's review history, then edit the
-ledger while no sync is running:
+again, keeps the local file, writes a `WARN not sent again` line, goes on with the
+rest and exits 21 at the end, in every run until it is settled. Look at the
+authority's review history, then edit the ledger while no sync is running:
 
 - it did arrive: remove the word `pending` and the space after it;
 - it never arrived: delete the line, and the next run sends it.
 
 A ledger with an incomplete last line, or a line that is not a record, ends in
 exit 6 before any candidate is sent. If the last line was cut off, find out which
-file it stands for, then complete the line or delete it. A deleted line means
-"never sent". Lines that an older version of the script has already glued together
+file it stands for and complete the line. Delete it only if the authority is known
+never to have had the file: a deleted line means "never sent", and older versions of
+the script sent a candidate before they wrote its line. Lines that an older version of the script has already glued together
 (`remember/partremember/x.md`) look like valid records and are not detected.
 
 ## Acceptance of a deployment

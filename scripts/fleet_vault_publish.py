@@ -12,9 +12,10 @@ the vault lock every memfw writer takes.
     publish VAULT STAGED STATE_DIR    replace the content, or change nothing
     recover VAULT STATE_DIR           undo a publish that was killed half-way
     start VAULT STATE_DIR             before a sync: recover, check, record the chain
-    finish VAULT STATE_DIR --published CHECKPOINT
+    finish VAULT STATE_DIR --started CHECKPOINT --published CHECKPOINT
                                       after a sync: check the chain against every record
-                                      and against what ``publish`` printed
+                                      and against what ``start`` and ``publish`` printed,
+                                      then record it and drop the records it covers
     count DIRECTORY                   number of memories in it; 0 only if it is absent
     ledger FILE ACTION ...            the candidates that were sent, see ``_read_ledger``
 
@@ -28,9 +29,13 @@ see ``_replace``.
 
 The journal, ``checkpoint.json``, ``sync-start.json`` and ``published.json`` (left
 by a ``finish`` that failed) are all evidence that events existed. None is
-removed or replaced before the chain on disk contains its events and, for the
-journal, before ``checkpoint.json`` covers them too. One that cannot be read is
-never taken for one that is not there.
+removed before the chain on disk contains its events and ``checkpoint.json``
+covers them too, and none is replaced by a record of fewer events. One that cannot
+be read is never taken for one that is not there.
+
+``start`` and ``publish`` print the checkpoint they checked (``null`` without a
+vault). The caller keeps it in memory and passes it on, so that no later step has
+to trust a file that may have been replaced in between.
 
 Exit status: 0 done, 10 history missing or unverifiable, 11 not published (the
 old content is live, or the journal is kept and ``recover`` must finish), 12
@@ -361,6 +366,41 @@ def _known(path: Path) -> Checkpoint | None:
     return Checkpoint.load(path) if _recorded(path) else None
 
 
+def _hand_on(path: Path, record: Checkpoint) -> None:
+    """Leave ``record`` to the next sync, unless ``path`` holds one of more events.
+
+    Without the chain nobody can tell whether the longer record contains the other,
+    so the one that is not kept is printed. A record that cannot be read stays where
+    it is: it stops the next sync by itself.
+    """
+
+    dropped: Checkpoint | None = record
+    try:
+        known = _known(path)
+        if known == record:
+            return
+        if known is None or known.event_count < record.event_count:
+            _write_json(path, asdict(record))
+            dropped = known
+    except (OSError, ContinuityError) as exc:
+        print(f"{path.name} was not updated: {exc}", file=sys.stderr)
+    if dropped is not None:
+        print(f"{path.name} does not hold this record, keep it: {dropped}", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def _handing_on(state_dir: Path, records: dict[str, Checkpoint | None]) -> Iterator[None]:
+    """If the step fails, save what the caller has in memory: it dies with this sync."""
+
+    try:
+        yield
+    except Exception:
+        for name, record in records.items():
+            if record is not None:
+                _hand_on(state_dir / name, record)
+        raise
+
+
 def _evidence(state_dir: Path) -> list[Checkpoint]:
     """Every checkpoint an earlier sync left, a sync that did not finish included."""
 
@@ -457,50 +497,57 @@ def finish(
     vault: Path,
     state_dir: Path,
     published: Checkpoint,
+    started: Checkpoint | None,
     *,
     require_nonzero: bool = False,
     timeout: float = 30.0,
 ) -> Checkpoint:
     """After a sync: the chain must still contain every event the sync has seen.
 
-    ``published`` is what ``publish`` returned. The caller has kept it in memory,
-    so it does not depend on the files that are checked here. The caller drops
-    ``sync-start.json`` afterwards; therefore ``checkpoint.json`` must cover that
-    one and ``published``, even if the chain is whole. After any failure
-    ``published.json`` hands ``published`` on to the next sync, because both
-    other records may be weaker than it.
+    ``started`` and ``published`` are what ``start`` and ``publish`` returned. The
+    caller has kept them in memory, so they do not depend on the files that are
+    checked here. ``checkpoint.json`` must cover every other record even if the
+    chain is whole: it was written by the publish, so a weaker one was put back.
+
+    The chain may have grown since the publish. All of it has been read here, so
+    all of it becomes ``checkpoint.json``; otherwise nothing would miss the new
+    events later. Only then are the other records dropped, under the same lock.
+    Each record is read once: the one that was checked is the one that counts.
     """
 
-    try:
-        return _check_finish(vault, state_dir, published, require_nonzero, timeout)
-    except Exception:
+    if not vault.is_dir():
+        raise ContinuityError(f"no vault at {vault}")
+    repository = Repository(vault)
+    checkpoint_path, start_path, published_path = (
+        state_dir / name for name in ("checkpoint.json", "sync-start.json", "published.json")
+    )
+    with _locked(repository, timeout):
+        latest = _known(checkpoint_path)
+        if latest is None:
+            raise ContinuityError("there is no checkpoint.json, so nothing shows what was kept")
+        seen = [published, *(x for x in (started, _known(start_path)) if x is not None)]
+        if require_nonzero and not all(checkpoint.event_count for checkpoint in (latest, *seen)):
+            raise ContinuityError("a record of this sync holds no events, so it proves nothing")
+        earlier = _known(published_path)  # of a sync that failed; it may well hold no events
+        if earlier is not None:
+            seen.append(earlier)
+        chain = _chain(repository)
+        for checkpoint in (latest, *seen):
+            checkpoint.require_prefix_of(chain)
+        # All are prefixes of one chain, so the one with the most events covers the others.
+        needed = max(checkpoint.event_count for checkpoint in seen)
+        if latest.event_count < needed:
+            raise ContinuityError(
+                f"checkpoint.json fell back: {needed} events -> {latest.event_count}"
+            )
+        now = Checkpoint.of(chain)
         try:
-            _write_json(state_dir / "published.json", asdict(published))
+            _write_json(checkpoint_path, asdict(now))
+            start_path.unlink(missing_ok=True)
+            published_path.unlink(missing_ok=True)
         except OSError as exc:
-            print(f"published.json was not saved, keep this: {published}: {exc}", file=sys.stderr)
-        raise
-
-
-def _check_finish(
-    vault: Path, state_dir: Path, published: Checkpoint, require_nonzero: bool, timeout: float
-) -> Checkpoint:
-    """Each record is read once: the one returned is the one that was checked."""
-
-    latest = _known(state_dir / "checkpoint.json")
-    if latest is None:
-        raise ContinuityError("there is no checkpoint.json, so nothing shows what was kept")
-    baseline = _known(state_dir / "sync-start.json")
-    seen = [published] if baseline is None else [published, baseline]
-    if require_nonzero and not all(checkpoint.event_count for checkpoint in (latest, *seen)):
-        raise ContinuityError("a record of this sync holds no events, so it proves nothing")
-    chain = read_chain(vault, timeout=timeout)
-    for checkpoint in (latest, *seen):
-        checkpoint.require_prefix_of(chain)
-    # All are prefixes of one chain, so the one with the most events covers the others.
-    needed = max(checkpoint.event_count for checkpoint in seen)
-    if latest.event_count < needed:
-        raise ContinuityError(f"checkpoint.json fell back: {needed} events -> {latest.event_count}")
-    return latest
+            raise FollowUpError(f"published, but the last check is not recorded: {exc}") from exc
+    return now
 
 
 def publish(
@@ -792,6 +839,16 @@ def _ledger_command(args: argparse.Namespace) -> None:
     sys.stdout.buffer.flush()
 
 
+def _argument(option: str, text: str) -> Checkpoint | None:
+    """A checkpoint that an earlier command printed; None for the ``null`` of ``start``."""
+
+    try:
+        raw = json.loads(text)
+        return None if raw is None else Checkpoint.parse(raw)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ContinuityError(f"unusable {option}: {exc!r}") from exc
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -807,12 +864,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             if name == "publish":
                 command.add_argument("staged", type=Path)
-                command.add_argument("--since", type=Path)
+                command.add_argument("--started", default="null", help="the output of start")
                 command.add_argument("--forwarded", type=Path, help="candidate forwarding ledger")
             command.add_argument("state_dir", type=Path)
             if name in ("start", "finish"):
                 command.add_argument("--require-nonzero", action="store_true")
             if name == "finish":
+                command.add_argument("--started", required=True, help="the output of start")
                 command.add_argument("--published", required=True, help="the output of publish")
     commands.add_parser("count").add_argument("directory", type=Path)
     ledger = commands.add_parser("ledger")
@@ -838,33 +896,39 @@ def main(argv: Sequence[str] | None = None) -> int:
                 require_nonzero=args.require_nonzero,
                 timeout=args.timeout,
             )
-            print(f"{now.event_count} events, head {now.last_hash}" if now else "no vault yet")
+            print(json.dumps(asdict(now) if now else None, sort_keys=True))  # for ``--started``
         elif args.command == "finish":
-            try:
-                published = Checkpoint.parse(json.loads(args.published))
-            except (ValueError, TypeError, KeyError) as exc:
-                raise ContinuityError(f"unusable --published: {exc!r}") from exc
-            kept = finish(
-                args.vault,
-                args.state_dir,
-                published,
-                require_nonzero=args.require_nonzero,
-                timeout=args.timeout,
-            )
+            started = _argument("--started", args.started)
+            published = _argument("--published", args.published)
+            if published is None:
+                raise ContinuityError("unusable --published: a publish always keeps a chain")
+            with _handing_on(
+                args.state_dir, {"published.json": published, "sync-start.json": started}
+            ):
+                kept = finish(
+                    args.vault,
+                    args.state_dir,
+                    published,
+                    started,
+                    require_nonzero=args.require_nonzero,
+                    timeout=args.timeout,
+                )
             print(f"kept {kept.event_count} events, head {kept.last_hash}")
         elif args.command == "count":
             print(count_memories(args.directory))
         elif args.command == "ledger":
             _ledger_command(args)
         elif args.command == "publish":
-            kept = publish(
-                args.vault,
-                args.staged,
-                args.state_dir,
-                since=Checkpoint.load(args.since) if args.since else None,
-                forwarded=args.forwarded,
-                timeout=args.timeout,
-            )
+            started = _argument("--started", args.started)
+            with _handing_on(args.state_dir, {"sync-start.json": started}):
+                kept = publish(
+                    args.vault,
+                    args.staged,
+                    args.state_dir,
+                    since=started,
+                    forwarded=args.forwarded,
+                    timeout=args.timeout,
+                )
             print(json.dumps(asdict(kept), sort_keys=True))  # for ``finish --published``
         elif args.command == "checkpoint":
             chain = read_chain(args.vault, timeout=args.timeout)

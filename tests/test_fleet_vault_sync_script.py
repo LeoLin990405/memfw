@@ -615,6 +615,89 @@ def test_checkpoint_weaker_than_the_start_does_not_use_the_start_up(
     }
 
 
+_HISTORY_FALLS_BACK = """
+command, fault = sys.argv[1], {fault!r}
+root, saved = Path(sys.argv[2]), Path({saved!r})
+state = root.parent / "fleet-vault-sync-state"
+weak = (saved / "weak.json").read_text()
+def put(count):
+    for name in ("events.jsonl", "events.state.json"):
+        (root / name).write_bytes((saved / count / name).read_bytes())
+if command == "start" and fault == "start-replaced":
+    status = publisher.main()
+    (state / "sync-start.json").write_text(weak)
+    put("five")
+    sys.exit(status)
+if command == "finish" and fault == "tail-appended":
+    append_access(root, 3)
+if command == "finish" and fault.startswith("receipt"):
+    # published.json is what an earlier run left: the only record of events 6 and 7
+    (state / "published.json").write_bytes((state / "checkpoint.json").read_bytes())
+    (state / "sync-start.json").write_text(weak)
+    (state / "checkpoint.json").write_text(weak)
+    if fault == "receipt-overwritten":
+        (state / "checkpoint.json").unlink()
+    sys.argv = [weak if argument.startswith("{{") else argument for argument in sys.argv]
+sys.exit(publisher.main())
+"""
+
+
+@pytest.mark.parametrize(
+    "fault", ["start-replaced", "tail-appended", "receipt-ignored", "receipt-overwritten"]
+)
+def test_history_that_was_seen_once_cannot_fall_back_unnoticed(
+    host: SyncHost, tmp_path: Path, fault: str
+) -> None:
+    """Whatever a run has read of the chain, that run or the next one must miss it.
+
+    checkpoint.json knows 5 events and the run starts with 7. ``start-replaced``: the
+    START file and the chain go back to 5 as soon as START is written. ``tail-appended``: 3 more
+    events arrive after the publish, and only the last check reads them. ``receipt-*``:
+    published.json knows 7, everything the last check is given knows 5.
+    """
+
+    _ok(host, CANDIDATE)
+    append_access(host.vault, 5)
+    _ok(host, CANDIDATE)
+    five = _events(host.vault)
+    saved = tmp_path / "saved"
+    (saved / "five").mkdir(parents=True)
+    _put_events(saved / "five", five)
+    shutil.copy2(host.state / "checkpoint.json", saved / "weak.json")
+    append_access(host.vault, 2)
+    seven = _events(host.vault)
+    extra = _publisher(tmp_path / "falling.py", _HISTORY_FALLS_BACK, fault=fault, saved=str(saved))
+    result = host.run(CANDIDATE, **extra)
+
+    whole, short = seven, five
+    if fault == "tail-appended":
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "kept 10 events" in result.stdout
+        assert _count(host.state / "checkpoint.json") == 10
+        whole, short = _events(host.vault), seven
+    else:
+        assert result.returncode == 10, result.stdout + result.stderr
+        assert "history" in _only_failure(result.stdout) or fault == "start-replaced"
+        assert " ok " not in result.stdout and "kept" not in result.stdout
+        if fault.startswith("receipt"):
+            assert _count(host.state / "published.json") == 7
+
+    _put_events(host.vault, short)
+    calls = tmp_path / "calls.log"
+    _record_remote_calls(host, calls)
+    for _ in range(2):  # refusing once must not use the evidence up
+        result = host.run(CANDIDATE)
+        assert result.returncode == 10, result.stdout + result.stderr
+        assert not calls.exists(), calls.read_text()
+    _put_events(host.vault, whole)
+    _ok(host, CANDIDATE)
+    assert _count(host.state / "checkpoint.json") == len(hashes(host.vault))
+    assert {path.name for path in host.state.glob("*.json")} == {
+        "authority-candidates.json",
+        "checkpoint.json",
+    }
+
+
 def test_linked_vault_root_stops_before_any_remote_call(host: SyncHost, tmp_path: Path) -> None:
     _ok(host, CANDIDATE)
     host.vault.rename(tmp_path / "moved-away")
@@ -757,7 +840,7 @@ def test_forwarded_but_unrecorded_candidate_is_not_sent_twice(
         theirs.unlink()
     for _ in range(2):
         result = host.run(CANDIDATE)
-        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.returncode == (21 if consumed else 0), result.stdout + result.stderr
         assert " forwarded 1 " not in result.stdout
         assert theirs.exists() != consumed
         # A proposal lives in another directory there, so the mirror drops it once it is settled.
@@ -791,11 +874,20 @@ def test_failed_forwarding_is_settled_by_what_the_authority_has(
     assert "pending remember/x.md" in _ledger_path(host).read_text().splitlines()
     stub.write_text(working, encoding="utf-8")
 
-    result = host.run(CANDIDATE)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert " forwarded 1 " not in result.stdout and theirs.exists() == arrived
-    assert ("WARN not sent again: remember/x.md" in result.stdout) != arrived
-    assert mine.is_file()
+    committed = append_access(host.vault, 2)
+    for number in range(2):
+        host.publish_view({**VIEW, f"m5{number}": "published"})
+        result = host.run(CANDIDATE)
+        assert result.returncode == (0 if arrived else 21), result.stdout + result.stderr
+        assert " forwarded 1 " not in result.stdout and theirs.exists() == arrived
+        assert ("WARN not sent again: remember/x.md" in result.stdout) != arrived
+        assert (" ok " in result.stdout) == arrived
+        if not arrived:  # everything else was done, and the line says so
+            failure = _only_failure(result.stdout)
+            assert "1 candidate" in failure and "kept 2 events" in failure
+        assert (host.vault / "memories" / f"m5{number}.md").is_file()
+        assert hashes(host.vault) == committed
+        assert mine.is_file()
     if not arrived:  # the documented decision: it never arrived, so drop the line
         ledger = _ledger_path(host)
         ledger.write_text(ledger.read_text().replace("pending remember/x.md\n", ""))
@@ -905,7 +997,12 @@ def test_failure_after_the_publish_does_not_claim_nothing_was_published(host: Sy
     _ok(host, CANDIDATE)
     append_access(host.vault, 2)
     host.publish_view({**VIEW, "m50": "published"})
-    _stub_failing(host, "rm", "sync-start.json")
+    staging = host.data / "fleet-vault.next"
+    host._script(  # the staging directory exists only at the end; the same call before is harmless
+        host.stubs / "rm",
+        f"#!/bin/bash\ncase \"$*\" in *'{staging}') [ ! -d '{staging}' ] || exit 1 ;; esac\n"
+        'exec /bin/rm "$@"\n',
+    )
     result = host.run(CANDIDATE)
     assert result.returncode == 13, result.stdout + result.stderr
     assert "FAIL local step: cleanup after the publish" in result.stdout
@@ -919,7 +1016,7 @@ def test_every_exit_status_of_the_script_is_documented() -> None:
         int(code) for row in re.findall(r"(?m)^\| ([\d, ]+) \|", table) for code in row.split(",")
     }
     used = {int(code) for code in re.findall(r"\b(?:fail|unhandled=)\s*(\d+)", script)}
-    assert {2, 3, 4, 5, 6, 13, 20} <= used
+    assert {2, 3, 4, 5, 6, 13, 20, 21} <= used
     assert used | {0, 10, 11, 12} == documented
 
 

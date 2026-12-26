@@ -21,8 +21,9 @@
 #
 # Exit status: 0 done, 2 bad argument or setting, 3 empty mirror, 4 index build failed, 5 mirror shrank, 6 a local step
 # failed before anything was published (candidates may have been sent by then, see step 4), 10-13 only for what
-# fleet_vault_publish.py means by them (see there), 20 an rsync or ssh call failed (its own status is in the FAIL line).
-# Every failure writes one FAIL line.
+# fleet_vault_publish.py means by them (see there), 20 an rsync or ssh call failed (its own status is in the FAIL line),
+# 21 everything was done, but a candidate is held: nobody knows whether it reached the authority (see step 4). Every run
+# exits 21 until a person settles it. Every failure writes one FAIL line; only exit 0 writes the ok line.
 set -euo pipefail
 log() { echo "$(date -u +%FT%TZ) $*"; }
 failed=; stage="setup"; unhandled=6
@@ -41,7 +42,6 @@ BASE=${FLEET_SYNC_BASE:-$HOME/.local/share/memfw}
 DST=$BASE/fleet-vault
 NEXT=$BASE/fleet-vault.next
 STATE=$BASE/fleet-vault-sync-state
-START=$STATE/sync-start.json
 CONV=${FLEET_SYNC_CONV:-$HOME/.local/share/memfw/vault/vault.yaml}
 MEMFW=$FLEET_SYNC_VENV/bin/memfw
 PY=$FLEET_SYNC_VENV/bin/python
@@ -61,21 +61,19 @@ remote() {  # remote <what> <command...>: rsync has its own 10-13, so its status
   "$@" || rc=$?
   [ "$rc" -eq 0 ] || fail 20 "$what ($1 exit $rc)"
 }
-publisher() {  # publisher <what> <arguments...>
-  local what=$1 rc=0; shift
-  "$PY" -I "$PUBLISHER" "$@" >/dev/null || rc=$?
-  [ "$rc" -eq 0 ] || fail "$rc" "$what (exit $rc)"
-}
 count() {  # count <variable> <directory>: 0 only if the directory is absent; not being able to count is a failure
   local n
   n=$("$PY" -I "$PUBLISHER" count "$2") && [[ $n =~ ^[0-9]+$ ]] || fail 6 "cannot count the memories in $2"
   printf -v "$1" %s "$n"
 }
 # 0. before anything is pulled or sent, under one vault lock: undo a publish that was killed, check the chain against
-#    checkpoint.json and a START left by a sync that did not finish, and only then record it as START (exit 10 = stop)
+#    checkpoint.json and a START left by a sync that did not finish, and only then record it as START (exit 10 = stop).
+#    sync-start.json is for the next run, should this one be killed. This run keeps START in the variable: the file could
+#    be replaced together with the chain while it is pulling
 stage="state directory"
 mkdir -p "$STATE"; chmod 700 "$STATE"
-publisher "history check before sync" start "$DST" "$STATE" ${nonzero[@]+"${nonzero[@]}"}
+started=$("$PY" -I "$PUBLISHER" start "$DST" "$STATE" ${nonzero[@]+"${nonzero[@]}"}) ||
+  { rc=$?; fail "$rc" "history check before sync (exit $rc)"; }
 stage="staging directory"
 rm -rf "$NEXT"; mkdir -p "$NEXT"; chmod 700 "$NEXT"
 # 1. pull (seed from the current mirror so rsync only moves changes)
@@ -151,7 +149,8 @@ rm -f "$NEXT/.rebuild.err"
 #    authority dir (proposals-memfw/) for manual review: no authority-side consumer for that json format yet.
 #    The ledger has a candidate as pending before it is sent. If this script stops before it can note the result, the
 #    next run looks for the file at the authority. If it is not there, it was consumed or never arrived, and sending it
-#    again could bring back a candidate that was already decided on: it is held, with a WARN line in every run.
+#    again could bring back a candidate that was already decided on: it is held, with a WARN line and exit 21 in every
+#    run until it is settled. The rest of the run is not held up by it.
 stage="candidates"
 LEDGER=$BASE/fleet-vault-forwarded.txt; touch "$LEDGER"
 ledger() { "$PY" -I "$PUBLISHER" ledger "$LEDGER" "$@"; }  # ledger <action> <arguments...>
@@ -184,15 +183,15 @@ pull_candidates
 done <<<"$held"
 # 5. publish. Local-only candidates, staged dreams and _okf_proposals stay where they are: _candidates is merged file
 #    by file, and only files the authority had (last mirror or ledger) and dropped are deleted.
-since=(); [ -f "$START" ] && since=(--since "$START")
-# what the publish kept stays in this variable: a file could be replaced between here and the last check
-published=$("$PY" -I "$PUBLISHER" publish "$DST" "$NEXT" "$STATE" ${since[@]+"${since[@]}"} --forwarded "$LEDGER") ||
+# what the publish kept stays in a variable too, for the same reason as START
+published=$("$PY" -I "$PUBLISHER" publish "$DST" "$NEXT" "$STATE" --started "$started" --forwarded "$LEDGER") ||
   { rc=$?; fail "$rc" "publish (exit $rc)"; }
 stage="cleanup after the publish"; unhandled=13
 rm -rf "$NEXT"
 # the chain and checkpoint.json must both cover START and what the publish kept, which includes the events committed
-# while this run was pulling. The success line gives the count of this check
-kept=$("$PY" -I "$PUBLISHER" finish "$DST" "$STATE" --published "$published" ${nonzero[@]+"${nonzero[@]}"}) ||
+# while this run was pulling. This check records the chain it has read as checkpoint.json, drops the records which that
+# covers (sync-start.json, published.json), and gives the count for the last line
+kept=$("$PY" -I "$PUBLISHER" finish "$DST" "$STATE" --started "$started" --published "$published" ${nonzero[@]+"${nonzero[@]}"}) ||
   { rc=$?; fail "$rc" "history check after publish (exit $rc)"; }
-rm -f "$START" "$STATE/published.json"   # used up: finish has checked that checkpoint.json covers these events
+[ -z "$held" ] || fail 21 "published, $kept, but $(printf '%s\n' "$held" | wc -l | tr -d ' ') candidate(s) held, see WARN"
 log "ok memories=$n_new (was $n_old) concepts=$n_concepts; published; $kept"
