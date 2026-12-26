@@ -65,6 +65,11 @@ publisher() {  # publisher <what> <arguments...>
   "$PY" -I "$PUBLISHER" "$@" >/dev/null || rc=$?
   [ "$rc" -eq 0 ] || fail "$rc" "$what (exit $rc)"
 }
+count() {  # count <variable> <directory>: 0 only if the directory is absent; not being able to count is a failure
+  local n
+  n=$("$PY" -I "$PUBLISHER" count "$2") && [[ $n =~ ^[0-9]+$ ]] || fail 6 "cannot count the memories in $2"
+  printf -v "$1" %s "$n"
+}
 # 0. before anything is pulled or sent, under one vault lock: undo a publish that was killed, check the chain against
 #    checkpoint.json and a START left by a sync that did not finish, and only then record it as START (exit 10 = stop)
 stage="state directory"
@@ -132,8 +137,9 @@ PY
 rm -f "$NEXT/view-vault.yaml" "$NEXT/.compose.err"
 # 3. checks + local index
 stage="checks and index"
-n_new=$(ls "$NEXT/memories" | wc -l | tr -d ' ')
-n_old=$( [ -d "$DST/memories" ] && ls "$DST/memories" | wc -l | tr -d ' ' || echo 0)
+n_new=; n_old=
+count n_new "$NEXT/memories"
+count n_old "$DST/memories"
 [ "$n_new" -gt 0 ] || fail 3 "empty mirror"
 [ "$n_old" -eq 0 ] || [ $((n_new * 10)) -ge $((n_old * 9)) ] || fail 5 "shrink refused: $n_old -> $n_new"
 "$MEMFW" index rebuild -r "$NEXT" >/dev/null 2>"$NEXT/.rebuild.err" || fail 4 "index rebuild: $(tail -1 "$NEXT/.rebuild.err")"
@@ -169,8 +175,7 @@ kept=$("$PY" -I "$PUBLISHER" publish "$DST" "$NEXT" "$STATE" ${since[@]+"${since
   { rc=$?; fail "$rc" "publish (exit $rc)"; }
 stage="cleanup after the publish"; unhandled=13
 rm -rf "$NEXT"
-if [ -f "$START" ]; then
-  publisher "history check after publish" verify "$DST" --against "$START" ${nonzero[@]+"${nonzero[@]}"}
-  rm -f "$START"   # used up: checkpoint.json now covers at least these events
-fi
+# against checkpoint.json as well as START: only the former knows the events committed while this run was pulling
+publisher "history check after publish" finish "$DST" "$STATE" ${nonzero[@]+"${nonzero[@]}"}
+rm -f "$START"   # used up: checkpoint.json now covers at least these events
 log "ok memories=$n_new (was $n_old) concepts=$n_concepts; $kept"

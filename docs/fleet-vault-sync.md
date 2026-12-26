@@ -30,7 +30,7 @@ definition), not in this repository.
 | 2 | bad argument, or a setting is missing or points nowhere | fix the call |
 | 3, 5 | the mirror is empty, or below 90 % of the current memories | check the authority |
 | 4 | the index build failed | see the `FAIL` line |
-| 6 | a local step failed before anything was published: a view without `vault.yaml`, a rejected setting, a full disk | the `FAIL` line names the step, stderr has the original error; fix that and run again. The live vault still has the old content |
+| 6 | a local step failed before anything was published: a view without `vault.yaml`, a rejected setting, a full disk, memories that cannot be counted | the `FAIL` line names the step, stderr has the original error; fix that and run again. The live vault still has the old content |
 | 10 | history missing, forked, or not verifiable | stop and investigate, see below |
 | 11 | not published | the next run recovers; look at the `FAIL` line if it repeats |
 | 12 | the vault lock was not acquired in time | the next run repeats it |
@@ -45,7 +45,13 @@ the status and stderr the reason. The next run recovers.
 The history is checked before anything is pulled or sent: under one vault lock
 the chain must contain what `journal.json`, `checkpoint.json` and a left-over
 `sync-start.json` recorded. Only then does it become the baseline of this run. The
-publish checks it again.
+publish checks it again, before and after its commit. After that the run compares
+the chain with `checkpoint.json` too, which also covers events committed while it was
+pulling. If the `FAIL` line of an exit 10 says `history check after publish`, the
+new content is already live, but the history is not what the publish saw.
+
+A record that exists but cannot be read (an I/O or permission error, a dangling
+link) also ends in exit 10. It is not treated as missing and not overwritten.
 
 After exit 10, do not delete `checkpoint.json`, `sync-start.json` or
 `journal.json` in `fleet-vault-sync-state/` to make the sync run again. They are

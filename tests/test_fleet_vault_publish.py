@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import importlib.util
 import json
 import os
@@ -10,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -685,6 +686,210 @@ def test_failed_publish_keeps_the_journal_if_the_history_is_gone(vault: Vault) -
     _put_events(vault.root, seven)
     assert _recover(vault) == 0
     vault.assert_usable()
+
+
+@pytest.mark.parametrize("damage", ["short", "forked", "forked-longer"])
+def test_history_replaced_right_after_the_commit_is_not_reported_as_kept(
+    vault: Vault, damage: str
+) -> None:
+    """The commit drops the journal on the same terms as a recovery does."""
+
+    five = _events(vault.root)
+    vault.committed += append_access(vault.root, 2)
+    seven = _events(vault.root)
+    _damage_chain(vault, damage, five)  # made beforehand: the publish holds the lock
+    damaged = _events(vault.root)
+    _put_events(vault.root, seven)
+
+    def swap(step: str) -> None:
+        if step == "committed":
+            _put_events(vault.root, damaged)
+
+    with pytest.raises(fvp.ContinuityError, match="lost|forked"):
+        vault.publish(on_step=swap)
+    for _ in range(2):
+        assert _phase(vault) == "committed"
+        assert _recover(vault) == 10
+    _put_events(vault.root, seven)
+    assert _recover(vault) == 0
+    assert _checkpoint(vault) == fvp.Checkpoint.of(vault.committed)
+    assert search_ids(vault.root, "walrus") == {"added"}  # the commit itself stands
+    vault.assert_usable()
+
+
+# -- evidence that cannot be read ----------------------------------------------
+
+
+@contextlib.contextmanager
+def _unreadable_metadata(path: Path, code: int) -> Iterator[None]:
+    """``stat`` and ``lstat`` of one path fail; ``exists`` and ``lexists`` then say False."""
+
+    def failing(real: Callable[..., Any]) -> Callable[..., Any]:
+        def call(target: Any, *args: Any, **kwargs: Any) -> Any:
+            if not isinstance(target, int) and os.fspath(target) == str(path):
+                raise OSError(code, os.strerror(code), str(path))
+            return real(target, *args, **kwargs)
+
+        return call
+
+    with pytest.MonkeyPatch.context() as patch:
+        # Newer Pythons answer exists() in C, without a call to os.stat.
+        for name in ("exists", "lexists"):
+            real = getattr(os.path, name)
+            patch.setattr(os.path, name, lambda p, real=real: os.fspath(p) != str(path) and real(p))
+        for name in ("stat", "lstat"):
+            patch.setattr(os, name, failing(getattr(os, name)))
+        yield
+
+
+EVIDENCE = ["checkpoint.json", "sync-start.json", "journal.json"]
+
+
+def _seven_known_to(vault: Vault, record: str) -> dict[str, bytes]:
+    """Only ``record`` knows 7 events. Returns the 5 the other records know."""
+
+    vault.publish()
+    five = _events(vault.root)
+    vault.committed += append_access(vault.root, 2)
+    if record == "journal.json":
+        _die_in_publish(vault, "verified")
+    else:
+        fvp._write_json(vault.state / record, fvp.asdict(fvp.Checkpoint.of(vault.committed)))
+    return five
+
+
+def _records(vault: Vault) -> dict[str, bytes]:
+    return {path.name: path.read_bytes() for path in vault.state.glob("*.json")}
+
+
+@pytest.mark.parametrize("code", [errno.EIO, errno.EACCES], ids=["EIO", "EACCES"])
+@pytest.mark.parametrize("command", ["start", "recover", "publish"])
+@pytest.mark.parametrize("record", EVIDENCE)
+def test_unreadable_evidence_is_not_missing_evidence(
+    vault: Vault, record: str, command: str, code: int
+) -> None:
+    """If it read as absent, the shorter chain would become the new baseline."""
+
+    five = _seven_known_to(vault, record)
+    seven = _events(vault.root)
+    _put_events(vault.root, five)
+    records = _records(vault)
+    stage(vault.next, NEW)
+    arguments = [command, str(vault.root), str(vault.state)]
+    if command == "publish":
+        arguments.insert(2, str(vault.next))
+
+    with _unreadable_metadata(vault.state / record, code):
+        assert fvp.main(arguments) == 10
+    assert _records(vault) == records
+    assert fvp.main(arguments) == 10  # readable again, and still known
+    assert _records(vault) == records
+    _put_events(vault.root, seven)
+    assert fvp.main(["start", str(vault.root), str(vault.state)]) == 0
+
+
+@pytest.mark.parametrize("record", EVIDENCE)
+def test_evidence_that_is_a_dangling_link_is_not_missing(vault: Vault, record: str) -> None:
+    vault.publish()
+    path = vault.state / record
+    path.unlink(missing_ok=True)
+    path.symlink_to(vault.state / "not-there")
+    for _ in range(2):
+        assert fvp.main(["start", str(vault.root), str(vault.state)]) == 10
+        assert path.is_symlink()
+
+
+def test_unreadable_vault_root_is_not_a_first_install(vault: Vault) -> None:
+    """Even when nothing on record holds an event."""
+
+    assert _checkpoint(vault).event_count == 0
+    with _unreadable_metadata(vault.root, errno.EIO):
+        assert fvp.main(["start", str(vault.root), str(vault.state)]) == 10
+    assert not (vault.state / "sync-start.json").exists()
+
+
+@pytest.mark.parametrize("fault", ["EIO", "dangling"])
+def test_checkpoint_command_does_not_replace_an_anchor_it_cannot_read(
+    vault: Vault, tmp_path: Path, fault: str
+) -> None:
+    out = tmp_path / "anchor.json"
+    command = ["checkpoint", str(vault.root), "--out", str(out)]
+    if fault == "dangling":
+        out.symlink_to(tmp_path / "not-there")
+        assert fvp.main(command) == 10
+        assert out.is_symlink()
+        return
+    assert fvp.main(command) == 0
+    anchor = out.read_bytes()
+    append_access(vault.root, 1)
+    with _unreadable_metadata(out, errno.EIO):
+        assert fvp.main(command) == 10
+    assert out.read_bytes() == anchor
+
+
+def test_rollback_stops_at_a_backup_it_cannot_read(vault: Vault) -> None:
+    """Taken for absent, the old content would stay in the backup and the journal would go."""
+
+    content = vault.content()
+    _die_in_publish(vault, "verified")
+    journal = json.loads((vault.state / "journal.json").read_text(encoding="utf-8"))
+    backup = vault.state / "rollback" / journal["generation"] / "memories"
+    with _unreadable_metadata(backup, errno.EIO):
+        assert _recover(vault) == 11
+    assert _phase(vault) == "publishing"
+    assert _recover(vault) == 0
+    assert vault.content() == content
+    vault.assert_usable()
+
+
+# -- the check after a sync ----------------------------------------------------
+
+
+@pytest.mark.parametrize("record", ["checkpoint.json", "sync-start.json"])
+def test_finish_checks_every_record(vault: Vault, record: str) -> None:
+    command = ["finish", str(vault.root), str(vault.state), "--require-nonzero"]
+    five = _seven_known_to(vault, record)
+    for name in {"checkpoint.json", "sync-start.json"} - {record}:
+        weaker = fvp.Checkpoint.of(vault.committed[:5])
+        fvp._write_json(vault.state / name, fvp.asdict(weaker))
+    assert fvp.main(command) == 0
+    with _unreadable_metadata(vault.state / record, errno.EIO):
+        assert fvp.main(command) == 10
+    _put_events(vault.root, five)
+    assert fvp.main(command) == 10
+
+
+def test_finish_needs_the_checkpoint_of_the_publish(vault: Vault) -> None:
+    """No evidence at all is not evidence that the history was kept."""
+
+    command = ["finish", str(vault.root), str(vault.state)]
+    assert fvp.main(command) == 0
+    assert fvp.main([*command, "--require-nonzero"]) == 10  # it holds no events
+    (vault.state / "checkpoint.json").unlink()
+    assert fvp.main(command) == 10
+
+
+# -- counting for the shrink guard ---------------------------------------------
+
+
+def test_count_tells_an_absent_directory_from_one_it_cannot_read(
+    vault: Vault, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    memories = vault.root / "memories"
+    (memories / "note.txt").write_text("not a memory", encoding="utf-8")
+    (memories / "folder.md").mkdir()
+    assert fvp.main(["count", str(memories)]) == 0
+    assert capsys.readouterr().out == "2\n"
+    assert fvp.main(["count", str(tmp_path / "absent")]) == 0
+    assert capsys.readouterr().out == "0\n"
+
+    (tmp_path / "dangling").symlink_to(tmp_path / "absent")
+    (tmp_path / "file").write_text("", encoding="utf-8")
+    for name in ("dangling", "file"):
+        assert fvp.main(["count", str(tmp_path / name)]) == 11
+    with _unreadable_metadata(memories, errno.EIO):
+        assert fvp.main(["count", str(memories)]) == 11
+    assert capsys.readouterr().out == ""
 
 
 # -- the check before a sync ---------------------------------------------------

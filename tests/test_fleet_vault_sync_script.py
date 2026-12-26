@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -15,6 +16,7 @@ from tests.fleet_vault_sync_fixtures import (
     LEGACY,
     LEGACY_SHA256,
     ROOT,
+    SOURCES,
     SyncHost,
     append_access,
     hashes,
@@ -376,10 +378,14 @@ def test_events_committed_during_a_killed_sync_are_not_forgotten(
     seven, committed = _events(host.vault), hashes(host.vault)
 
     _put_events(host.vault, five)
+    records = {path.name: path.read_bytes() for path in host.state.glob("*.json")}
+    calls = tmp_path / "calls.log"
+    _record_remote_calls(host, calls)
     for _ in range(2):
         result = host.run(CANDIDATE)
         assert result.returncode == 10, result.stdout + result.stderr
-        assert (host.state / "journal.json").exists()
+        assert not calls.exists(), calls.read_text()
+        assert {path.name: path.read_bytes() for path in host.state.glob("*.json")} == records
     _put_events(host.vault, seven)
     _ok(host, CANDIDATE)
     assert hashes(host.vault) == committed
@@ -416,6 +422,119 @@ def test_forked_chain_stops_before_any_remote_call(
     assert "rsync" in calls.read_text() and "ssh" in calls.read_text()  # the log does work
     assert (host.authority / "_candidates" / "remember" / "local.md").is_file()
     assert hashes(host.vault) == committed
+
+
+_LOADS_PUBLISHER = """
+import importlib.util, os, sys
+from pathlib import Path
+from tests.fleet_vault_sync_fixtures import append_access
+spec = importlib.util.spec_from_file_location("publisher", {publisher!r})
+publisher = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = publisher
+spec.loader.exec_module(publisher)
+"""
+
+_CANNOT_STAT_START = """
+def failing(real):
+    def call(target, *args, **kwargs):
+        if str(target).endswith("/sync-start.json"):
+            raise OSError(5, "Input/output error", str(target))
+        return real(target, *args, **kwargs)
+    return call
+os.stat, os.lstat = failing(os.stat), failing(os.lstat)
+sys.exit(publisher.main())
+"""
+
+_LOSES_EVENTS = """
+if sys.argv[1] != "publish":
+    sys.exit(publisher.main())
+root = Path(sys.argv[2])
+names = ("events.jsonl", "events.state.json")
+five = {{name: (root / name).read_bytes() for name in names}}
+append_access(root, 2)  # committed during the pull: START does not know them
+for name in names:
+    Path({saved!r}, name).write_bytes((root / name).read_bytes())
+def swap():
+    for name, data in five.items():
+        (root / name).write_bytes(data)
+real = publisher.publish
+def publish(*args, **kwargs):
+    return real(*args, on_step=lambda step: swap() if step == {step!r} else None, **kwargs)
+publisher.publish = publish
+status = publisher.main()
+if {step!r} == "returned":  # the publish is over and its lock is free
+    assert status == 0
+    swap()
+sys.exit(status)
+"""
+
+
+def _publisher(path: Path, body: str, **values: str) -> dict[str, str]:
+    """A publisher with a fault in it, as the settings of a run."""
+
+    source = str(ROOT / "scripts" / "fleet_vault_publish.py")
+    path.write_text((_LOADS_PUBLISHER + body).format(publisher=source, **values), encoding="utf-8")
+    sources = os.pathsep.join(map(str, (ROOT, *SOURCES)))
+    return {"FLEET_SYNC_PUBLISHER": str(path), "PYTHONPATH": sources}
+
+
+def test_unreadable_start_record_stops_before_any_remote_call(
+    host: SyncHost, tmp_path: Path
+) -> None:
+    """An I/O error on the strongest record must not turn 5 of 7 events into the baseline."""
+
+    _ok(host, CANDIDATE)
+    append_access(host.vault, 5)
+    _ok(host, CANDIDATE)
+    five = _events(host.vault)
+    append_access(host.vault, 2)
+    rsync = (host.stubs / "rsync").read_text(encoding="utf-8")
+    _fail_transport(host, "view", 23)
+    assert host.run(CANDIDATE).returncode == 20
+    (host.stubs / "rsync").write_text(rsync, encoding="utf-8")
+    records = {path.name: path.read_bytes() for path in host.state.glob("*.json")}
+    assert _count(host.state / "sync-start.json") == 7
+    assert _count(host.state / "checkpoint.json") == 5
+    _put_events(host.vault, five)
+    (host.vault / "_candidates" / "remember" / "local.md").write_text("local\n")
+    calls = tmp_path / "calls.log"
+    _record_remote_calls(host, calls)
+
+    for extra in (_publisher(tmp_path / "eio.py", _CANNOT_STAT_START), {}):
+        result = host.run(CANDIDATE, **extra)
+        assert result.returncode == 10, result.stdout + result.stderr
+        assert not calls.exists(), calls.read_text()
+        assert {path.name: path.read_bytes() for path in host.state.glob("*.json")} == records
+    assert not (host.authority / "_candidates" / "remember" / "local.md").exists()
+
+
+@pytest.mark.parametrize("step", ["committed", "returned"])
+def test_events_lost_after_the_commit_fail_the_same_run(
+    host: SyncHost, tmp_path: Path, step: str
+) -> None:
+    """START knows 5 events, the publish saw 7. Ending with 5 is not "kept 7 events"."""
+
+    _ok(host, CANDIDATE)
+    append_access(host.vault, 5)
+    saved = tmp_path / "seven"
+    saved.mkdir()
+    extra = _publisher(tmp_path / "losing.py", _LOSES_EVENTS, step=step, saved=str(saved))
+    result = host.run(CANDIDATE, **extra)
+    assert len(hashes(host.vault)) == 5
+    assert result.returncode == 10, result.stdout + result.stderr
+    assert " FAIL " in result.stdout and " ok " not in result.stdout
+    assert "kept 7" not in result.stdout
+
+    calls = tmp_path / "calls.log"
+    _record_remote_calls(host, calls)
+    result = host.run(CANDIDATE)
+    assert result.returncode == 10, result.stdout + result.stderr
+    assert not calls.exists(), calls.read_text()
+
+    _put_events(host.vault, _events(saved))
+    _ok(host, CANDIDATE)
+    assert len(hashes(host.vault)) == 7
+    assert _count(host.state / "checkpoint.json") == 7
 
 
 def test_vanished_vault_stops_before_any_remote_call(host: SyncHost, tmp_path: Path) -> None:
@@ -483,6 +602,53 @@ def test_local_failure_has_its_own_status_and_one_fail_line(
     if fault == "copy":
         assert "cp: boom" in result.stderr  # the original error is not swallowed
     assert not (host.vault / "memories" / "m50.md").exists()
+    assert hashes(host.vault) == committed
+
+
+@pytest.mark.parametrize(
+    ("fault", "code"),
+    [
+        ("ls", 5),  # nothing depends on ls any more, so the guard itself refuses
+        pytest.param(
+            "unreadable",
+            6,
+            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads every directory"),
+        ),
+        ("not-a-directory", 6),
+    ],
+)
+def test_uncounted_memories_do_not_switch_the_shrink_guard_off(
+    host: SyncHost, fault: str, code: int
+) -> None:
+    """12 memories may not become 1 because the 12 could not be counted."""
+
+    _ok(host, CANDIDATE)
+    committed = append_access(host.vault, 2)
+    host.publish_view({"m0": "never published"})
+    live = host.vault / "memories"
+    if fault == "ls":
+        _stub_failing(host, "ls", "/fleet-vault/memories")
+    else:  # after the staging copy, so that the count is the first to notice
+        change = f"chmod 300 '{live}'"
+        if fault == "not-a-directory":
+            change = f"mv '{live}' '{live}.away'; ln -s '{live}.nowhere' '{live}'"
+        stub = host.stubs / "rsync"
+        body = stub.read_text(encoding="utf-8").removeprefix("#!/bin/bash\n")
+        guard = f'case "$*" in *"/concepts/"*) {change} ;; esac\n'
+        stub.write_text(f"#!/bin/bash\n{guard}{body}", encoding="utf-8")
+    result = host.run(CANDIDATE)
+    if fault == "unreadable" and live.exists():
+        live.chmod(0o700)
+
+    assert result.returncode == code, result.stdout + result.stderr
+    failures = [line for line in result.stdout.splitlines() if " FAIL " in line]
+    assert len(failures) == 1 and " ok " not in result.stdout, result.stdout
+    if fault == "not-a-directory":
+        assert live.is_symlink()
+        live = live.with_name("memories.away")
+    else:
+        assert "12 -> 1" in failures[0] or code == 6
+    assert {path.stem for path in live.glob("*.md")} == set(VIEW)
     assert hashes(host.vault) == committed
 
 
