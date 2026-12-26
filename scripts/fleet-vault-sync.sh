@@ -20,8 +20,9 @@
 #                      kept" is true of any history, so such a run proves nothing. Not for the first install.
 #
 # Exit status: 0 done, 2 bad argument or setting, 3 empty mirror, 4 index build failed, 5 mirror shrank, 6 a local step
-# failed before anything was published, 10-13 only for what fleet_vault_publish.py means by them (see there), 20 an rsync
-# or ssh call failed (its own status is in the FAIL line). Every failure writes one FAIL line.
+# failed before anything was published (candidates may have been sent by then, see step 4), 10-13 only for what
+# fleet_vault_publish.py means by them (see there), 20 an rsync or ssh call failed (its own status is in the FAIL line).
+# Every failure writes one FAIL line.
 set -euo pipefail
 log() { echo "$(date -u +%FT%TZ) $*"; }
 failed=; stage="setup"; unhandled=6
@@ -148,46 +149,50 @@ rm -f "$NEXT/.rebuild.err"
 #    _candidates/proposals/*.json. Forward new ones to the authority (append-only, never overwrite), then mirror the
 #    authority's _candidates so candidates_stats matches what fleet-memory reports. Proposals go to a separate
 #    authority dir (proposals-memfw/) for manual review: no authority-side consumer for that json format yet.
+#    The ledger has a candidate as pending before it is sent. If this script stops before it can note the result, the
+#    next run looks for the file at the authority. If it is not there, it was consumed or never arrived, and sending it
+#    again could bring back a candidate that was already decided on: it is held, with a WARN line in every run.
 stage="candidates"
 LEDGER=$BASE/fleet-vault-forwarded.txt; touch "$LEDGER"
-fwd() {  # fwd <local subdir> <remote subdir> <glob>
-  local d="$DST/_candidates/$1" f list
+ledger() { "$PY" -I "$PUBLISHER" ledger "$LEDGER" "$@"; }  # ledger <action> <arguments...>
+# files that came FROM the authority are recorded too and never forwarded back (else an approved/rejected candidate could
+# reappear); one that cannot be recorded must not reach the mirror, where the next run would take it for a local one
+pull_candidates() {
+  mkdir -p "$NEXT/_candidates"
+  remote "pull of the candidates" rsync -a --delete -e "$SSH" "$RC/" "$NEXT/_candidates/"
+  held=$(ledger record "$NEXT/_candidates") || fail 6 "cannot record the pulled candidates in the forwarding ledger"
+}
+fwd() {  # fwd <local subdir> <remote subdir> <suffix>
+  local d="$DST/_candidates/$1" list
   [ -d "$d" ] || return 0
-  list=$(cd "$d" || exit; for f in $3; do
-    [ -f "$f" ] || continue
-    rc=0; grep -qxF "$1/$f" "$LEDGER" || rc=$?   # 1 = not in the ledger, more = the ledger was not searched
-    [ "$rc" -le 1 ] || exit "$rc"
-    [ "$rc" -eq 0 ] || echo "$f"
-  done) || fail 6 "cannot look up $1 in the forwarding ledger"
+  list=$(ledger begin "$1" "$d" "$3") || fail 6 "cannot record $1 as pending in the forwarding ledger; none was sent"
   [ -n "$list" ] || return 0
   remote "forwarding of $1" rsync -a --ignore-existing -e "$SSH" --files-from=- "$d/" "$RC/$2/" <<<"$list"
-  printf '%s\n' "$list" | sed "s|^|$1/|" >> "$LEDGER"
+  ledger sent "$1" <<<"$list" || fail 6 "$1 was sent to the authority, but the forwarding ledger still has it as pending"
   log "forwarded $(printf '%s\n' "$list" | wc -l | tr -d ' ') $1 -> authority $2"
 }
+held=$(ledger pending) || fail 6 "cannot read the forwarding ledger"
 if [ -d "$DST" ]; then
   remote "candidate directory" $SSH "${RC%%:*}" "mkdir -p '${RC#*:}/proposals-memfw'"
-  fwd remember remember '*.md'
-  fwd proposals proposals-memfw '*.json'
+  [ -z "$held" ] || pull_candidates   # settles what an earlier run left pending, before anything else is sent
+  fwd remember remember .md
+  fwd proposals proposals-memfw .json
 fi
-mkdir -p "$NEXT/_candidates"
-remote "pull of the candidates" rsync -a --delete -e "$SSH" "$RC/" "$NEXT/_candidates/"
-# files that came FROM the authority are never forwarded back (else an approved/rejected candidate could reappear)
-# and one that cannot be recorded must not reach the mirror, where the next run would take it for a local one
-if [ -d "$NEXT/_candidates/remember" ]; then
-  pulled=$(cd "$NEXT/_candidates" && find remember -type f)
-  rc=0; unrecorded=$(printf '%s\n' "$pulled" | grep -vxF -f "$LEDGER") || rc=$?   # 1 = all are recorded
-  [ "$rc" -le 1 ] || fail 6 "cannot compare the pulled candidates with the forwarding ledger (exit $rc)"
-  [ -z "$unrecorded" ] || printf '%s\n' "$unrecorded" >> "$LEDGER"
-fi
+pull_candidates
+[ -z "$held" ] || while IFS= read -r name; do
+  log "WARN not sent again: $name may have reached the authority already; settle it in $LEDGER"
+done <<<"$held"
 # 5. publish. Local-only candidates, staged dreams and _okf_proposals stay where they are: _candidates is merged file
 #    by file, and only files the authority had (last mirror or ledger) and dropped are deleted.
 since=(); [ -f "$START" ] && since=(--since "$START")
-publisher "publish" publish "$DST" "$NEXT" "$STATE" ${since[@]+"${since[@]}"} --forwarded "$LEDGER"
+# what the publish kept stays in this variable: a file could be replaced between here and the last check
+published=$("$PY" -I "$PUBLISHER" publish "$DST" "$NEXT" "$STATE" ${since[@]+"${since[@]}"} --forwarded "$LEDGER") ||
+  { rc=$?; fail "$rc" "publish (exit $rc)"; }
 stage="cleanup after the publish"; unhandled=13
 rm -rf "$NEXT"
-# against checkpoint.json as well as START: only the former knows the events committed while this run was pulling
-# the success line gives the count of this check, not the one the publish saw
-kept=$("$PY" -I "$PUBLISHER" finish "$DST" "$STATE" ${nonzero[@]+"${nonzero[@]}"}) ||
+# the chain and checkpoint.json must both cover START and what the publish kept, which includes the events committed
+# while this run was pulling. The success line gives the count of this check
+kept=$("$PY" -I "$PUBLISHER" finish "$DST" "$STATE" --published "$published" ${nonzero[@]+"${nonzero[@]}"}) ||
   { rc=$?; fail "$rc" "history check after publish (exit $rc)"; }
-rm -f "$START"   # used up: checkpoint.json now covers at least these events
+rm -f "$START" "$STATE/published.json"   # used up: finish has checked that checkpoint.json covers these events
 log "ok memories=$n_new (was $n_old) concepts=$n_concepts; published; $kept"

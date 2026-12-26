@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -782,7 +783,7 @@ def _unreadable_metadata(path: Path, code: int) -> Iterator[None]:
         yield
 
 
-EVIDENCE = ["checkpoint.json", "sync-start.json", "journal.json"]
+EVIDENCE = ["checkpoint.json", "sync-start.json", "published.json", "journal.json"]
 
 
 def _seven_known_to(vault: Vault, record: str) -> dict[str, bytes]:
@@ -906,14 +907,22 @@ def test_rollback_stops_at_a_backup_it_cannot_read(vault: Vault) -> None:
 # -- the check after a sync ----------------------------------------------------
 
 
+def _finish(vault: Vault, published: Any, *options: str) -> list[str]:
+    """The command line of ``finish`` with ``published`` as what the publish returned."""
+
+    receipt = json.dumps(fvp.asdict(published))
+    return ["finish", str(vault.root), str(vault.state), "--published", receipt, *options]
+
+
 @pytest.mark.parametrize("record", ["checkpoint.json", "sync-start.json"])
 def test_finish_checks_every_record(vault: Vault, record: str) -> None:
-    command = ["finish", str(vault.root), str(vault.state), "--require-nonzero"]
+    weaker = fvp.Checkpoint.of(vault.committed[:5])
+    command = _finish(vault, weaker, "--require-nonzero")
     five = _seven_known_to(vault, record)
     for name in {"checkpoint.json", "sync-start.json"} - {record}:
-        weaker = fvp.Checkpoint.of(vault.committed[:5])
         fvp._write_json(vault.state / name, fvp.asdict(weaker))
-    assert fvp.main(command) == 0
+    # START may only be dropped once checkpoint.json covers it, even if the chain is whole.
+    assert fvp.main(command) == (0 if record == "checkpoint.json" else 10)
     with _unreadable_metadata(vault.state / record, errno.EIO):
         assert fvp.main(command) == 10
     _put_events(vault.root, five)
@@ -923,11 +932,68 @@ def test_finish_checks_every_record(vault: Vault, record: str) -> None:
 def test_finish_needs_the_checkpoint_of_the_publish(vault: Vault) -> None:
     """No evidence at all is not evidence that the history was kept."""
 
-    command = ["finish", str(vault.root), str(vault.state)]
+    command = _finish(vault, _checkpoint(vault))
     assert fvp.main(command) == 0
     assert fvp.main([*command, "--require-nonzero"]) == 10  # it holds no events
     (vault.state / "checkpoint.json").unlink()
     assert fvp.main(command) == 10
+
+
+def _forked(vault: Vault, five: dict[str, bytes]) -> None:
+    """Replace events 6 and 7 with two others, and let checkpoint.json agree with them."""
+
+    _put_events(vault.root, five)
+    append_access(vault.root, 2)
+    forked = fvp.Checkpoint.of(hashes(vault.root))
+    fvp._write_json(vault.state / "checkpoint.json", fvp.asdict(forked))
+
+
+@pytest.mark.parametrize("fault", ["checkpoint", "both", "forked"])
+def test_finish_holds_the_records_against_what_the_publish_returned(
+    vault: Vault, capsys: pytest.CaptureFixture[str], fault: str
+) -> None:
+    """The publish kept 7 events. The files on disk cannot vouch for themselves."""
+
+    five = _events(vault.root)
+    assert fvp.main(["start", str(vault.root), str(vault.state)]) == 0
+    vault.committed += append_access(vault.root, 2)
+    published = vault.publish()
+    seven = _events(vault.root)
+    assert published.event_count == 7
+    start, latest = vault.state / "sync-start.json", vault.state / "checkpoint.json"
+    if fault == "forked":
+        _forked(vault, five)
+    else:
+        shutil.copy2(start, latest)
+        if fault == "both":
+            _put_events(vault.root, five)
+    capsys.readouterr()
+    assert fvp.main(_finish(vault, published, "--require-nonzero")) == 10
+    output = capsys.readouterr()
+    assert output.out == "" and "HISTORY: " in output.err
+    assert fvp.Checkpoint.load(start).event_count == 5
+
+    # What the publish returned outlives the process, so the next run knows the 7 as well.
+    code = 0 if fault == "checkpoint" else 10
+    assert fvp.main(["start", str(vault.root), str(vault.state)]) == code
+    if fault == "both":
+        _put_events(vault.root, seven)
+        assert fvp.main(["start", str(vault.root), str(vault.state)]) == 0
+
+
+@pytest.mark.parametrize("receipt", ["", "{}", "[]", '{"event_count": 5}', "kept 5 events"])
+def test_finish_refuses_an_unusable_receipt(vault: Vault, receipt: str) -> None:
+    command = _finish(vault, _checkpoint(vault))
+    command[command.index("--published") + 1] = receipt
+    assert fvp.main(command) == 10
+
+
+def test_publish_prints_the_checkpoint_it_kept(
+    vault: Vault, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stage(vault.next, NEW)
+    assert fvp.main(["publish", str(vault.root), str(vault.next), str(vault.state)]) == 0
+    assert fvp.Checkpoint.parse(json.loads(capsys.readouterr().out)) == _checkpoint(vault)
 
 
 @contextlib.contextmanager
@@ -954,8 +1020,8 @@ def test_finish_checks_the_checkpoint_it_reports(
 ) -> None:
     """5 -> 7 -> 5: a second read of the record must not decide what is checked."""
 
-    command = ["finish", str(vault.root), str(vault.state), "--require-nonzero"]
     five = _events(vault.root)
+    command = _finish(vault, fvp.Checkpoint.of(vault.committed), "--require-nonzero")
     assert fvp.main(["start", str(vault.root), str(vault.state)]) == 0
     vault.committed += append_access(vault.root, 2)
     vault.publish()
@@ -980,7 +1046,7 @@ def test_finish_checks_the_checkpoint_it_reports(
 def test_finish_does_not_pass_require_nonzero_without_any_record(vault: Vault) -> None:
     """``all([])`` is true, so records that vanish must not count as nonzero ones."""
 
-    command = ["finish", str(vault.root), str(vault.state), "--require-nonzero"]
+    command = _finish(vault, _checkpoint(vault), "--require-nonzero")
     latest, start = vault.state / "checkpoint.json", vault.state / "sync-start.json"
     assert fvp.main(["start", str(vault.root), str(vault.state)]) == 0
     assert _checkpoint(vault).event_count == 0
@@ -1140,12 +1206,13 @@ def _killed_after(seconds: float, processes: list[subprocess.Popen[str]]) -> Ite
 
 
 def test_a_stuck_writer_cannot_block_the_reader() -> None:
-    code = "import time; print('ready', flush=True); time.sleep(20)"
+    code = "import time; print('ready', flush=True); time.sleep(120)"
     with subprocess.Popen(
         [sys.executable, "-c", code], stdout=subprocess.PIPE, text=True
     ) as process:
         assert process.stdout is not None
-        assert process.stdout.readline() == "ready\n"
+        with _killed_after(60, [process]):  # a slow start is not what this is about
+            assert process.stdout.readline() == "ready\n"
         with _killed_after(0.2, [process]):
             assert process.stdout.read() == ""
             assert process.wait(timeout=10) < 0  # by the signal, not by finishing
@@ -1219,6 +1286,104 @@ def test_writer_blocked_by_a_publish_commits_after_it(vault: Vault) -> None:
 
 
 # -- candidates ----------------------------------------------------------------
+
+
+SENT = "remember/sent.md\n"
+
+
+def _ledger(path: Path, *arguments: str) -> int:
+    return int(fvp.main(["ledger", str(path), *arguments]))
+
+
+@pytest.mark.parametrize(
+    "damaged",
+    ["remember/part", "pending remember/a.md", "part\n", "\n", "pending \n", "remember/\n"],
+)
+@pytest.mark.parametrize("command", ["pending", "begin", "sent", "record"])
+def test_damaged_ledger_is_refused_and_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damaged: str, command: str
+) -> None:
+    ledger = tmp_path / "ledger.txt"
+    ledger.write_text(SENT + damaged, encoding="utf-8")
+    (tmp_path / "remember").mkdir()
+    (tmp_path / "remember" / "x.md").write_text("x")
+    arguments = {
+        "pending": [],
+        "begin": ["remember", str(tmp_path / "remember"), ".md"],
+        "sent": ["remember"],
+        "record": [str(tmp_path)],
+    }[command]
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"x.md\n")))
+    assert _ledger(ledger, command, *arguments) == 6
+    assert ledger.read_text(encoding="utf-8") == SENT + damaged
+
+
+@pytest.mark.parametrize("fault", ["fsync", "replace", "write"])
+def test_ledger_write_that_fails_keeps_the_old_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """A full disk may cost the update, never a record that was already there."""
+
+    ledger = tmp_path / "ledger.txt"
+    ledger.write_text(SENT, encoding="utf-8")
+    (tmp_path / "x.md").write_text("x")
+
+    def full(*args: Any) -> None:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    with monkeypatch.context() as patch:
+        if fault == "write":  # what a full disk leaves: a part of the new file
+            (tmp_path / "ledger.txt.tmp").mkdir()
+        else:
+            patch.setattr(fvp.os, fault, full)
+        assert _ledger(ledger, "begin", "remember", str(tmp_path), ".md") == 6
+        assert ledger.read_text(encoding="utf-8") == SENT
+
+
+def test_ledger_takes_a_candidate_from_pending_to_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfdbinary: pytest.CaptureFixture[bytes]
+) -> None:
+    ledger, local = tmp_path / "ledger.txt", tmp_path / "local"
+    ledger.write_text(SENT, encoding="utf-8")
+    local.mkdir()
+    for name in ("sent.md", "a b.md", "\u5019\u9009\u2028.md", ".hidden.md", "other.json"):
+        (local / name).write_text(name, encoding="utf-8")
+    begin = ("begin", "remember", str(local), ".md")
+    assert _ledger(ledger, *begin) == 0
+    new = capfdbinary.readouterr().out
+    assert new.decode().split("\n") == ["a b.md", "\u5019\u9009\u2028.md", ""]
+    assert "pending remember/a b.md\n" in ledger.read_text(encoding="utf-8")
+    assert _ledger(ledger, *begin) == 0
+    assert capfdbinary.readouterr().out == b""  # pending is not offered again
+
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"a b.md\n")))
+    assert _ledger(ledger, "sent", "remember") == 0
+    assert _ledger(ledger, "pending") == 0
+    assert capfdbinary.readouterr().out.decode() == "remember/\u5019\u9009\u2028.md\n"
+
+    pulled = tmp_path / "pulled"
+    (pulled / "remember").mkdir(parents=True)
+    (pulled / "remember" / "\u5019\u9009\u2028.md").write_text("it did arrive")
+    (pulled / "remember" / "theirs.md").write_text("theirs")
+    assert _ledger(ledger, "record", str(pulled)) == 0
+    assert capfdbinary.readouterr().out == b""
+    text = ledger.read_text(encoding="utf-8")
+    assert "pending" not in text and "remember/theirs.md\n" in text
+
+
+def test_pending_candidate_is_not_deleted_from_the_live_vault(vault: Vault, tmp_path: Path) -> None:
+    """It may never have arrived, and then the local file is the only copy."""
+
+    ledger = tmp_path / "ledger.txt"
+    ledger.write_text(SENT + "pending remember/unsure.md\n", encoding="utf-8")
+    remember = vault.root / "_candidates" / "remember"
+    remember.mkdir(parents=True)
+    for name in ("sent.md", "unsure.md"):
+        (remember / name).write_text(name, encoding="utf-8")
+    stage(vault.next, NEW)
+    (vault.next / "_candidates").mkdir()
+    fvp.publish(vault.root, vault.next, vault.state, forwarded=ledger)
+    assert {path.name for path in remember.iterdir()} == {"unsure.md"}
 
 
 def test_candidate_staged_during_the_publish_is_kept(vault: Vault, tmp_path: Path) -> None:

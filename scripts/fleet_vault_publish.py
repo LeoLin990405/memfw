@@ -12,8 +12,11 @@ the vault lock every memfw writer takes.
     publish VAULT STAGED STATE_DIR    replace the content, or change nothing
     recover VAULT STATE_DIR           undo a publish that was killed half-way
     start VAULT STATE_DIR             before a sync: recover, check, record the chain
-    finish VAULT STATE_DIR            after a sync: check the chain against every record
+    finish VAULT STATE_DIR --published CHECKPOINT
+                                      after a sync: check the chain against every record
+                                      and against what ``publish`` printed
     count DIRECTORY                   number of memories in it; 0 only if it is absent
+    ledger FILE ACTION ...            the candidates that were sent, see ``_read_ledger``
 
 A replacement of several names is not atomic. ``STATE_DIR/journal.json`` is
 written before the first rename and the old content is kept until the commit
@@ -23,16 +26,18 @@ has checked the directory and the history. Events are never rolled back. A
 reader that takes no lock can see new and old content mixed during the renames;
 see ``_replace``.
 
-The journal, ``checkpoint.json`` and ``sync-start.json`` are all evidence that
-events existed. None is removed or replaced before the chain on disk contains
-its events and, for the journal, before ``checkpoint.json`` covers them too. One
-that cannot be read is never taken for one that is not there.
+The journal, ``checkpoint.json``, ``sync-start.json`` and ``published.json`` (left
+by a ``finish`` that failed) are all evidence that events existed. None is
+removed or replaced before the chain on disk contains its events and, for the
+journal, before ``checkpoint.json`` covers them too. One that cannot be read is
+never taken for one that is not there.
 
 Exit status: 0 done, 10 history missing or unverifiable, 11 not published (the
 old content is live, or the journal is kept and ``recover`` must finish), 12
 vault lock not acquired in time, 13 published but the follow-up (checkpoint,
 pruning, candidates) failed; the next sync repeats it. From ``start`` and
 ``recover`` 13 is about an earlier publish that they could not finish recording.
+``ledger`` has only 0 and 6: the ledger is damaged, or was not read or written.
 """
 
 from __future__ import annotations
@@ -46,7 +51,7 @@ import re
 import shutil
 import sys
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -87,6 +92,10 @@ class PublishError(Exception):
 
 class FollowUpError(Exception):
     """The content was published; a repeatable step after the commit failed."""
+
+
+class LedgerError(ValueError):
+    """The forwarding ledger is damaged, or could not be read or written."""
 
 
 @dataclass(frozen=True)
@@ -210,9 +219,15 @@ def read_chain(vault: Path, *, timeout: float = 30.0) -> list[str]:
 
 
 def _write_json(path: Path, value: Any) -> None:
+    _write_file(path, json.dumps(value, sort_keys=True).encode("utf-8"))
+
+
+def _write_file(path: Path, data: bytes) -> None:
+    """All of ``data`` or the old file, whenever this stops."""
+
     temporary = path.with_name(f"{path.name}.tmp")
-    with temporary.open("w", encoding="utf-8") as stream:
-        json.dump(value, stream, sort_keys=True)
+    with temporary.open("wb") as stream:
+        stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, path)
@@ -349,7 +364,8 @@ def _known(path: Path) -> Checkpoint | None:
 def _evidence(state_dir: Path) -> list[Checkpoint]:
     """Every checkpoint an earlier sync left, a sync that did not finish included."""
 
-    known = (_known(state_dir / name) for name in ("checkpoint.json", "sync-start.json"))
+    names = ("checkpoint.json", "sync-start.json", "published.json")
+    known = (_known(state_dir / name) for name in names)
     return [checkpoint for checkpoint in known if checkpoint is not None]
 
 
@@ -438,26 +454,52 @@ def start(
 
 
 def finish(
-    vault: Path, state_dir: Path, *, require_nonzero: bool = False, timeout: float = 30.0
+    vault: Path,
+    state_dir: Path,
+    published: Checkpoint,
+    *,
+    require_nonzero: bool = False,
+    timeout: float = 30.0,
 ) -> Checkpoint:
     """After a sync: the chain must still contain every event the sync has seen.
 
-    ``sync-start.json`` alone is too weak, because it does not know the events
-    committed while the sync was pulling; ``checkpoint.json`` does. That one must
-    be there, since the publish has just written it. Each record is read once:
-    the one returned is the one that was checked, whatever happens to the file.
+    ``published`` is what ``publish`` returned. The caller has kept it in memory,
+    so it does not depend on the files that are checked here. The caller drops
+    ``sync-start.json`` afterwards; therefore ``checkpoint.json`` must cover that
+    one and ``published``, even if the chain is whole. After any failure
+    ``published.json`` hands ``published`` on to the next sync, because both
+    other records may be weaker than it.
     """
+
+    try:
+        return _check_finish(vault, state_dir, published, require_nonzero, timeout)
+    except Exception:
+        try:
+            _write_json(state_dir / "published.json", asdict(published))
+        except OSError as exc:
+            print(f"published.json was not saved, keep this: {published}: {exc}", file=sys.stderr)
+        raise
+
+
+def _check_finish(
+    vault: Path, state_dir: Path, published: Checkpoint, require_nonzero: bool, timeout: float
+) -> Checkpoint:
+    """Each record is read once: the one returned is the one that was checked."""
 
     latest = _known(state_dir / "checkpoint.json")
     if latest is None:
         raise ContinuityError("there is no checkpoint.json, so nothing shows what was kept")
     baseline = _known(state_dir / "sync-start.json")
-    known = [latest] if baseline is None else [latest, baseline]
-    if require_nonzero and not all(checkpoint.event_count for checkpoint in known):
+    seen = [published] if baseline is None else [published, baseline]
+    if require_nonzero and not all(checkpoint.event_count for checkpoint in (latest, *seen)):
         raise ContinuityError("a record of this sync holds no events, so it proves nothing")
     chain = read_chain(vault, timeout=timeout)
-    for checkpoint in known:
+    for checkpoint in (latest, *seen):
         checkpoint.require_prefix_of(chain)
+    # All are prefixes of one chain, so the one with the most events covers the others.
+    needed = max(checkpoint.event_count for checkpoint in seen)
+    if latest.event_count < needed:
+        raise ContinuityError(f"checkpoint.json fell back: {needed} events -> {latest.event_count}")
     return latest
 
 
@@ -590,6 +632,104 @@ def count_memories(directory: Path) -> int:
 
 # -- candidates ----------------------------------------------------------------
 
+#: Local directory of the candidates that are forwarded -> directory at the authority.
+FORWARDED = {"remember": "remember", "proposals": "proposals-memfw"}
+_PENDING = "pending "
+
+
+def _read_ledger(path: Path) -> dict[str, bool]:
+    """The forwarding ledger: ``remember/<file>`` or ``proposals/<file>`` -> still pending?
+
+    The file name is the identity of a candidate. ``pending <entry>`` is written
+    before the candidate is sent, ``<entry>`` once it is known to have been at
+    the authority. In between nobody can tell whether it arrived. A record
+    without its newline was cut off, and one appended to it would be lost.
+    """
+
+    try:
+        text = path.read_bytes().decode("utf-8", "surrogateescape")
+    except OSError as exc:
+        raise LedgerError(f"cannot read {path}: {exc}") from exc
+    *lines, rest = text.split("\n")
+    if rest:
+        raise LedgerError(f"the last record of {path} is incomplete: {rest!r}")
+    entries: dict[str, bool] = {}
+    for number, line in enumerate(lines, 1):
+        entry = line.removeprefix(_PENDING)
+        directory, _, name = entry.partition("/")
+        if directory not in FORWARDED or not name:
+            raise LedgerError(f"line {number} of {path} is not a record: {line!r}")
+        entries[entry] = line.startswith(_PENDING) and entries.get(entry, True)
+    return entries
+
+
+def _write_ledger(path: Path, entries: dict[str, bool]) -> None:
+    if any("\n" in entry for entry in entries):
+        raise LedgerError("a candidate has a line break in its name")
+    text = "".join(f"{_PENDING if wait else ''}{entry}\n" for entry, wait in entries.items())
+    try:
+        _write_file(path, text.encode("utf-8", "surrogateescape"))
+    except OSError as exc:
+        raise LedgerError(f"cannot write {path}: {exc}") from exc
+
+
+def _still_pending(entries: dict[str, bool]) -> list[str]:
+    return sorted(entry for entry, pending in entries.items() if pending)
+
+
+def begin_forwarding(ledger: Path, kind: str, directory: Path, suffix: str) -> list[str]:
+    """Record every new candidate in ``directory`` as pending; only then may it be sent."""
+
+    entries = _read_ledger(ledger)
+    try:
+        names = sorted(
+            entry.name
+            for entry in os.scandir(directory)
+            if entry.name.endswith(suffix) and not entry.name.startswith(".") and entry.is_file()
+        )
+    except OSError as exc:
+        raise LedgerError(f"cannot list {directory}: {exc}") from exc
+    new = [name for name in names if f"{kind}/{name}" not in entries]
+    if new:
+        _write_ledger(ledger, entries | {f"{kind}/{name}": True for name in new})
+    return new
+
+
+def confirm_forwarding(ledger: Path, kind: str, names: Iterable[str]) -> None:
+    """The transport reported success for ``names``."""
+
+    _write_ledger(ledger, _read_ledger(ledger) | {f"{kind}/{name}": False for name in names})
+
+
+def record_authority(ledger: Path, pulled: Path) -> list[str]:
+    """Record what the authority holds, from a copy of its ``_candidates``.
+
+    A pending candidate that is there did arrive. One that is not there may have
+    arrived and been consumed, so it stays pending; those are returned.
+    """
+
+    entries = _read_ledger(ledger)
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    try:
+        remember = pulled / "remember"
+        for directory, _, names in os.walk(remember, onerror=fail) if _present(remember) else ():
+            for name in names:
+                path = Path(directory, name)
+                if path.is_file() and not path.is_symlink():
+                    entries[path.relative_to(pulled).as_posix()] = False
+        for entry in _still_pending(entries):
+            kind, _, name = entry.partition("/")
+            if _present(pulled / FORWARDED[kind] / name):
+                entries[entry] = False
+    except OSError as exc:
+        raise LedgerError(f"cannot list {pulled}: {exc}") from exc
+    if entries != _read_ledger(ledger):
+        _write_ledger(ledger, entries)
+    return _still_pending(entries)
+
 
 def _files(root: Path) -> set[str]:
     return {
@@ -624,11 +764,8 @@ def _merge_candidates(vault: Path, staged: Path, state_dir: Path, forwarded: Pat
         shutil.copy2(origin, temporary)
         os.replace(temporary, live)
     if forwarded is not None and forwarded.exists():
-        previous |= {
-            line
-            for line in forwarded.read_text(encoding="utf-8").splitlines()
-            if line.startswith(("remember/", "proposals/"))
-        }
+        # A pending one may never have arrived, so the live file may be the only copy.
+        previous |= {entry for entry, pending in _read_ledger(forwarded).items() if not pending}
     for name in previous - current:
         if not name.startswith("dream/") and ".." not in Path(name).parts:
             (target / name).unlink(missing_ok=True)
@@ -636,6 +773,23 @@ def _merge_candidates(vault: Path, staged: Path, state_dir: Path, forwarded: Pat
 
 
 # -- command line --------------------------------------------------------------
+
+
+def _ledger_command(args: argparse.Namespace) -> None:
+    names: list[str] = []
+    if args.action == "pending":
+        names = _still_pending(_read_ledger(args.ledger))
+    elif args.action == "begin":
+        names = begin_forwarding(args.ledger, args.kind, args.directory, args.suffix)
+    elif args.action == "sent":
+        lines = sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\n")
+        confirm_forwarding(args.ledger, args.kind, filter(None, lines))
+    else:
+        names = record_authority(args.ledger, args.pulled)
+    sys.stdout.flush()
+    for name in names:  # bytes, because the locale may not be able to encode the name
+        sys.stdout.buffer.write(name.encode("utf-8", "surrogateescape") + b"\n")
+    sys.stdout.buffer.flush()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -658,7 +812,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             command.add_argument("state_dir", type=Path)
             if name in ("start", "finish"):
                 command.add_argument("--require-nonzero", action="store_true")
+            if name == "finish":
+                command.add_argument("--published", required=True, help="the output of publish")
     commands.add_parser("count").add_argument("directory", type=Path)
+    ledger = commands.add_parser("ledger")
+    ledger.add_argument("ledger", type=Path)
+    actions = ledger.add_subparsers(dest="action", required=True)
+    actions.add_parser("pending", help="print what may or may not have arrived")
+    begin = actions.add_parser("begin", help="record new candidates as pending and print them")
+    sent = actions.add_parser("sent", help="the names on stdin have arrived")
+    for action in (begin, sent):
+        action.add_argument("kind", choices=FORWARDED)
+    begin.add_argument("directory", type=Path)
+    begin.add_argument("suffix")
+    record = actions.add_parser("record", help="record a copy of the authority's candidates")
+    record.add_argument("pulled", type=Path)
     args = parser.parse_args(argv)
     try:
         if args.command == "recover":
@@ -672,15 +840,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             print(f"{now.event_count} events, head {now.last_hash}" if now else "no vault yet")
         elif args.command == "finish":
+            try:
+                published = Checkpoint.parse(json.loads(args.published))
+            except (ValueError, TypeError, KeyError) as exc:
+                raise ContinuityError(f"unusable --published: {exc!r}") from exc
             kept = finish(
                 args.vault,
                 args.state_dir,
+                published,
                 require_nonzero=args.require_nonzero,
                 timeout=args.timeout,
             )
             print(f"kept {kept.event_count} events, head {kept.last_hash}")
         elif args.command == "count":
             print(count_memories(args.directory))
+        elif args.command == "ledger":
+            _ledger_command(args)
         elif args.command == "publish":
             kept = publish(
                 args.vault,
@@ -690,7 +865,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 forwarded=args.forwarded,
                 timeout=args.timeout,
             )
-            print(f"published; kept {kept.event_count} events, head {kept.last_hash}")
+            print(json.dumps(asdict(kept), sort_keys=True))  # for ``finish --published``
         elif args.command == "checkpoint":
             chain = read_chain(args.vault, timeout=args.timeout)
             if _recorded(args.out):  # an anchor is only ever replaced by a longer one
@@ -706,6 +881,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             chain = read_chain(args.vault, timeout=args.timeout)
             before.require_prefix_of(chain)
             print(f"kept {before.event_count} events, {len(chain) - before.event_count} new")
+    except LedgerError as exc:
+        print(f"LEDGER: {exc}", file=sys.stderr)
+        return 6
     except ContinuityError as exc:
         print(f"HISTORY: {exc}", file=sys.stderr)
         return 10

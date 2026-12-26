@@ -30,7 +30,7 @@ definition), not in this repository.
 | 2 | bad argument, or a setting is missing or points nowhere | fix the call |
 | 3, 5 | the mirror is empty, or below 90 % of the current memories | check the authority |
 | 4 | the index build failed | see the `FAIL` line |
-| 6 | a local step failed before anything was published: a view without `vault.yaml`, a rejected setting, a full disk, memories that cannot be counted, a forwarding ledger that cannot be searched | the `FAIL` line names the step, stderr has the original error; fix that and run again. The live vault still has the old content |
+| 6 | a local step failed before anything was published: a view without `vault.yaml`, a rejected setting, a full disk, memories that cannot be counted, a forwarding ledger that is damaged or cannot be written | the `FAIL` line names the step, stderr has the original error; fix that and run again. The live vault still has the old content, but **candidates may already have reached the authority**, see [Forwarded candidates](#forwarded-candidates) |
 | 10 | history missing, forked, or not verifiable | stop and investigate, see below |
 | 11 | not published | the next run recovers; look at the `FAIL` line if it repeats |
 | 12 | the vault lock was not acquired in time | the next run repeats it |
@@ -45,22 +45,56 @@ the status and stderr the reason. The next run recovers.
 The history is checked before anything is pulled or sent: under one vault lock
 the chain must contain what `journal.json`, `checkpoint.json` and a left-over
 `sync-start.json` recorded. Only then does it become the baseline of this run. The
-publish checks it again, before and after its commit. After that the run compares
-the chain with `checkpoint.json` too, which also covers events committed while it was
-pulling. If the `FAIL` line of an exit 10 says `history check after publish`, the
-new content is already live, but the history is not what the publish saw. The
-event count in the `ok` line comes from this last check.
+publish checks it again, before and after its commit, and returns the checkpoint it
+kept, which also covers events committed while the run was pulling. The run holds
+that one in memory. At the end the chain must contain it, `sync-start.json` and
+`checkpoint.json`, and `checkpoint.json` must cover the other two. Otherwise the
+run exits 10, keeps `sync-start.json` and saves the checkpoint from memory as
+`published.json`, so that the next run checks against it as well. If the `FAIL`
+line of an exit 10 says `history check after publish`, the new content is already
+live, but the history or its records are not what the publish saw. The event count
+in the `ok` line comes from this last check.
 
 A record that exists but cannot be read (an I/O or permission error, a dangling
 link) also ends in exit 10. It is not treated as missing and not overwritten.
 
-After exit 10, do not delete `checkpoint.json`, `sync-start.json` or
-`journal.json` in `fleet-vault-sync-state/` to make the sync run again. They are
-the evidence that events existed; without them any valid chain is accepted, an
-empty one included. Copy the vault and the state directory first, then find out
-what replaced the chain. Once the right chain is back, the next run continues by
+After exit 10, do not delete `checkpoint.json`, `sync-start.json`,
+`published.json` or `journal.json` in `fleet-vault-sync-state/` to make the sync
+run again. They are the evidence that events existed; without them any valid chain
+is accepted, an empty one included. Copy the vault and the state directory first,
+then find out what replaced the chain. Once the right chain is back, the next run continues by
 itself. An interrupted publish has its old content restored even then; only the
 journal stays.
+
+## Forwarded candidates
+
+New local candidates are the only thing the script sends to the authority. The
+ledger `fleet-vault-forwarded.txt` has one line for each candidate, with its file
+name as the identity:
+
+| Line | Meaning |
+|---|---|
+| `pending remember/<file>` | written before the candidate is sent; it may or may not have arrived |
+| `remember/<file>` | it has been at the authority; it is never sent again |
+
+(`proposals/<file>` works the same way.) The ledger is always replaced as a whole.
+
+An exit 6 or 20, or a kill, can come after the candidate has arrived. The next run
+then looks for each `pending` file in the authority's `_candidates`. If it is
+there, it is settled. If not, it either never arrived or has already been approved
+or rejected, and the script cannot tell which. It does not send that candidate
+again, keeps the local file, writes a `WARN not sent again` line in every run and
+goes on with the rest. Look at the authority's review history, then edit the
+ledger while no sync is running:
+
+- it did arrive: remove the word `pending` and the space after it;
+- it never arrived: delete the line, and the next run sends it.
+
+A ledger with an incomplete last line, or a line that is not a record, ends in
+exit 6 before any candidate is sent. If the last line was cut off, find out which
+file it stands for, then complete the line or delete it. A deleted line means
+"never sent". Lines that an older version of the script has already glued together
+(`remember/partremember/x.md`) look like valid records and are not detected.
 
 ## Acceptance of a deployment
 

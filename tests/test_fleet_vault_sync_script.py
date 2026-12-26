@@ -538,7 +538,8 @@ def test_events_lost_after_the_commit_fail_the_same_run(
 
 
 _WEAKENS_THE_CHECKPOINT = """
-root, state = Path(sys.argv[2]), Path(sys.argv[-1])
+root = Path(sys.argv[2])
+state = root.parent / "fleet-vault-sync-state"
 if sys.argv[1] == "publish":
     names = ("events.jsonl", "events.state.json")
     five = {{name: (root / name).read_bytes() for name in names}}
@@ -557,15 +558,61 @@ sys.exit(publisher.main())
 def test_success_line_reports_the_count_that_was_checked_last(
     host: SyncHost, tmp_path: Path
 ) -> None:
-    """The publish saw 7 events, the last check only 5: "kept 7 events" would be false."""
+    """The publish saw 7 events, the last check only 5. No count makes that a success."""
 
     _ok(host, CANDIDATE)
     append_access(host.vault, 5)
     result = host.run(CANDIDATE, **_publisher(tmp_path / "weak.py", _WEAKENS_THE_CHECKPOINT))
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode == 10, result.stdout + result.stderr
+    assert "FAIL history check after publish" in result.stdout
+    assert " ok " not in result.stdout and "kept" not in result.stdout
     assert len(hashes(host.vault)) == 5
-    assert "; published; kept 5 events, head " in result.stdout
-    assert "kept 7" not in result.stdout
+    assert _count(host.state / "sync-start.json") == 5
+
+    # Both files on disk say 5 now. The next run must still know that there were 7.
+    calls = tmp_path / "calls.log"
+    _record_remote_calls(host, calls)
+    result = host.run(CANDIDATE)
+    assert result.returncode == 10, result.stdout + result.stderr
+    assert not calls.exists(), calls.read_text()
+
+
+_ONLY_THE_CHECKPOINT_IS_OLD = """
+if sys.argv[1] == "finish":
+    state = Path(sys.argv[2]).parent / "fleet-vault-sync-state"
+    (state / "checkpoint.json").write_bytes(Path({old!r}).read_bytes())
+sys.exit(publisher.main())
+"""
+
+
+def test_checkpoint_weaker_than_the_start_does_not_use_the_start_up(
+    host: SyncHost, tmp_path: Path
+) -> None:
+    """The chain still has all 5 events, but only START would notice if it fell back to 3."""
+
+    _ok(host, CANDIDATE)
+    append_access(host.vault, 3)
+    _ok(host, CANDIDATE)
+    three, old = _events(host.vault), tmp_path / "old.json"
+    shutil.copy2(host.state / "checkpoint.json", old)
+    committed = append_access(host.vault, 2)
+    extra = _publisher(tmp_path / "old.py", _ONLY_THE_CHECKPOINT_IS_OLD, old=str(old))
+    result = host.run(CANDIDATE, **extra)
+    assert result.returncode == 10, result.stdout + result.stderr
+    assert " FAIL " in result.stdout and " ok " not in result.stdout
+    assert _count(host.state / "checkpoint.json") == 3
+    assert _count(host.state / "sync-start.json") == 5
+
+    five = _events(host.vault)
+    _put_events(host.vault, three)
+    assert host.run(CANDIDATE, "--require-nonzero").returncode == 10
+    _put_events(host.vault, five)
+    _ok(host, CANDIDATE)
+    assert hashes(host.vault)[-2:] == committed
+    assert {path.name for path in host.state.glob("*.json")} == {
+        "authority-candidates.json",
+        "checkpoint.json",
+    }
 
 
 def test_linked_vault_root_stops_before_any_remote_call(host: SyncHost, tmp_path: Path) -> None:
@@ -603,9 +650,29 @@ def _stub_failing(host: SyncHost, tool: str, match: str) -> None:
     )
 
 
-@pytest.mark.parametrize("match", ["-vxF", "-qxF"], ids=["record", "lookup"])
-def test_ledger_that_cannot_be_searched_stops_the_sync(
-    host: SyncHost, tmp_path: Path, match: str
+_LEDGER_FAULT = """
+if sys.argv[1] == "ledger" and sys.argv[3] == {command!r}:
+    write = publisher._write_file
+    def full(path, data):
+        raise OSError(28, "No space left on device", str(path))
+    publisher._write_file = full
+sys.exit(publisher.main())
+"""
+
+
+def _ledger_path(host: SyncHost) -> Path:
+    return host.data / "fleet-vault-forwarded.txt"
+
+
+def _only_failure(stdout: str) -> str:
+    failures = [line for line in stdout.splitlines() if " FAIL " in line]
+    assert len(failures) == 1, stdout
+    return failures[0]
+
+
+@pytest.mark.parametrize("command", ["begin", "record"])
+def test_ledger_that_cannot_be_written_stops_the_sync(
+    host: SyncHost, tmp_path: Path, command: str
 ) -> None:
     """Unrecorded, an authority candidate would be forwarded back once it was consumed."""
 
@@ -613,32 +680,127 @@ def test_ledger_that_cannot_be_searched_stops_the_sync(
     committed = append_access(host.vault, 2)
     remember = host.authority / "_candidates" / "remember"
     (remember / "second.md").write_text("second\n")
+    if command == "begin":
+        (host.vault / "_candidates" / "remember" / "mine.md").write_text("mine\n")
     host.publish_view({**VIEW, "m50": "never published"})
-    ledger = host.data / "fleet-vault-forwarded.txt"
-    recorded = ledger.read_bytes()
+    recorded = _ledger_path(host).read_bytes()
     calls = tmp_path / "calls.log"
     _record_remote_calls(host, calls)
-    host._script(
-        host.stubs / "grep",
-        f'#!/bin/bash\ncase "$1" in {match}) echo "grep: boom" >&2; exit 2 ;; esac\n'
-        'exec /usr/bin/grep "$@"\n',
-    )
-    result = host.run(CANDIDATE)
+    extra = _publisher(tmp_path / "full.py", _LEDGER_FAULT, command=command)
+    result = host.run(CANDIDATE, **extra)
     assert result.returncode == 6, result.stdout + result.stderr
-    failures = [line for line in result.stdout.splitlines() if " FAIL " in line]
-    assert len(failures) == 1 and "ledger" in failures[0], result.stdout
-    assert ledger.read_bytes() == recorded
-    assert "--files-from" not in calls.read_text()
+    assert "ledger" in _only_failure(result.stdout)
+    assert _ledger_path(host).read_bytes() == recorded
+    assert "--files-from" not in calls.read_text()  # nothing is sent without a pending record
+    assert not (remember / "mine.md").exists()
     assert not (host.vault / "_candidates" / "remember" / "second.md").exists()
     assert not (host.vault / "memories" / "m50.md").exists()
 
-    (host.stubs / "grep").unlink()
     _ok(host, CANDIDATE)
-    assert "remember/second.md" in ledger.read_text().splitlines()
+    assert "remember/second.md" in _ledger_path(host).read_text().splitlines()
+    assert (remember / "mine.md").exists() == (command == "begin")
     (remember / "second.md").unlink()  # consumed
     _ok(host, CANDIDATE)
     assert not (remember / "second.md").exists()
     assert hashes(host.vault) == committed
+
+
+def test_partial_ledger_record_is_refused_until_it_is_repaired(host: SyncHost) -> None:
+    """Appending to half a record loses the next one, and that candidate comes back."""
+
+    _ok(host, CANDIDATE)
+    ledger, remember = _ledger_path(host), host.authority / "_candidates" / "remember"
+    good = ledger.read_bytes()
+    ledger.write_bytes(good + b"remember/part")
+    (remember / "x.md").write_text("remote\n")
+    host.publish_view({**VIEW, "m50": "new"})
+    for _ in range(2):
+        result = host.run(CANDIDATE)
+        assert result.returncode == 6, result.stdout + result.stderr
+        assert "ledger" in _only_failure(result.stdout)
+        assert ledger.read_bytes() == good + b"remember/part"
+        assert not (host.vault / "_candidates" / "remember" / "x.md").exists()
+        assert not (host.vault / "memories" / "m50.md").exists()
+
+    ledger.write_bytes(good)  # the documented repair: drop the incomplete last line
+    _ok(host, CANDIDATE)
+    assert ledger.read_text().splitlines() == ["remember/from-authority.md", "remember/x.md"]
+    (remember / "x.md").unlink()  # consumed
+    result = host.run(CANDIDATE)
+    assert result.returncode == 0 and " forwarded 1 " not in result.stdout, result.stdout
+    assert not (remember / "x.md").exists()
+
+
+#: (local directory, authority directory, file name) of the two kinds of candidate.
+KINDS = [("remember", "remember", "x.md"), ("proposals", "proposals-memfw", "x.json")]
+
+
+@pytest.mark.parametrize("consumed", [True, False], ids=["consumed", "waiting"])
+@pytest.mark.parametrize(("local", "remote", "name"), KINDS, ids=["remember", "proposals"])
+def test_forwarded_but_unrecorded_candidate_is_not_sent_twice(
+    host: SyncHost, tmp_path: Path, local: str, remote: str, name: str, consumed: bool
+) -> None:
+    """The candidate arrived, then the disk was full. The authority may use it before the retry."""
+
+    _ok(host, CANDIDATE)
+    mine = host.vault / "_candidates" / local / name
+    mine.parent.mkdir(exist_ok=True)
+    mine.write_text("mine\n")
+    theirs = host.authority / "_candidates" / remote / name
+    result = host.run(CANDIDATE, **_publisher(tmp_path / "full.py", _LEDGER_FAULT, command="sent"))
+    assert result.returncode == 6, result.stdout + result.stderr
+    assert "sent" in _only_failure(result.stdout)
+    assert theirs.is_file()
+    assert f"pending {local}/{name}" in _ledger_path(host).read_text().splitlines()
+
+    if consumed:
+        theirs.unlink()
+    for _ in range(2):
+        result = host.run(CANDIDATE)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert " forwarded 1 " not in result.stdout
+        assert theirs.exists() != consumed
+        # A proposal lives in another directory there, so the mirror drops it once it is settled.
+        assert mine.exists() == (consumed or local == "remember")
+        # Seen at the authority, it is settled. Not seen, only a person can tell.
+        assert (f"WARN not sent again: {local}/{name}" in result.stdout) == consumed
+        lines = _ledger_path(host).read_text().splitlines()
+        assert (f"pending {local}/{name}" if consumed else f"{local}/{name}") in lines
+
+
+@pytest.mark.parametrize("arrived", [True, False])
+def test_failed_forwarding_is_settled_by_what_the_authority_has(
+    host: SyncHost, arrived: bool
+) -> None:
+    """rsync can fail before or after the file is there; its status does not tell which."""
+
+    _ok(host, CANDIDATE)
+    mine = host.vault / "_candidates" / "remember" / "x.md"
+    mine.write_text("mine\n")
+    theirs = host.authority / "_candidates" / "remember" / "x.md"
+    stub = host.stubs / "rsync"
+    working = stub.read_text(encoding="utf-8")
+    if arrived:
+        failing = working.replace('exec "$REAL_RSYNC" "${args[@]}"', '"$REAL_RSYNC" "${args[@]}"')
+        failing += 'rc=$?; case "${args[*]}" in *--files-from*) exit 12 ;; esac; exit $rc\n'
+        stub.write_text(failing, encoding="utf-8")
+    else:
+        _fail_transport(host, "forward", 12)
+    assert host.run(CANDIDATE).returncode == 20
+    assert theirs.exists() == arrived
+    assert "pending remember/x.md" in _ledger_path(host).read_text().splitlines()
+    stub.write_text(working, encoding="utf-8")
+
+    result = host.run(CANDIDATE)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert " forwarded 1 " not in result.stdout and theirs.exists() == arrived
+    assert ("WARN not sent again: remember/x.md" in result.stdout) != arrived
+    assert mine.is_file()
+    if not arrived:  # the documented decision: it never arrived, so drop the line
+        ledger = _ledger_path(host)
+        ledger.write_text(ledger.read_text().replace("pending remember/x.md\n", ""))
+        _ok(host, CANDIDATE)
+        assert theirs.read_text() == "mine\n"
 
 
 def test_authority_without_candidates_is_not_a_ledger_failure(host: SyncHost) -> None:
