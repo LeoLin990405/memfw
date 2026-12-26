@@ -86,14 +86,42 @@ missing one.
 
 `start`, `publish` and `finish` record the chain they have read first, and write
 `checkpoint.json` after that. While that file cannot be written, each run still records
-what it reads. Before that, the chain must pass every older observation, the views, the
-journal and the checkpoints the caller passed on, also while an older state directory is
-taken over or an open journal is closed. A chain that does not is recorded as `refused`.
+what it reads. Before that, the chain must pass every older observation, the views and
+the checkpoints the caller passed on, also while an older state directory is taken over
+or an open journal is closed.
+
+The checkpoint in an open `journal.json` is checked only in the recovery that `start`,
+`recover` and `publish` begin with, while an older state directory is taken over, and by
+`resolve`.
+
+**Known gap, not fixed yet:** once the state directory has its `protocol` file, `finish`
+does not read the journal. If an open journal is the only record of some events, `finish`
+accepts a fork without them: it exits 0 and records the fork as `finish-observed` and in
+`checkpoint.json`. The next `start` exits 10, also after the old events were restored;
+then `resolve` is needed. This publisher records the chain before it opens a journal, so
+`finish` still finds the fork by that observation. A journal that an earlier build of
+protocol 2 left behind may have no such observation. In a normal run `start` and
+`publish` have closed every journal before `finish`.
 
 An observation moves to `archive/` only when `checkpoint.json` and a longer observation
 both cover it, and only if this very command has checked it. `archive/` grows by about
 68 bytes per event for each sync that saw new events. If it has to be moved to other
 storage, do that by hand, while no sync is running.
+
+### What a refused chain leaves behind
+
+A chain that does not pass stops the command with exit 10. There are three kinds of
+record, and not every refusal adds a `refused` one:
+
+| Kind | What it holds | Does it bind later runs? |
+|---|---|---|
+| `refused` | the chain in the vault, if it is not on record yet. A known fork that has only grown is normally not recorded again | no |
+| `legacy-import` | what the files of an older state directory say. They are imported before anything is checked | yes, also if they tell of the fork |
+| `handoff` | not the refused chain, but the checkpoints the caller passed on to a `publish` or `finish` that failed, unless an observation covers them; see [Locks](#locks) | yes |
+
+If exactly this chain is on record already, for example as `legacy-import`, no `refused`
+record is added and the `HISTORY` line names the existing one. If the vault is gone, or
+an observation cannot be read, the command stops earlier and no chain is recorded.
 
 ### Locks
 
@@ -122,7 +150,9 @@ but the history is not what the publish saw. In every other case the old content
    chain that was refused has the kind `refused`; it is there to be looked at, and it
    does not block anything.
 3. If the old events can be restored, restore **all** event files (`events.*` and
-   `.log/`) from one backup. The next run continues. Nothing else is needed.
+   `.log/`) from one backup. The next run continues, unless a record of the fork binds: a
+   `legacy-import`, or a `finish-observed` from the known gap above. Then it exits 10
+   again. Go on with step 4 and the ID which that run prints for the restored chain.
 4. If the chain in the vault is the one to keep, write the reason to a file and accept it:
 
    ```bash
