@@ -7,7 +7,10 @@ import hashlib
 import io
 import json
 import os
+import sys
 import tarfile
+import threading
+import time
 import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
@@ -118,15 +121,48 @@ def test_reference_records_a_location_and_copies_nothing(
     vault = str(repository.root)
     added = _cli("attach", "add", "kh:img/photo.png", "--reference", "-r", vault)
     assert added.exit_code == 0, added.output
-    payload = json.loads(added.output)
+    # stdout only: a thread left over from an earlier test writes to stderr while the
+    # capture is open, and ``Result.output`` mixes the two (CI F2).
+    payload = json.loads(added.stdout)
     assert payload["storage"] == "referenced"
     assert payload["location"] == "kh:img/photo.png"
-    listed = json.loads(_cli("attach", "list", "--json", "-r", vault).output)
+    listed_result = _cli("attach", "list", "--json", "-r", vault)
+    assert listed_result.exit_code == 0, listed_result.output
+    listed = json.loads(listed_result.stdout)
     assert [row.get("location") for row in listed] == [
         "kh:papers/a.pdf",
         "kh:papers/b.pdf",
         "kh:img/photo.png",
     ]
+
+
+def test_a_foreign_stderr_writer_cannot_break_the_cli_json_contract(
+    tmp_path: Path, private_home: Path
+) -> None:
+    """A thread left over from an earlier test writes to stderr while a CLI call is
+    captured: ``Result.output`` mixes the two, ``Result.stdout`` does not."""
+
+    stop = threading.Event()
+
+    def noisy() -> None:
+        while not stop.is_set():
+            try:
+                sys.stderr.write("BrokenPipeError: [Errno 32] Broken pipe\n")
+                sys.stderr.flush()
+            except (ValueError, OSError):
+                time.sleep(0.001)  # the stream was swapped or closed under us: keep going
+
+    writer = threading.Thread(target=noisy, daemon=True)
+    writer.start()
+    try:
+        test_reference_records_a_location_and_copies_nothing(tmp_path, private_home)
+        probe = _cli("attach", "list", "--json", "-r", str(tmp_path / "vault"))
+    finally:
+        stop.set()
+        writer.join(timeout=5)
+    assert probe.exit_code == 0, probe.output
+    assert "BrokenPipeError" in probe.stderr  # the repro really reached the capture
+    json.loads(probe.stdout)
 
 
 def test_reference_ignores_the_embed_limits(tmp_path: Path) -> None:

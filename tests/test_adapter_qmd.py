@@ -105,6 +105,65 @@ def _exchange(name: str) -> dict[str, Any]:
     return next(item for item in RECORDING["exchanges"] if item["name"] == name)
 
 
+def _request_threads() -> list[threading.Thread]:
+    """Every live request-handler thread of a ``ThreadingHTTPServer``."""
+
+    return [
+        thread
+        for thread in threading.enumerate()
+        if getattr(getattr(thread, "_target", None), "__name__", "") == "process_request_thread"
+    ]
+
+
+#: How long ``server_close`` waits for a request thread before giving up on it.
+_JOIN_TIMEOUT = 10.0
+
+
+@pytest.fixture(autouse=True)
+def request_threads_end_with_their_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Join every request thread when its server closes.
+
+    ``ThreadingHTTPServer`` runs each request on its own thread and joins only the
+    non-daemon ones, so a request the client abandoned — every timeout test here —
+    keeps running after the fake is torn down and writes its ``BrokenPipeError`` into
+    whatever test runs next (CI F2). A client that hung up is not an error worth
+    reporting either.
+    """
+
+    real_process_request = http.server.ThreadingHTTPServer.process_request
+    real_server_close = http.server.ThreadingHTTPServer.server_close
+    real_handle_error = http.server.ThreadingHTTPServer.handle_error
+
+    def process_request(self: Any, request: Any, client_address: Any) -> None:
+        before = set(_request_threads())
+        real_process_request(self, request, client_address)
+        started = self.__dict__.setdefault("_memfw_request_threads", [])
+        started.extend(
+            thread
+            for thread in _request_threads()
+            if thread not in before
+            and getattr(getattr(thread, "_target", None), "__self__", None) is self
+        )
+
+    def server_close(self: Any) -> None:
+        threads = self.__dict__.get("_memfw_request_threads", [])
+        for thread in threads:
+            thread.join(timeout=_JOIN_TIMEOUT)
+        alive = [thread for thread in threads if thread.is_alive()]
+        assert not alive, f"request thread(s) still running at server close: {alive}"
+        real_server_close(self)
+
+    def handle_error(self: Any, request: Any, client_address: Any) -> None:
+        error = sys.exc_info()[1]
+        if isinstance(error, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return  # the client gave up (a timeout test): nothing to report
+        real_handle_error(self, request, client_address)
+
+    monkeypatch.setattr(http.server.ThreadingHTTPServer, "process_request", process_request)
+    monkeypatch.setattr(http.server.ThreadingHTTPServer, "server_close", server_close)
+    monkeypatch.setattr(http.server.ThreadingHTTPServer, "handle_error", handle_error)
+
+
 MEMORY = _exchange("memory")
 NOTES_X = _exchange("notes")
 
@@ -901,6 +960,21 @@ def test_t7_qmd_down_degrades_and_fts_answers(
         "no_manifest": {"unavailable:no_manifest"},
     }[failure]
     assert result.labels.degraded["qmd"] in expected
+
+
+def test_a_timed_out_request_does_not_outlive_its_fake() -> None:
+    """Isolation: a request the client abandoned must not still be running once the
+    fake is torn down. CI F2: such a thread wrote its ``BrokenPipeError`` into the
+    captured output of the next test in the same shard."""
+
+    before = set(_request_threads())
+    with FakeQmd.from_recording(RECORDING) as server:
+        server.delay = 2.0
+        provider = _notes(server.url)
+        with pytest.raises(ProviderUnavailable):
+            _search(provider, NOTES_X["query"], budget=RecallBudget(timeout_seconds=0.5))
+    leaked = [thread for thread in _request_threads() if thread not in before]
+    assert not leaked, f"request thread(s) still running after the fake closed: {leaked}"
 
 
 def test_swap_drill_qmd_fuses_with_fts(projected: tuple[Path, Path], fake: FakeQmd) -> None:
