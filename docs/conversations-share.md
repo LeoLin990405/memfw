@@ -378,7 +378,8 @@ episodes keep their vocabulary.
   job's `created_at`, then earlier `session_ts`, then `(app, session_id)`.
   Only a confirmed whole-budget refusal resets the wait among budget deferrals.
   A job refused for insufficient remaining balance or without a classification
-  keeps its place. An ordinary error that leaves a job pending restarts its
+  keeps its place, including a wait that an earlier whole-budget refusal or
+  error restarted. An ordinary error that leaves a job pending restarts its
   wait at the time of failure. The worker stores budget markers in `jobs.error`
   until the job finishes. A deferred started session or the oldest deferred
   unstarted session at the head of the backlog can go before other started

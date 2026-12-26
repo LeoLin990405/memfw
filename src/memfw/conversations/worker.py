@@ -235,6 +235,13 @@ def fingerprint(info: SessionInfo) -> str:
     return session_fingerprint(info.turns, info.last_offset, info.updated_at)
 
 
+def _wait_start(job: sqlite3.Row) -> str:
+    """When a pending job's wait began: its last charged try or budget refusal, if any."""
+
+    tried = int(job["attempts"]) > 0 or str(job["error"]) in _BUDGET_MARKERS
+    return str(job["updated_at"] if tried else job["created_at"])
+
+
 def _parse_ts(value: str) -> datetime | None:
     if not value:
         return None
@@ -1855,14 +1862,8 @@ class ConversationWorker:
 
         def waiting_since(key: tuple[str, str]) -> str:
             created = min(str(row["created_at"] or "") for row in groups[key])
-            tried = []
-            for row in groups[key]:
-                error = str(row["error"])
-                if error == _BUDGET_YIELDED or (
-                    int(row["attempts"]) > 0 and error not in _BUDGET_MARKERS
-                ):
-                    tried.append(str(row["updated_at"]))
-            return max([created, *tried])
+            starts = ((_wait_start(row), str(row["created_at"])) for row in groups[key])
+            return max([created, *(start for start, made in starts if start > made)])
 
         backlog: list[tuple[str, str]] = []
         if opened:
@@ -1970,12 +1971,15 @@ class ConversationWorker:
                 marker = job["error"]
                 if summary_refused:
                     marker = _BUDGET_YIELDED if budget_oversized is True else _BUDGET_RESIDUAL
+                # Only a whole-budget refusal restarts the wait; ``job`` predates this try.
+                yielded = summary_refused and budget_oversized is True
                 connection.execute(
                     "UPDATE jobs SET status = 'pending', attempts = attempts - 1, tried_run = ?,"
-                    " error = ? WHERE job_id = ?",
+                    " error = ?, updated_at = ? WHERE job_id = ?",
                     (
                         report.run_id if refused else job["tried_run"],
                         marker,
+                        self.now().isoformat() if yielded else _wait_start(job),
                         job["job_id"],
                     ),
                 )

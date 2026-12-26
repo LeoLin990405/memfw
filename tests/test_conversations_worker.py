@@ -1022,18 +1022,105 @@ def test_conv_v2_residual_refusal_keeps_the_original_waiting_order(tmp_path: Pat
     assert _jobs(tmp_path)["session_summary:first"] == "done"
 
 
+def _plan_only(tmp_path: Path, backend: Any, rows: list[dict[str, Any]]) -> None:
+    """Queue every session, then stop before a job runs."""
+
+    seed = _worker(tmp_path, backend, rows=rows, max_seconds=1, idle_minutes=0)
+    ticks = iter((0.0, 2.0))
+    seed.monotonic = lambda: next(ticks, 2.0)
+    assert seed.run().stopped == "max_seconds"
+
+
+@pytest.mark.parametrize(("prior", "attempts"), [("_budget_yielded", 0), ("RuntimeError", 1)])
+def test_conv_v2_residual_refusal_keeps_a_wait_restarted_by_an_earlier_try(
+    tmp_path: Path, prior: str, attempts: int
+) -> None:
+    """Budget deferrals must not rewind the wait to ``created_at`` or move it forward."""
+
+    rows = _session("s-big", "big", 1, 1) + _session("s-wait", "wait", 1, 2)
+    _plan_only(tmp_path, _Tagged(), rows)
+    restarted = (NOW + timedelta(minutes=1)).isoformat()
+    with sqlite3.connect(tmp_path / "data" / "work.sqlite") as connection:
+        connection.execute(
+            "UPDATE jobs SET created_at = ? WHERE session_id = 's-big'",
+            ((NOW - timedelta(minutes=1)).isoformat(),),
+        )
+        connection.execute(
+            "UPDATE jobs SET updated_at = ?, error = ?, attempts = ?"
+            " WHERE session_id = 's-big' AND kind = 'chunk_summary'",
+            (restarted, prior, attempts),
+        )
+
+    def big_chunk() -> sqlite3.Row:
+        with sqlite3.connect(tmp_path / "data" / "work.sqlite") as connection:
+            connection.row_factory = sqlite3.Row
+            return connection.execute(
+                "SELECT * FROM jobs WHERE session_id = 's-big' AND kind = 'chunk_summary'"
+            ).fetchone()
+
+    backend = _Budgeted(1500)
+    backend.spent = 1085
+    worker = _worker(tmp_path, backend, rows=rows, idle_minutes=0)
+    worker.now = lambda: NOW + timedelta(minutes=2)
+    # The backend's remaining balance refuses the job, then the worker's own balance does.
+    for tokens in (0, worker.budgets.max_tokens):
+        report = worker_module.RunReport(backend=backend.name, run_id=f"run-{tokens}")
+        report.tokens = tokens
+        worker._run_job(big_chunk(), report)
+        job = big_chunk()
+        assert (job["status"], job["attempts"]) == ("pending", attempts)
+        assert (job["error"], job["updated_at"]) == ("_budget_residual", restarted)
+    assert backend.refused_calls == [0]
+
+    # s-wait has waited since 12:00, s-big only since its restart at 12:01.
+    _budget_run(tmp_path, rows, 3, 1500, max_sessions=1)
+    assert _jobs(tmp_path)["session_summary:s-wait"] == "done"
+    assert _jobs(tmp_path)["chunk_summary:s-big"] == "pending"
+    _budget_run(tmp_path, rows, 4, 1500, max_sessions=1)
+    assert _jobs(tmp_path)["session_summary:s-big"] == "done"
+
+
+def test_conv_v2_unclassified_backend_refusal_is_skipped_as_residual(tmp_path: Path) -> None:
+    """An older backend raises without ``oversized``; the queue must still move on."""
+
+    class Unclassified(_Tagged):
+        refused = 0
+
+        def run(self, task: str, data: dict[str, Any], *, max_tokens: int) -> ModelReply:
+            if "s-big" in json.dumps(data):
+                self.refused += 1
+                raise BackendBudgetExhausted("backend_tokens")
+            return super().run(task, data, max_tokens=max_tokens)
+
+    # Both are planned in this run, so the newest one (s-big) is asked first.
+    rows = _session("s-big", "s-big", 1, 2) + _session("s-next", "next", 1, 1)
+    backend = Unclassified()
+    _worker(tmp_path, backend, rows=rows, idle_minutes=0).run()
+    assert backend.refused == 1
+    with sqlite3.connect(tmp_path / "data" / "work.sqlite") as connection:
+        job = connection.execute(
+            "SELECT status, attempts, error FROM jobs"
+            " WHERE session_id = 's-big' AND kind = 'chunk_summary'"
+        ).fetchone()
+    assert job == ("pending", 0, "_budget_residual")
+    assert _jobs(tmp_path)["session_summary:s-next"] == "done"
+
+
 def test_conv_v1_backend_refusal_preserves_job_attempt_and_prior_try(tmp_path: Path) -> None:
     rows = _session("legacy", "legacy", 1, 2)
     backend = _Budgeted(0)
     backend.prompt_version = "conv-v1"
+    _plan_only(tmp_path, backend, rows)
+    with sqlite3.connect(tmp_path / "data" / "work.sqlite") as connection:
+        connection.execute("UPDATE jobs SET tried_run = 'run-prior'")
     report = _worker(tmp_path, backend, rows=rows, idle_minutes=0).run()
     assert report.stopped == "backend_budget"
     with sqlite3.connect(tmp_path / "data" / "work.sqlite") as connection:
-        status, attempts, tried_run = connection.execute(
+        job = connection.execute(
             "SELECT status, attempts, tried_run FROM jobs"
             " WHERE session_id = 'legacy' AND kind = 'chunk_summary'"
         ).fetchone()
-    assert (status, attempts, tried_run) == ("pending", 0, "")
+    assert job == ("pending", 0, "run-prior")
 
 
 def test_conv_v2_worker_token_balance_refusal_preserves_job_state(
