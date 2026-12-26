@@ -434,6 +434,80 @@ def test_checkpoint_that_cannot_be_written_costs_no_evidence(site: Site) -> None
     site.sync()
 
 
+@pytest.mark.parametrize(("call", "target"), [("os.replace", CHECKPOINT), ("os.link", "/archive/")])
+def test_start_records_the_chain_before_it_catches_up_on_an_earlier_run(
+    site: Site, call: str, target: str
+) -> None:
+    """checkpoint.json and archive/ may stay behind for days. What each run reads must not."""
+
+    site.append(2)
+    started = site.ok("start")
+    published = site.ok("publish", "--started", started)
+    site.append(1)
+    command = ("finish", "--started", started, "--published", published)
+    assert site.code(*command, fault=fails("os.replace", CHECKPOINT)) == 13
+    eight = site.events()
+    for _ in range(2):
+        site.append(1)
+        assert site.code("start", fault=fails(call, target)) == 13
+        assert site.hashes() in site.chains()
+    ten = site.events()
+    site.put(eight)
+    for _ in range(2):
+        assert site.code("start") == 10
+    site.put(ten)
+    site.sync()
+    assert site.count(CHECKPOINT) == 10
+
+
+@pytest.mark.parametrize(("command", "code"), [("start", 13), ("recover", 13), ("publish", 11)])
+def test_an_earlier_publish_is_closed_after_the_chain_is_on_record(
+    site: Site, command: str, code: int
+) -> None:
+    """Its journal stays open while checkpoint.json cannot be written, and the chain grows."""
+
+    site.append(2)
+    started, broken = site.ok("start"), fails("os.replace", CHECKPOINT)
+    assert site.code("publish", "--started", started, fault=broken) == 13
+    assert site.view("journal.json").exists()
+    seven = site.events()
+    site.append(2)
+    options = ("--started", started) if command == "publish" else ()
+    assert site.code(command, *options, fault=broken) == code
+    assert site.hashes() in site.chains()
+    nine = site.events()
+    site.put(seven)
+    for _ in range(2):
+        assert site.code("start") == 10
+    site.put(nine)
+    site.sync()
+
+
+@pytest.mark.parametrize("command", ["start", "recover", "publish"])
+def test_a_migration_that_cannot_move_a_view_records_what_each_run_reads(
+    site: Site, command: str
+) -> None:
+    """The first run after the upgrade can fail for days, too, while the chain grows."""
+
+    for name in ("observations", "archive", "resolutions", "legacy"):
+        shutil.rmtree(site.state / name, ignore_errors=True)
+    site.view("protocol").unlink()
+    assert site.count(CHECKPOINT) == 5
+    kept = []
+    for _ in range(2):
+        site.append(1)
+        kept.append(site.events())
+        assert site.code(command, fault=fails("os.rename", CHECKPOINT)) == 11
+        assert not site.view("protocol").exists()
+        assert site.hashes() in site.chains()
+    site.put(kept[0])
+    for _ in range(2):
+        assert site.code("start") == 10
+    site.put(kept[1])
+    site.sync()
+    assert site.count(CHECKPOINT) == 7
+
+
 def test_what_a_kill_left_of_a_file_is_in_nobodys_way(site: Site) -> None:
     """Temporary names are random, so a leftover neither blocks a write nor counts as evidence."""
 
@@ -525,6 +599,34 @@ def test_two_runs_that_time_out_keep_both_records(site: Site) -> None:
         with site.stopped("finish", *options(weak), at=at) as first:
             assert site.code("finish", *options(strong)) == 12
         assert first.code == 12, first.output
+    for _ in range(2):
+        assert site.code("start") == 10
+    site.put(seven)
+    site.ok("start")
+
+
+@needs_permissions
+@pytest.mark.parametrize(("command", "code"), [("publish", 11), ("finish", 13)])
+def test_a_state_lock_that_cannot_be_opened_costs_no_receipt(
+    site: Site, command: str, code: int
+) -> None:
+    """The chain and the state were put back during the sync, and not by the same user."""
+
+    five, saved = site.events(), site.base / "saved"
+    shutil.copytree(site.state, saved)
+    site.append(2)
+    options = ["--started", site.ok("start")]
+    if command == "finish":
+        options += ["--published", site.ok("publish", *options)]
+    seven = site.events()
+    site.put(five)
+    shutil.rmtree(site.state)
+    saved.rename(site.state)
+    lock = site.state / "lock"
+    lock.chmod(0)
+    result = site.run(command, *options)
+    lock.chmod(0o600)
+    assert (result.returncode, result.stdout) == (code, "")
     for _ in range(2):
         assert site.code("start") == 10
     site.put(seven)
@@ -1386,6 +1488,19 @@ FAULTS = [
     ("resolve", LINK, "/resolutions/", 11),
     ("resolve", REPLACE, CHECKPOINT, 11),
 ]
+
+
+@needs_permissions
+def test_a_last_check_that_cannot_be_made_does_not_mean_unpublished(site: Site) -> None:
+    started = site.ok("start")
+    published = site.ok("publish", "--started", started)
+    lock = site.root / ".memfw.lock"
+    mode = lock.stat().st_mode
+    lock.chmod(0)
+    result = site.run("finish", "--started", started, "--published", published)
+    lock.chmod(mode)
+    assert (result.returncode, result.stdout) == (13, ""), result.stderr
+    site.sync()
 
 
 @pytest.mark.parametrize(("command", "call", "target", "code"), FAULTS)

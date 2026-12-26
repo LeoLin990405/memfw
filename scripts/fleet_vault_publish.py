@@ -709,24 +709,24 @@ def _holding(
     """The state lock, for one whole command. ``claims`` are saved if the command fails.
 
     If another command keeps the lock, this one waits for it once more to save its
-    claims. After that it adds them without the lock, as new files with names of their
-    own: they are in the memory of this process only, and its caller is about to end.
-    No view is touched then. The holder cannot remove such a file, because ``_retire``
-    moves only what the holder itself has checked.
+    claims. After that, or if the lock cannot be opened, it adds them without the lock,
+    as new files with names of their own: they are in the memory of this process only,
+    and its caller is about to end. No view is touched then. The holder cannot remove
+    such a file, because ``_retire`` moves only what the holder itself has checked.
     """
 
     claims = claims or {}
-    _make_directory(state_dir, parents=True)
     path = state_dir / LOCK
     lock = FileLock(str(path), timeout=timeout)
     try:
+        _make_directory(state_dir, parents=True)
         lock.acquire()
-    except TimeoutError:
+    except OSError:  # a ``TimeoutError`` is one, too
         if any(record is not None for record in claims.values()):
             try:
                 with _lock(path, timeout):
                     _save_claims(state_dir, claims)
-            except TimeoutError:
+            except OSError:
                 records = {record: name for name, record in claims.items() if record is not None}
                 for record, name in records.items():
                     _append_or_report(state_dir, name, record)
@@ -758,8 +758,8 @@ def _prepare(state_dir: Path, chain: Sequence[str], *, command: str) -> None:
     """Bring ``state_dir`` to this protocol. The marker is last, so a kill repeats it.
 
     The version before had its evidence in the views. Each becomes an observation; the
-    files go to ``legacy`` once the chain is proven to contain all of them. One that
-    cannot be read stops this, after the others are on record.
+    files go to ``legacy`` once the chain is proven to contain all of them, and is on
+    record itself. One that cannot be read stops this, after the others are on record.
     """
 
     if _has_marker(state_dir):
@@ -768,6 +768,8 @@ def _prepare(state_dir: Path, chain: Sequence[str], *, command: str) -> None:
         kept = _refuse(state_dir, chain, command)
         raise ContinuityError(f"{unreadable[0]}; the chain in the vault is on record as {kept}")
     _prove(state_dir, chain, command=command)
+    # The files may refuse to move for days. What each run reads must not wait for that.
+    _observe(state_dir, "publish-observed", chain, command=command)
     _finish_import(state_dir)
 
 
@@ -1049,6 +1051,7 @@ def _settle(vault: Path, state_dir: Path, journal: dict[str, Any]) -> None:
 
     kept, chain = Checkpoint.parse(journal["kept"]), _chain(Repository(vault))
     _prove(state_dir, chain, (kept, *_evidence(state_dir)), command="recover")
+    _observe(state_dir, "publish-observed", chain, command="recover")
     _record_checkpoint(state_dir, kept, chain)
     (state_dir / JOURNAL).unlink()
 
@@ -1128,19 +1131,22 @@ def start(
         if vault.is_symlink():  # ``publish`` would refuse it, but only after the remote calls
             raise PublishError("the vault root must not be a symlink")
         with _locked(Repository(vault), timeout):
+            migrated = _recorded(state_dir / MARKER)  # else ``_prepare`` makes checkpoint.json
             _recover_locked(vault, state_dir)
             chain = _chain(Repository(vault))
             checked = _prove(state_dir, chain, command="start")
             now = Checkpoint.of(chain)
             if require_nonzero and not now.event_count:
                 raise ContinuityError("the vault holds no events, so the sync would prove nothing")
-            if (earlier := _longest(checked)) is not None:  # a run that failed did not get to it
+            _observe(state_dir, "start", chain, command="start")
+            earlier = _longest(checked) if migrated else None
+            if earlier is not None:  # a run that failed did not get to it
+                covered = [record for record in checked if record is not earlier]
                 try:
                     _record_checkpoint(state_dir, earlier.checkpoint, chain)
-                    _retire(state_dir, chain, checked)
+                    _retire(state_dir, chain, covered)
                 except OSError as exc:
                     raise FollowUpError(f"an earlier sync is not recorded: {exc}") from exc
-            _observe(state_dir, "start", chain, command="start")
             _write_json(state_dir / START, asdict(now))
         return now
 
@@ -1703,6 +1709,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"FOLLOW-UP: {exc}", file=sys.stderr)
         return 13
     except (PublishError, MemfwError, OSError) as exc:
+        if args.command == "finish":  # the new content is live
+            print(f"FOLLOW-UP: published, but the last check was not made: {exc}", file=sys.stderr)
+            return 13
         print(f"PUBLISH: {exc}", file=sys.stderr)
         return 11
     return 0

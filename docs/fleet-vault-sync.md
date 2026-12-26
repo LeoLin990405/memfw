@@ -84,11 +84,12 @@ chain of the same length, or a longer one, with other events is a fork. The view
 checked as well. A file that cannot be read, or a dangling link, is never taken for a
 missing one.
 
-`finish` records the chain it has read first, and writes `checkpoint.json` after that. An
-observation moves to `archive/` only when `checkpoint.json` and a longer observation
-both cover it, and only if this very command has checked it. `archive/` grows by about
-68 bytes per event for each sync that saw new events. If it has to be moved to other
-storage, do that by hand, while no sync is running.
+`start`, `publish` and `finish` record the chain they have read first, and write
+`checkpoint.json` after that. While that file cannot be written, each run still records
+what it reads. An observation moves to `archive/` only when `checkpoint.json` and a longer
+observation both cover it, and only if this very command has checked it. `archive/` grows
+by about 68 bytes per event for each sync that saw new events. If it has to be moved to
+other storage, do that by hand, while no sync is running.
 
 ### Locks
 
@@ -99,9 +100,10 @@ process that is killed.
 
 If `publish` or `finish` fails, it saves the checkpoints its caller passed on as `handoff`
 observations, under the state lock. If another command holds that lock, it waits for the
-lock once more. If that fails too, it adds them **without the lock**, each as a new file
-with a random name. This is the only write without the lock. It replaces nothing, and
-the holder cannot remove it, because it archives only files that it has checked itself.
+lock once more. If that fails too, or if the lock cannot be opened, it adds them
+**without the lock**, each as a new file with a random name. This is the only write without
+the lock. It replaces nothing, and the holder cannot remove it, because it archives only
+files that it has checked itself.
 A handoff has `chain_hashes: null`: that process did not see the chain. Its digest covers
 all the hashes, so it is checked as strictly as the others.
 
@@ -162,7 +164,7 @@ which comes before the first remote call.
 
 The first run takes over the three files of the version before and the open journal as
 `legacy-import` observations, and moves the three files to `legacy/` once the chain is
-proven to contain all of them. If they contradict each other or the chain, the run exits
+proven to contain all of them and is on record itself. If they contradict each other or the chain, the run exits
 10, the files stay in place, and the steps above apply. Before a rollback, copy the state
 directory: the version before does not know the observations and checks only the views.
 
