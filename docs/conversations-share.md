@@ -366,11 +366,16 @@ episodes keep their vocabulary.
   an explicit `backfill_days` without `replan_limit` lifts it. Sessions never
   planned before (new ones) are always planned and do not count. A run that
   held sessions back reports `replan_held_back: N` (absent when 0, so
-  `conv-v1` reports are unchanged). `conv-v2` jobs run newest session first
-  (`jobs.session_ts`, which a reused chunk takes over from its session's newest
-  plan), and a page of jobs that are all waiting on others is skipped rather
-  than ending the run, so new sessions never wait behind a backfill. `conv-v1`
-  rows are kept, and switching back re-uses the `conv-v1` work already done.
+  `conv-v1` reports are unchanged). `conv-v2` normally runs newest session
+  first (`jobs.session_ts`, which a reused chunk takes over from its session's
+  newest plan). On the first opening of an unstarted session in a run, the
+  oldest cross-run pending session goes first, ordered by its earliest pending
+  job's `created_at`, then earlier `session_ts`, then `(app, session_id)`.
+  Sessions planned during the current run and later unstarted sessions keep
+  newest-first order. A session blocked on prerequisite jobs yields to a
+  runnable session. The existing started-session and budget rules still apply.
+  `conv-v1` rows are kept, and switching back re-uses the `conv-v1` work already
+  done.
 - **Testing.** The adapter ships `memfw_adapter_deepseek.fake.FakeDeepSeek`, a
   loopback-only fake of the endpoint. memfw's tests run the shared
   `memfw.ports.testing.check_model_backend` contract against the extractive

@@ -27,8 +27,9 @@ Jobs and summaries carry the backend's prompt version. A ``conv-v2`` backend
 ``conv-v1`` rows stay. Under a version other than ``conv-v1`` it plans
 sessions it never planned, sessions that changed, and unchanged sessions
 updated within the lookback window (``DEFAULT_LOOKBACK_DAYS``, or
-``backfill_days``); older history is not re-processed unless asked for, and
-its jobs run newest session first.
+``backfill_days``); older history is not re-processed unless asked for. Conv-v2
+opens the oldest cross-run pending session first, then keeps its newest-first
+order for later sessions and work planned during the current run.
 ``memory_claims`` always runs on a ``conv-v1`` backend: the configured one
 when it accepts the task, else the extractive one. A configured backend that
 was refused (see :func:`memfw.conversations.backends.configured_backend`)
@@ -806,8 +807,7 @@ def _overview_backend_active(
         names = {"extractive"}
     else:
         for row in connection.execute(
-            "SELECT report FROM runs"
-            f" ORDER BY status IS 'running', {_OVERVIEW_RUN_ORDER} LIMIT ?",
+            f"SELECT report FROM runs ORDER BY status IS 'running', {_OVERVIEW_RUN_ORDER} LIMIT ?",
             (_OVERVIEW_BACKEND_RUNS,),
         ):
             report = _status_run_report(row["report"], strict=False)
@@ -1084,6 +1084,7 @@ class ConversationWorker:
         self._replan_floor: str | None = None
         self._held_back = 0
         self._started = 0.0
+        self._planned_this_run: set[tuple[str, str]] = set()
         self.policy = policy
         self.budgets = budgets or Budgets()
         self.ingestor = ingestor
@@ -1281,6 +1282,7 @@ class ConversationWorker:
         Internal callers without ``started`` keep the legacy full-scan behavior.
         """
 
+        self._planned_this_run = set()
         legacy_full = started is None
         started = self.monotonic() if started is None else started
         cutoff = self.now() - timedelta(minutes=self.budgets.idle_minutes)
@@ -1302,9 +1304,9 @@ class ConversationWorker:
         full_refresh = incremental_runs >= SCAN_FULL_INTERVAL
         version_changed = bool(scan_version != self.prompt_version)
         with self.state.open() as connection:
-            has_unstamped = connection.execute(
-                "SELECT 1 FROM unstamped_seen LIMIT 1"
-            ).fetchone() is not None
+            has_unstamped = (
+                connection.execute("SELECT 1 FROM unstamped_seen LIMIT 1").fetchone() is not None
+            )
             if self.prompt_version == PROMPT_VERSION:
                 has_other_version = (
                     connection.execute(
@@ -1370,6 +1372,7 @@ class ConversationWorker:
             if self._plan(info):
                 state["queued"] += 1
                 report.sessions_queued += 1
+                self._planned_this_run.add(key)
             report.replan_held_back = self._held_back
             return state["queued"] >= quota
 
@@ -1386,9 +1389,7 @@ class ConversationWorker:
                 want = min(SCAN_TIME_PAGE, budget - state["scanned"])
                 if stop is not None:
                     want = min(want, stop - offset)
-                page = self.source.sessions(
-                    exclude=exclude, since=since, limit=want, offset=offset
-                )
+                page = self.source.sessions(exclude=exclude, since=since, limit=want, offset=offset)
                 pages += 1
                 if pages > 1 and self.monotonic() > deadline:
                     # Later pages stop at the scan share. The first page is always planned,
@@ -1510,10 +1511,15 @@ class ConversationWorker:
         if not row["last_app"] and not row["last_session_id"]:
             return None, passes, 0, cursor_version
         return (
-            str(row["last_updated_at"]),
-            str(row["last_app"]),
-            str(row["last_session_id"]),
-        ), passes, position, cursor_version
+            (
+                str(row["last_updated_at"]),
+                str(row["last_app"]),
+                str(row["last_session_id"]),
+            ),
+            passes,
+            position,
+            cursor_version,
+        )
 
     def _save_scan_cursor(self, last: SessionInfo | None, position: int, passes: int) -> None:
         """Remember the last session visited (``None``: start at the top next run)."""
@@ -1826,15 +1832,29 @@ class ConversationWorker:
             if skipped and len(groups) == 1:
                 return "again"
 
-        fresh = fresh_keys
-
         def by_newest(keys: list[tuple[str, str]]) -> list[tuple[str, str]]:
             return sorted(keys, key=lambda key: (newest.get(key, ""), key[1]), reverse=True)
 
-        if old and report.tokens < cap:
-            order = by_newest(old) + by_newest(fresh)
+        if opened:
+            fresh = by_newest(fresh_keys)
         else:
-            order = by_newest(fresh) + by_newest(old)
+            # Give the oldest cross-run backlog one opening before later choices
+            # return to newest-first; a new arrival cannot win this first slot.
+            backlog = [key for key in fresh_keys if key not in self._planned_this_run]
+            backlog.sort(
+                key=lambda key: (
+                    min(str(row["created_at"] or "") for row in groups[key]),
+                    newest.get(key, ""),
+                    key,
+                ),
+            )
+            planned = by_newest([key for key in fresh_keys if key in self._planned_this_run])
+            fresh = [*backlog, *planned]
+
+        if old and report.tokens < cap:
+            order = by_newest(old) + fresh
+        else:
+            order = fresh + by_newest(old)
         skipped_any = False
         for key in order:
             if key == focus:
