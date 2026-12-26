@@ -7,7 +7,9 @@ import hashlib
 import io
 import json
 import os
+import sys
 import tarfile
+import threading
 import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,7 +18,8 @@ from typing import Any
 import pytest
 import yaml
 import zstandard
-from typer.testing import CliRunner
+from typer.main import get_command
+from typer.testing import CliRunner, Result
 
 from memfw.attachments import ATTACHMENTS_DIR
 from memfw.attachments import blobs as blobs_module
@@ -118,15 +121,106 @@ def test_reference_records_a_location_and_copies_nothing(
     vault = str(repository.root)
     added = _cli("attach", "add", "kh:img/photo.png", "--reference", "-r", vault)
     assert added.exit_code == 0, added.output
-    payload = json.loads(added.output)
+    # stdout only: a thread left over from an earlier test writes to stderr while the
+    # capture is open, and ``Result.output`` mixes the two (CI F2).
+    payload = json.loads(added.stdout)
     assert payload["storage"] == "referenced"
     assert payload["location"] == "kh:img/photo.png"
-    listed = json.loads(_cli("attach", "list", "--json", "-r", vault).output)
+    listed_result = _cli("attach", "list", "--json", "-r", vault)
+    assert listed_result.exit_code == 0, listed_result.output
+    listed = json.loads(listed_result.stdout)
     assert [row.get("location") for row in listed] == [
         "kh:papers/a.pdf",
         "kh:papers/b.pdf",
         "kh:img/photo.png",
     ]
+
+
+def _cli_with_a_foreign_stderr_writer(marker: str, *args: str) -> Result:
+    """``_cli`` with one bounded foreign write to stderr inside the same capture.
+
+    The writer is a background thread, as in CI F2: a request thread an earlier test
+    left behind writes while the capture is open. It writes a single line and returns,
+    so the capture cannot grow without limit — a busy writer reached 2 GiB of RSS.
+    """
+
+    runner = CliRunner()
+    command = get_command(app)
+    return_value: Any = None
+    exception: BaseException | None = None
+    exc_info: Any = None
+    exit_code = 0
+    with runner.isolation() as (out, err, mixed):
+
+        def write_once() -> None:
+            sys.stderr.write(f"BrokenPipeError: [Errno 32] Broken pipe ({marker})\n")
+            sys.stderr.flush()
+
+        writer = threading.Thread(target=write_once)
+        writer.start()
+        try:
+            return_value = command.main(
+                args=list(args), prog_name=runner.get_default_prog_name(command)
+            )
+        except SystemExit as stop:
+            exc_info = sys.exc_info()
+            code = stop.code
+            if code is None:
+                code = 0
+            if not isinstance(code, int):
+                sys.stdout.write(f"{code}\n")
+                code = 1
+            exit_code = code
+            if code != 0:
+                exception = stop
+        finally:
+            writer.join(timeout=5)
+            sys.stdout.flush()
+            sys.stderr.flush()
+        assert not writer.is_alive(), "the foreign writer never finished"
+        stdout, stderr, output = out.getvalue(), err.getvalue(), mixed.getvalue()
+    # The probe really reached the capture: a writer that wrote nothing is a false green.
+    assert marker in stderr.decode(), "the foreign writer never reached the stderr capture"
+    assert marker not in stdout.decode()
+    return Result(
+        runner=runner,
+        stdout_bytes=stdout,
+        stderr_bytes=stderr,
+        output_bytes=output,
+        return_value=return_value,
+        exit_code=exit_code,
+        exception=exception,
+        exc_info=exc_info,
+    )
+
+
+def test_a_foreign_stderr_writer_cannot_break_the_cli_json_contract(
+    tmp_path: Path, private_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A thread left over from an earlier test writes to stderr while a CLI call is
+    captured: ``Result.output`` mixes the two, ``Result.stdout`` does not (CI F2).
+
+    One bounded line per capture — into ``add`` and into ``list``, the two calls whose
+    JSON the assertions parse — instead of a busy writer, which grew the capture
+    without limit.
+    """
+
+    probes: list[tuple[tuple[str, ...], Result]] = []
+
+    def probed(*args: str) -> Result:
+        result = _cli_with_a_foreign_stderr_writer(f"foreign-stderr-{len(probes) + 1}", *args)
+        probes.append((args, result))
+        return result
+
+    monkeypatch.setattr(sys.modules[__name__], "_cli", probed)
+    test_reference_records_a_location_and_copies_nothing(tmp_path, private_home)
+    assert [args[:2] for args, _ in probes] == [("attach", "add"), ("attach", "list")]
+    for _, result in probes:
+        assert result.exit_code == 0, result.output
+        # The probe is live: what a ``.output`` parse reads is not JSON any more, so
+        # parsing ``.stdout`` is what keeps this green.
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(result.output)
 
 
 def test_reference_ignores_the_embed_limits(tmp_path: Path) -> None:
