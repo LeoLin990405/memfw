@@ -147,11 +147,22 @@ def request_threads_end_with_their_server(monkeypatch: pytest.MonkeyPatch) -> No
 
     def server_close(self: Any) -> None:
         threads = self.__dict__.get("_memfw_request_threads", [])
+        # One deadline for all of them, not one timeout each.
+        deadline = time.monotonic() + _JOIN_TIMEOUT
         for thread in threads:
-            thread.join(timeout=_JOIN_TIMEOUT)
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
         alive = [thread for thread in threads if thread.is_alive()]
-        assert not alive, f"request thread(s) still running at server close: {alive}"
-        real_server_close(self)
+        try:
+            assert not alive, f"request thread(s) still running at server close: {alive}"
+        finally:
+            # A request thread that never ended must not leave the listening socket
+            # open: it would leak the port into whatever runs next. Closing only the
+            # socket keeps the teardown bounded — the full server_close would join
+            # that stuck thread without a timeout.
+            if alive:
+                self.socket.close()
+            else:
+                real_server_close(self)
 
     def handle_error(self: Any, request: Any, client_address: Any) -> None:
         error = sys.exc_info()[1]
