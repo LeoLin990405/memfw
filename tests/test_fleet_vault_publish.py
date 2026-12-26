@@ -808,6 +808,17 @@ def test_unreadable_vault_root_is_not_a_first_install(vault: Vault) -> None:
     assert not (vault.state / "sync-start.json").exists()
 
 
+def test_vault_root_that_is_a_dangling_link_is_refused_and_not_filled_in(
+    vault: Vault, tmp_path: Path
+) -> None:
+    """Taking the lock would create the directory the link points to."""
+
+    vault.root.rename(tmp_path / "moved-away")
+    vault.root.symlink_to(tmp_path / "not-there")
+    assert fvp.main(["start", str(vault.root), str(vault.state)]) == 10
+    assert not (tmp_path / "not-there").exists()
+
+
 @pytest.mark.parametrize("fault", ["EIO", "dangling"])
 def test_checkpoint_command_does_not_replace_an_anchor_it_cannot_read(
     vault: Vault, tmp_path: Path, fault: str

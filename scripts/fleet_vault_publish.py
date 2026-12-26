@@ -416,6 +416,8 @@ def start(
         if require_nonzero:
             raise ContinuityError("there is no vault yet, so no history to keep")
         return None
+    if not vault.is_dir():  # taking the lock would create what a dangling link points to
+        raise ContinuityError(f"{vault} is not a readable directory")
     with _locked(Repository(vault), timeout):
         _recover_locked(vault, state_dir)
         now = Checkpoint.of(_chain(Repository(vault)))
