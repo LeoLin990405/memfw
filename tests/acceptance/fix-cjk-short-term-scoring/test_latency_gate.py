@@ -40,6 +40,7 @@ import json
 import os
 import platform
 import sqlite3
+import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -294,6 +295,40 @@ def _write_record(target: Path, record: dict[str, Any]) -> None:
     )
 
 
+def _linux_cpu_model(cpuinfo: Path = Path("/proc/cpuinfo")) -> str:
+    """Read a model name when Linux exposes one; do not infer it from the architecture."""
+    try:
+        for line in cpuinfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            key, separator, value = line.partition(":")
+            if separator and key.strip().lower() == "model name" and value.strip():
+                return value.strip()
+    except OSError:
+        pass
+    return "unknown"
+
+
+def _cpu_model(system: str | None = None) -> str:
+    """Best-effort host CPU model for the 4k record only."""
+    system = system or platform.system()
+    if system == "Linux":
+        return _linux_cpu_model()
+    if system == "Darwin":
+        try:
+            result = subprocess.run(
+                ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+                capture_output=True,
+                check=False,
+                text=True,
+                errors="replace",
+                timeout=2,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return "unknown"
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip()
+    return "unknown"
+
+
 def _gate_record(
     record: dict[str, Any], target: Path, accepted: dict[str, Any] | None
 ) -> dict[str, Any]:
@@ -356,6 +391,7 @@ def test_the_4k_section_latency_gate(
     attempts, accepted = _measure_until_valid(
         lambda: _measure(gate_vault, clearance=clearance, fleet=fleet)
     )
+    cpu_model = _cpu_model()
 
     record = {
         "requirement": "联合打分时延门",
@@ -373,6 +409,7 @@ def test_the_4k_section_latency_gate(
             "platform": platform.platform(),
             "python": platform.python_version(),
             "sqlite": sqlite3.sqlite_version,
+            "cpu_model": cpu_model,
         },
         "queries": list(QUERIES),
         "repeats_per_query": REPEATS_PER_QUERY,
@@ -547,3 +584,11 @@ def test_all_invalid_writes_undetermined_before_environment_failure(tmp_path: Pa
     saved = json.loads(target.read_text(encoding="utf-8"))
     assert saved["verdict"] == "未判定"
     assert saved["attempts"] == record["attempts"]
+
+
+def test_cpu_model_is_read_from_linux_model_name_or_unknown(tmp_path: Path) -> None:
+    cpuinfo = tmp_path / "cpuinfo"
+    cpuinfo.write_text("processor : 0\nmodel name : Example CPU 123\n", encoding="utf-8")
+    assert _linux_cpu_model(cpuinfo) == "Example CPU 123"
+    assert _linux_cpu_model(tmp_path / "unavailable") == "unknown"
+    assert _cpu_model(system="Unsupported") == "unknown"

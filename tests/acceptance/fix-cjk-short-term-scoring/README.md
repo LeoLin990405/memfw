@@ -99,7 +99,7 @@ MEMFW_BASELINE_XFAIL=1 MEMFW_VENV=/path/to/py314venv \
 MEMFW_SUITE_TARGET=tests/acceptance/fix-cjk-short-term-scoring/test_admission_cache.py \
   MEMFW_VENV=... run_at_ref.sh b458e0e9
 
-# 矩阵跑法：排除时延门模块（它在高负载机器上只会记「未判定」）并落 junit XML
+# 矩阵跑法：排除时延门模块（4k 三段均作废时落盘「未判定」并报测量环境失败）并落 junit XML
 MEMFW_VENV=/path/to/py314venv tests/acceptance/fix-cjk-short-term-scoring/run_at_ref.sh b458e0e9 \
   --tb=line --ignore=tests/acceptance/fix-cjk-short-term-scoring/test_latency_gate.py \
   --junitxml=/path/to/work/r3-py314.xml
@@ -358,8 +358,9 @@ Q7 已把规格改写为「删除 `.memory-hybrid.sqlite` 与 `.memory-hybrid.ma
 两个 clearance 臂 × 原生/Fleet 两种模式，每个设置 50 个成对样本（10 条查询 × 5 次），
 `p95(bm25) − p95(off) ≤ 150 ms`；10,000 节只测量并记录（`test_the_10k_section_latency_is_recorded`）。
 
-* 每段测量前后读 `load1`；任一段 `load1 ≥ 15` 就作废重测（最多 3 次）。
-* 三次都测不到低负载时段时记为「未判定」并**不**断言（规格写明这不算失败）。
+* 4k 按查询 / 重复交替先测 off 或 bm25，50 对中两种先后各 25 对；两个设置分别排序后取第 48 个样本算 p95，严格保留 150.0 ms 增量门。
+* 4k 每段测量前后读 `load1`；任一读数 `≥ 15` 才作废，包含首次最多测 3 段。首个有效段立即定门，超限就失败；三段均作废时先把「未判定」和证据写入 JSON，再报测量环境失败。
+* 每段 4k 测量的原始样本、测量顺序和 CPU 耗时都写进 JSON；CI 的 4k JSON 由 `run-pytest.py` 放进 `--report-dir`。10k 固定 off 在前，只记录数值，不参与门限判断。
 * 断言「两个设置确实走不同路径」（至少一半查询在 bm25 下顺序不同），否则时延差是在测同一条路径两次；
   这一条也让时延门在基线上必红（基线上 `bm25` 这个环境变量不存在）。
 * `test_perf_record.py` 保留为纯记录（2000 条、10 条查询 × 3 次），不设门。
@@ -441,7 +442,7 @@ r3 `b458e0e9` 上这两格同样绿（r3 的陈旧红在 `[tilde-already-built]`
   但 `tasks.md` T1 限定观察面只用公开入口，本套件不收白盒测试；记为已知限制，并建议开发侧补一条单元测试（报告 Minor）。
 * `assert_switch_is_live` 只证明开关**接线**了（off 与 bm25 的回应不同），不证明分数语义；
   分数语义由 §2 的排序测试与四个「顺序由常数决定」的夹具钉住。
-* 时延数字受本机负载影响，记录里带 `load1` 与 `cpu_count`。
+* 时延数字受本机负载和处理器影响；4k 记录的 `host.cpu_model` 尽力读取 Linux `/proc/cpuinfo` 的 `model name` 或 macOS `sysctl` 输出，失败时记 `unknown`。它只作环境说明，不参与判门；10k 不采集此字段。
 * `dl` 是否含两个字段分隔符（`len(heading)+len(content)+len(title)+2`）规格与文档都没有写死；
   对抗审查 A 实测：少算这 2 个字符时，六个夹具（k1 / b / overlap / stats / spec / tie-control）
   的期望序**完全不变**，所以本套件不钉这个口径（期望序也不依赖它）。
