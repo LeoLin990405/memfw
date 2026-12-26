@@ -892,35 +892,35 @@
     },
     {
       "path": "tests/test_adapter_deepseek.py",
-      "line": 80,
+      "line": 81,
       "rule": "secret_sk",
       "sha256_prefix": "924c49eb0fac",
       "reason": "Synthetic dummy API key fixture in DeepSeek adapter unit test"
     },
     {
       "path": "tests/test_adapter_deepseek.py",
-      "line": 232,
+      "line": 233,
       "rule": "secret_bearer",
       "sha256_prefix": "7a98197980a3",
       "reason": "Synthetic Authorization header assertion in DeepSeek adapter unit test"
     },
     {
       "path": "tests/test_adapter_deepseek.py",
-      "line": 471,
+      "line": 472,
       "rule": "secret_private_key",
       "sha256_prefix": "b163473f877e",
       "reason": "Synthetic PEM header fixture in DeepSeek adapter unit test"
     },
     {
       "path": "tests/test_adapter_deepseek.py",
-      "line": 492,
+      "line": 493,
       "rule": "home_path",
       "sha256_prefix": "734264e5d240",
       "reason": "Synthetic fake home path fixture in DeepSeek adapter unit test"
     },
     {
       "path": "tests/test_adapter_deepseek.py",
-      "line": 584,
+      "line": 585,
       "rule": "home_path",
       "sha256_prefix": "5e5b67cfcf98",
       "reason": "Synthetic fake home path fixture in DeepSeek adapter unit test"
