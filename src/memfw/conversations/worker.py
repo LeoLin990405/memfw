@@ -1759,6 +1759,13 @@ class ConversationWorker:
                     "budget": "max_tokens",
                     "backend_deadline": "max_seconds",
                 }.get(outcome, outcome)
+                if outcome == "backend_budget" and not sessions_done:
+                    # Refused before this run settled any job: the job is too big for a
+                    # whole budget, not for what is left of one. It is out of this run
+                    # (tried_run), so the next session gets its turn and opening slot.
+                    opened.discard(key)
+                    focus = None
+                    continue
                 if outcome == "backend_unavailable":
                     report.status = "degraded"
                 return
@@ -1840,14 +1847,15 @@ class ConversationWorker:
         else:
             # Give the oldest cross-run backlog one opening before later choices
             # return to newest-first; a new arrival cannot win this first slot.
+            # A session already tried waits from its last try, so one that keeps
+            # being refused yields to those that waited meanwhile.
+            def waiting_since(key: tuple[str, str]) -> str:
+                created = min(str(row["created_at"] or "") for row in groups[key])
+                tried = [str(row["updated_at"]) for row in groups[key] if row["tried_run"]]
+                return max([created, *tried])
+
             backlog = [key for key in fresh_keys if key not in self._planned_this_run]
-            backlog.sort(
-                key=lambda key: (
-                    min(str(row["created_at"] or "") for row in groups[key]),
-                    newest.get(key, ""),
-                    key,
-                ),
-            )
+            backlog.sort(key=lambda key: (waiting_since(key), newest.get(key, ""), key))
             planned = by_newest([key for key in fresh_keys if key in self._planned_this_run])
             fresh = [*backlog, *planned]
 
@@ -1922,11 +1930,13 @@ class ConversationWorker:
         status, code = result
         with self.state.open() as connection:
             if status == "budget":
-                # Budget deferral leaves the job eligible for another attempt.
+                # Budget deferral leaves the job eligible for another attempt. A conv-v2
+                # job its backend refused keeps this run's mark: not asked again in it.
+                refused = code == "backend_budget" and self.prompt_version != PROMPT_VERSION
                 connection.execute(
                     "UPDATE jobs SET status = 'pending', attempts = attempts - 1, tried_run = ?"
                     " WHERE job_id = ?",
-                    (job["tried_run"], job["job_id"]),
+                    (report.run_id if refused else job["tried_run"], job["job_id"]),
                 )
                 return code if code in BACKEND_STOPS else "budget"
             if status == "too_large":

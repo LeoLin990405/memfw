@@ -37,6 +37,7 @@ from memfw.conversations.worker import (
 )
 from memfw.dream.claims import DreamClaimStager, DreamClaimVerifier
 from memfw.history.redact import has_secret
+from memfw.ports.models import BackendBudgetExhausted
 from tests.conversation_fixtures import (
     EMAIL,
     SECRET,
@@ -803,6 +804,124 @@ def test_conv_v2_services_oldest_waiting_session_as_new_sessions_arrive(
             json.loads(blob)["first_user"] for task, blob in called if task == "session_summary"
         ]
         assert summaries == [_line(name, 0) for name in expected], called
+
+
+class _Budgeted(_Tagged):
+    """A conv-v2 backend with the DeepSeek adapter's own per-run token admission."""
+
+    def __init__(self, max_run_tokens: int) -> None:
+        super().__init__()
+        self.max_run_tokens = max_run_tokens
+        self.spent = 0
+        self.refused_calls: list[int] = []  # how many calls had gone out by then
+
+    def run(self, task: str, data: dict[str, Any], *, max_tokens: int) -> ModelReply:
+        blob = json.dumps(data, ensure_ascii=False)
+        reserved = len(blob.encode()) // 3 + 512
+        if self.spent + reserved > self.max_run_tokens:
+            self.refused_calls.append(len(self.calls))
+            raise BackendBudgetExhausted("backend_tokens")
+        self.spent += reserved
+        return ModelReply(super().run(task, data, max_tokens=max_tokens).text, reserved, 0)
+
+
+OVERSIZED = "检查这个用例。" * 500
+
+
+def _budget_run(
+    tmp_path: Path, rows: list[dict[str, Any]], minute: int, max_run_tokens: int, **budgets: Any
+) -> tuple[_Budgeted, Any]:
+    """One run at ``minute``, with a fresh backend budget and a clock that moves."""
+
+    backend = _Budgeted(max_run_tokens)
+    worker = _worker(tmp_path, backend, rows=rows, idle_minutes=0, **budgets)
+    ticks = iter(range(1_000_000))
+    worker.now = lambda: NOW + timedelta(minutes=minute, milliseconds=next(ticks))
+    return backend, worker.run()
+
+
+def _oversized(session: str, hour: int) -> list[dict[str, Any]]:
+    return [turn("codex", session, 0, "user", OVERSIZED, f"2026-01-05T{hour:02d}:00:00Z")]
+
+
+def _attempts(tmp_path: Path, session: str) -> set[int]:
+    with sqlite3.connect(tmp_path / "data" / "work.sqlite") as connection:
+        rows = connection.execute("SELECT attempts FROM jobs WHERE session_id = ?", (session,))
+        return {int(row[0]) for row in rows}
+
+
+def test_conv_v2_job_over_the_whole_backend_budget_does_not_stall_the_queue(
+    tmp_path: Path,
+) -> None:
+    rows = _oversized("s-big", 1)
+    backend, report = _budget_run(tmp_path, rows, 0, 2000)
+    assert report.stopped == "backend_budget"
+    assert (len(backend.calls), len(backend.refused_calls)) == (0, 1)
+
+    for index in range(1, 9):
+        rows += _session(f"s-new-{index}", f"new-{index}", 1, index + 1)
+        backend, report = _budget_run(tmp_path, rows, index, 2000)
+        assert _jobs(tmp_path)[f"session_summary:s-new-{index}"] == "done"
+        # Asked once per run, never charged an attempt, and still visible in the report.
+        assert len(backend.refused_calls) == 1
+        assert backend.spent <= 2000
+        assert report.stopped == "backend_budget"
+        assert _jobs(tmp_path)["chunk_summary:s-big"] == "pending"
+        assert _attempts(tmp_path, "s-big") == {0}
+
+    # The job was kept, not failed: a budget it fits in completes it.
+    _backend, report = _budget_run(tmp_path, rows, 9, 10_000)
+    assert report.stopped == ""
+    assert _jobs(tmp_path)["session_summary:s-big"] == "done"
+
+
+def test_conv_v2_oversized_job_leaves_the_backlog_slot_to_the_next_oldest(
+    tmp_path: Path,
+) -> None:
+    rows = _oversized("s-big", 1)
+    _budget_run(tmp_path, rows, 0, 0)
+    rows += _session("s-wait", "waiting", 1, 2)
+    _budget_run(tmp_path, rows, 1, 0)
+    rows += _session("s-new", "new", 1, 3)
+    _budget_run(tmp_path, rows, 2, 2000, max_sessions=1)
+    jobs = _jobs(tmp_path)
+    assert jobs["session_summary:s-wait"] == "done"
+    assert jobs["session_summary:s-new"] == "pending"
+
+
+def test_conv_v2_oversized_job_yields_across_runs_when_started_work_spends_first(
+    tmp_path: Path,
+) -> None:
+    """A run that already spent tokens must stop, so the refused job yields next run."""
+
+    def active_turn(index: int) -> dict[str, Any]:
+        stamp = f"2026-01-05T{index + 1:02d}:30:00Z"
+        return turn("codex", "s-active", index, "user", _line("active", index), stamp)
+
+    rows = [active_turn(0)]
+    _budget_run(tmp_path, rows, 0, 3800)
+    rows += _oversized("s-big", 2)
+    for index in range(1, 9):
+        # The started session grows, so every run spends on it before any other.
+        rows += [active_turn(index), *_session(f"s-new-{index}", f"new-{index}", 1, index + 1)]
+        backend, _report = _budget_run(tmp_path, rows, index, 3800)
+        assert "active" in backend.calls[0][1]
+        # At most one refusal, and it ends the run.
+        assert backend.refused_calls in ([], [len(backend.calls)])
+    jobs = _jobs(tmp_path)
+    # A session waits for the refused job at most one run.
+    assert [jobs[f"session_summary:s-new-{index}"] for index in range(1, 8)] == ["done"] * 7
+    assert jobs["chunk_summary:s-big"] == "pending"
+    assert _attempts(tmp_path, "s-big") == {0}
+
+
+def test_conv_v2_run_ends_when_no_job_fits_the_backend_budget(tmp_path: Path) -> None:
+    rows = [row for hour in (1, 2, 3) for row in _oversized(f"s-big-{hour}", hour)]
+    backend, report = _budget_run(tmp_path, rows, 0, 2000)
+    assert backend.calls == []
+    assert len(backend.refused_calls) == 3  # once each, then the run ends
+    assert report.stopped == "backend_budget"
+    assert report.status == "ok"
 
 
 def test_new_session_floor_starts_a_fresh_session_before_the_reserve_is_spent(

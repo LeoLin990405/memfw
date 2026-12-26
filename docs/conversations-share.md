@@ -307,7 +307,10 @@ episodes keep their vocabulary.
   Raising the reserved cap from 1024 to 4000 makes each reservation larger,
   so the same `max_run_tokens` has room for fewer calls. When the next attempt
   does not fit, the run stops: `stopped: backend_budget`, recorded in the run
-  row, and the job waits for the next run without spending an attempt. HTTP
+  row, and the job waits for the next run without spending an attempt. Under
+  `conv-v2`, a job refused before the run settled any other job does not fit a
+  whole budget: the run still reports `backend_budget`, sets that job aside
+  until the next run and goes on with the other sessions. HTTP
   429 and 5xx (and network errors) are retried with exponential backoff
   (`max_retries` 3, `backoff` 1 s, at most `max_backoff` 30 s, `Retry-After`
   honoured up to that cap). When the retries are used up, or a key is rejected
@@ -371,6 +374,8 @@ episodes keep their vocabulary.
   newest plan). On the first opening of an unstarted session in a run, the
   oldest cross-run pending session goes first, ordered by its earliest pending
   job's `created_at`, then earlier `session_ts`, then `(app, session_id)`.
+  A session whose job was already tried counts from that last try instead, so
+  one the backend keeps refusing yields to the sessions that waited meanwhile.
   Sessions planned during the current run and later unstarted sessions keep
   newest-first order. A session blocked on prerequisite jobs yields to a
   runnable session. The existing started-session and budget rules still apply.
