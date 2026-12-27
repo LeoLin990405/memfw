@@ -26,6 +26,9 @@ A change with its own design note answers the same five questions in
       in a dedicated release commit. **New convention proposed by this
       template, not an existing documented repository rule.**
 - [ ] A new switch is off by default, and the closed-state reply is byte-identical.
+      Base ref compared against: <ref, or name the other evidence>. The two
+      base-ref byte comparisons in `tests/test_mcp_split.py` are skipped unless
+      `MEMFW_ARCH_BASE_REF` is set, so a G4 pass without it is not evidence.
 - [ ] Timing tests carry `load_sensitive` when they cannot tell red from green
       on a loaded host.
 - [ ] No personal path, host name or credential in the diff, checked by hand.
