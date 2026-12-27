@@ -592,3 +592,82 @@ def test_cpu_model_is_read_from_linux_model_name_or_unknown(tmp_path: Path) -> N
     assert _linux_cpu_model(cpuinfo) == "Example CPU 123"
     assert _linux_cpu_model(tmp_path / "unavailable") == "unknown"
     assert _cpu_model(system="Unsupported") == "unknown"
+
+
+#: How many trailing rows of the tail-heavy sample carry the over-the-gate tail.
+TAIL_SAMPLES = 10
+#: Step between two consecutive tail rows, in milliseconds.
+TAIL_STEP_MS = 30.0
+#: Delta of the body rows: inside the gate, so the median never sees the tail.
+BODY_DELTA_MS = 100.0
+
+
+def _tail_heavy_rows() -> list[dict[str, Any]]:
+    """Deterministic sample whose tail breaks the gate while its median does not.
+
+    `_synthetic_rows` shifts every row by the same offset, so all order
+    statistics move together and p95 and the median always agree: a gate
+    rewired to the median would pass exactly when the p95 gate passes.  Here the
+    body keeps a small delta and only the last `TAIL_SAMPLES` rows grow, which
+    is the shape a real joint-scoring regression has -- most queries stay cheap
+    and a few get slow.
+    """
+    total = len(QUERIES) * REPEATS_PER_QUERY
+    body = total - TAIL_SAMPLES
+    assert body > 0, "样本数必须多于尾样本数"
+    rows: list[dict[str, Any]] = []
+    for index in range(total):
+        off_ms = 1000.0 + index
+        delta = (
+            BODY_DELTA_MS
+            if index < body
+            else BODY_DELTA_MS + TAIL_STEP_MS * (index - body + 1)
+        )
+        rows.append({
+            "off_ms": off_ms,
+            "bm25_ms": off_ms + delta,
+            "paired_delta_ms": delta,
+        })
+    return rows
+
+
+def test_sample_tail_breaks_the_gate_while_its_median_stays_inside(tmp_path: Path) -> None:
+    """The two statistics must disagree, or the sample cannot tell p95 from median."""
+    rows = _tail_heavy_rows()
+    summary = _summarise(
+        rows, load_before=0.0, load_after=0.0, elapsed_seconds=1.0, attempt=1
+    )
+    assert summary["delta_p95_ms"] > GATE_MS
+    assert summary["delta_p50_ms"] <= GATE_MS
+    assert summary["paired_delta"]["median_ms"] <= GATE_MS
+    # `_measure_until_valid` stamps this on every attempt before the gate reads it.
+    summary["invalidated"] = False
+
+    target = tmp_path / "tail-heavy.json"
+    record = {"attempts": [summary]}
+    with pytest.raises(pytest.fail.Exception, match="超过 150.0ms"):
+        _gate_record(record, target, summary)
+    saved = json.loads(target.read_text(encoding="utf-8"))
+    assert saved["verdict"] == "不通过"
+
+
+def test_retry_path_does_not_rescue_a_p95_failure_the_median_would_pass(tmp_path: Path) -> None:
+    """The real measure -> summarise -> gate wiring, on the tail-heavy sample."""
+    calls = 0
+
+    def measure() -> list[dict[str, Any]]:
+        nonlocal calls
+        calls += 1
+        return _tail_heavy_rows()
+
+    loads = iter([1.0, 1.0])
+    attempts, accepted = _measure_until_valid(measure, load1=lambda: next(loads))
+    assert calls == 1
+    assert accepted is attempts[0]
+    assert accepted["delta_p95_ms"] > GATE_MS
+    assert accepted["delta_p50_ms"] <= GATE_MS
+
+    target = tmp_path / "tail-heavy-retry.json"
+    with pytest.raises(pytest.fail.Exception, match="产品性能失败"):
+        _gate_record({"attempts": attempts}, target, accepted)
+    assert json.loads(target.read_text(encoding="utf-8"))["verdict"] == "不通过"
