@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 from memfw.core.models import EventKind
@@ -55,6 +56,19 @@ def write_memories(directory: Path, bodies: dict[str, str]) -> None:
         shutil.rmtree(directory)
     shutil.copytree(scratch / "memories", directory)
     shutil.rmtree(scratch)
+
+
+def add_memory(root: Path, memory_id: str, body: str) -> str:
+    """Commit a real CREATE into the vault at ``root``, as an author does; return its event hash.
+
+    Not an access: from then on the chain's last word on the memory is "it exists, with
+    the hash of exactly the file this leaves in ``memories/``".
+    """
+
+    Repository(root).add(memory_id, body, memory_id=memory_id)
+    created = [event for event in Repository(root).events() if event.memory_id == memory_id]
+    assert [event.kind for event in created] == [EventKind.CREATE]
+    return created[0].event_hash
 
 
 def append_access(root: Path, count: int, *, memory_id: str = "m0") -> list[str]:
@@ -126,8 +140,25 @@ class SyncHost:
         path.write_text(text, encoding="utf-8")
         path.chmod(0o755)
 
-    def publish_view(self, bodies: dict[str, str]) -> None:
+    def publish_view(
+        self, bodies: dict[str, str], *, copies: Mapping[str, Path] | None = None
+    ) -> None:
+        """Replace what the authority serves.
+
+        A ``copies`` entry goes into the view with the bytes of the live file and an
+        mtime a minute older. Rendering the memory again for the view would give it
+        another timestamp, so another hash than the CREATE on record says. The older
+        mtime is what makes the pull move the file: the sync seeds its staging copy
+        from the live memories, and rsync takes a file for current when size and
+        mtime agree.
+        """
+
         write_memories(self.view / "memories", bodies)
+        for memory_id, live in (copies or {}).items():
+            copy = self.view / "memories" / f"{memory_id}.md"
+            shutil.copyfile(live, copy)
+            older = int(live.stat().st_mtime) - 60
+            os.utime(copy, (older, older))
 
     def run(self, script: Path, *arguments: str, **extra: str) -> subprocess.CompletedProcess[str]:
         env = {

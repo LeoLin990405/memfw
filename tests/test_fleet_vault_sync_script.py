@@ -8,9 +8,13 @@ import os
 import re
 import shutil
 from pathlib import Path
+from subprocess import CompletedProcess
 
 import pytest
 
+from memfw.core.models import Event, EventKind
+from memfw.core.repository import Repository
+from memfw.runtime.index import is_search_index_fresh
 from tests.fleet_vault_sync_fixtures import (
     CANDIDATE,
     LEGACY,
@@ -18,6 +22,7 @@ from tests.fleet_vault_sync_fixtures import (
     ROOT,
     SOURCES,
     SyncHost,
+    add_memory,
     append_access,
     hashes,
     search_ids,
@@ -1018,6 +1023,215 @@ def test_every_exit_status_of_the_script_is_documented() -> None:
     used = {int(code) for code in re.findall(r"\b(?:fail|unhandled=)\s*(\d+)", script)}
     assert {2, 3, 4, 5, 6, 13, 20, 21} <= used
     assert used | {0, 10, 11, 12} == documented
+
+
+# -- a CREATE on record, before and after a sync --------------------------------
+#
+# The publisher proves that no event was lost. It replaces ``memories/`` whole and never
+# reads the chain's last word on a memory (``Repository.replay()``) against the files it
+# publishes. The two cases below show both sides of that line. The result is not looked at
+# with ``memfw fsck``: for a file that is missing it appends EXTERNAL_DELETE.
+
+CREATED = "created-local"
+BODY = "committed locally, before the authority had the memory quokka"
+#: What ``create-missing`` pins: the ruling that the mirror boundary is accepted.
+RULING = "mirror boundary accepted"
+BOUNDARY = (
+    "The event chain is kept, but the content can be replaced wholesale by the authority's "
+    "view; the terminal projection of a CREATE is not verified."
+)
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _publisher_checkpoint_is(host: SyncHost, chain: list[str]) -> bool:
+    """Whether ``checkpoint.json``, the chain the publisher recorded, is exactly ``chain``.
+
+    The digest is derived here again, not by the code under test.
+    """
+
+    recorded: object = json.loads((host.state / "checkpoint.json").read_text(encoding="utf-8"))
+    return recorded == {
+        "event_count": len(chain),
+        "last_hash": chain[-1],
+        "digest": hashlib.sha256("\n".join(chain).encode("ascii")).hexdigest(),
+    }
+
+
+def _create_locally(host: SyncHost) -> Event:
+    """A real CREATE in the live vault, then two accesses, so that it is not the head."""
+
+    add_memory(host.vault, CREATED, BODY)
+    append_access(host.vault, 2, memory_id=CREATED)
+    events = Repository(host.vault).events()
+    assert [event.kind for event in events] == [
+        EventKind.CREATE,
+        EventKind.MEMORY_ACCESS,
+        EventKind.MEMORY_ACCESS,
+    ]
+    return events[0]
+
+
+def _sync_over_a_local_create(
+    host: SyncHost, *, view_has_it: bool
+) -> tuple[CompletedProcess[str], Event, dict[str, object]]:
+    """An acceptance run over a vault with a CREATE on record; the view has it or not.
+
+    The view also has one new memory, so that the publish is seen to have happened. What
+    the vault says afterwards is read by memfw itself, not by the code under test.
+    """
+
+    _ok(host, CANDIDATE)
+    identity = (host.vault.stat().st_ino, (host.vault / ".memfw.lock").stat().st_ino)
+    created = _create_locally(host)
+    committed = hashes(host.vault)
+    index_fresh_before = is_search_index_fresh(Repository(host.vault))
+    live = host.vault / "memories" / f"{CREATED}.md"
+    host.publish_view(
+        {**VIEW, "m99": "brand new walrus body"},
+        copies={CREATED: live} if view_has_it else None,
+    )
+    result = host.run(CANDIDATE, "--require-nonzero")
+
+    chain, repository = hashes(host.vault), Repository(host.vault)
+    served = host.view / "memories" / f"{CREATED}.md"
+    pulled = (
+        live.is_file()
+        and served.is_file()
+        and int(live.stat().st_mtime) == int(served.stat().st_mtime)
+    )
+    evidence: dict[str, object] = {
+        "case": "create-present" if view_has_it else "create-missing",
+        "memory_id": CREATED,
+        "create_event_hash": created.event_hash,
+        "create_after_hash": created.after_hash,
+        "exit_code": result.returncode,
+        "events_before": len(committed),
+        "events_after": len(chain),
+        "chain_prefix_kept": chain[: len(committed)] == committed,
+        "checkpoint_is_chain": _publisher_checkpoint_is(host, chain),
+        "root_and_lock_inodes_kept": identity
+        == (host.vault.stat().st_ino, (host.vault / ".memfw.lock").stat().st_ino),
+        "file_present": live.is_file(),
+        "file_sha256": _sha256(live) if live.is_file() else None,
+        "file_pulled_from_view": pulled,
+        "replay_hash": repository.replay()[CREATED],
+        "index_fresh_before": index_fresh_before,
+        "index_fresh": is_search_index_fresh(repository),
+        "search_hits": sorted(search_ids(host.vault, "quokka")),
+        "walrus_published": "m99" in search_ids(host.vault, "walrus"),
+    }
+    if not view_has_it:
+        evidence.update(ruling=RULING, risk=BOUNDARY)
+    return result, created, evidence
+
+
+def _record(tmp_path: Path, evidence: dict[str, object]) -> None:
+    """Keep the evidence of one case: a file, and one line of the test's output.
+
+    Where the latency gate keeps its measurements: with ``MEMFW_CREATE_PROJECTION_RECORD``
+    set, the file is ``<that stem>-<case>.json`` next to that path, otherwise
+    ``<case>.json`` in the test's own directory. A passing test's ``print`` is captured
+    by pytest, so the file is where the evidence of a passing case is read from.
+    """
+
+    configured = os.environ.get("MEMFW_CREATE_PROJECTION_RECORD")
+    if configured:
+        stem = Path(configured)
+        target = stem.with_name(f"{stem.stem}-{evidence['case']}{stem.suffix or '.json'}")
+    else:
+        target = tmp_path / f"{evidence['case']}.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(evidence, ensure_ascii=False, indent=1, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    print(f"EVIDENCE {json.dumps(evidence, sort_keys=True)}")
+
+
+def test_create_present_keeps_the_event_and_the_file_in_agreement(
+    host: SyncHost, tmp_path: Path
+) -> None:
+    """The view carries the memory exactly as its CREATE has it on record.
+
+    After a run with ``--require-nonzero``: the chain before is the chain after, the
+    CREATE included; the file is there and its SHA-256 is the hash the CREATE recorded,
+    which is also what ``replay()`` gives; the new index finds it. So here what the kept
+    chain says about the memory is true of the vault. The file is the one the pull
+    brought (``file_pulled_from_view``), not the copy the sync stages from the vault.
+    """
+
+    result, created, evidence = _sync_over_a_local_create(host, view_has_it=True)
+    _record(tmp_path, evidence)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "memories=14 (was 13)" in result.stdout and "kept 3 events" in result.stdout
+    assert evidence == {
+        "case": "create-present",
+        "memory_id": CREATED,
+        "create_event_hash": created.event_hash,
+        "create_after_hash": created.after_hash,
+        "exit_code": 0,
+        "events_before": 3,
+        "events_after": 3,
+        "chain_prefix_kept": True,
+        "checkpoint_is_chain": True,
+        "root_and_lock_inodes_kept": True,
+        "file_present": True,
+        "file_sha256": created.after_hash,
+        "file_pulled_from_view": True,
+        "replay_hash": created.after_hash,
+        "index_fresh_before": False,
+        "index_fresh": True,
+        "search_hits": [CREATED],
+        "walrus_published": True,
+    }, json.dumps(evidence, indent=2, sort_keys=True)
+
+
+def test_create_missing_from_the_view_deletes_the_file_and_keeps_the_event(
+    host: SyncHost, tmp_path: Path
+) -> None:
+    """The view does not carry the memory. Accepted boundary: the mirror wins.
+
+    The sync passes as an acceptance run: exit 0 with ``--require-nonzero``, the chain
+    with the CREATE is the chain after, the index is fresh, and its line looks like any
+    other (13 memories before and after: the new one took the place of this one). What
+    that does not show, and this pins: the file is gone, while the chain's last word on
+    the memory is still its CREATE with the hash of the file that was there.
+
+    A publisher that refused this, or that appended a deletion, changes this case. That
+    is a ruling to make again, not a regression to fix here.
+    """
+
+    result, created, evidence = _sync_over_a_local_create(host, view_has_it=False)
+    _record(tmp_path, evidence)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "memories=13 (was 13)" in result.stdout and "kept 3 events" in result.stdout
+    assert evidence == {
+        "case": "create-missing",
+        "memory_id": CREATED,
+        "create_event_hash": created.event_hash,
+        "create_after_hash": created.after_hash,
+        "exit_code": 0,
+        "events_before": 3,
+        "events_after": 3,
+        "chain_prefix_kept": True,
+        "checkpoint_is_chain": True,
+        "root_and_lock_inodes_kept": True,
+        "file_present": False,
+        "file_sha256": None,
+        "file_pulled_from_view": False,
+        "replay_hash": created.after_hash,
+        "index_fresh_before": False,
+        "index_fresh": True,
+        "search_hits": [],
+        "walrus_published": True,
+        "ruling": RULING,
+        "risk": BOUNDARY,
+    }, json.dumps(evidence, indent=2, sort_keys=True)
 
 
 # -- acceptance runs -----------------------------------------------------------
