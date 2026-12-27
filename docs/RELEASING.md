@@ -37,6 +37,26 @@ Then wait for the pull request's `checks` job and for the `checks` run of the
 merge commit on `main`. A red run means: do not tag. Fix forward and release a
 later commit. A tag is never placed on a commit whose `main` run failed.
 
+### v0.8.7 sync gate (C1)
+
+C1 blocks release. The `checks` job reads the existing shard reports in both
+scopes. All 147 evidence cases and 79 script cases must run once and pass.
+Review changes to these counts with the tests. A skip (including xfail) blocks
+C1 even when pytest exits zero. Check for `rsync`, `/usr/bin/python3` and a
+non-root test user before diagnosing a regression.
+
+To reproduce only C1, use a fresh report directory and require both exits to
+be zero. The tests use a synthetic offline host. Deployment and observation
+of a production sync are separate steps.
+
+```sh
+reports=$(mktemp -d) &&
+  env -u SA_MEMFW_VAULT python -m pytest -q -o junit_family=xunit1 \
+    --junitxml="$reports/junit-rest.xml" \
+    tests/test_fleet_vault_sync_evidence.py tests/test_fleet_vault_sync_script.py &&
+  python .github/scripts/check-shards.py --c1-only --reports "$reports"
+```
+
 ## 3. Tag
 
 Tag the merge commit on `main` and push only the tag:
