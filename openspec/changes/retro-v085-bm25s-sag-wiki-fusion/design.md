@@ -20,7 +20,7 @@
 
 〔未知〕PR 描述没有记录被否决的方案。能从代码和测试确定的选择：
 
-- **默认档不变。** 运行时入口的 `tier` 缺省是 `fast`（`src/memfw/runtime/search.py:1542`），`RecallBoundary.tier` 本身是必填字段（`src/memfw/recall/boundary.py:28-30`）。`tests/test_v085_fusion_e2e.py::test_default_tier_is_the_pre_tier_call`（定义在 `:253`）和 `tests/test_recall_sag_tiers.py::test_fast_wire_shape_and_explicit_source_boundary` 钉住「默认回复不带新字段」。
+- **默认档不变。** 运行时入口的 `tier` 缺省是 `fast`（`src/memfw/runtime/search.py:1542`），`RecallBoundary.tier` 本身是必填字段（`src/memfw/recall/boundary.py:28-30`）。`tests/test_v085_fusion_e2e.py::test_default_tier_is_the_pre_tier_call`（定义在 `:253`）和 `tests/test_recall_sag_tiers.py::test_fast_wire_shape_and_explicit_source_boundary` 各钉住一部分：前者在同一版本内比较不传 `tier` 与显式 `fast`，结果 id 列表和顶层键集合相同，且没有 `tier` 键（`:257-259`）；后者断言 `fast` 的 `RecallOutcome` 序列化后没有 `tier` 和 `segments`（`:269-271`）。
 - **SAG 有硬上限。** `sag.py:19-21`：`MAX_SEEDS = 8`、`MAX_EDGES = 64`、`MAX_REFS = 16`。`tiered_search` 至多做一次 SAG 1-hop，accurate 档另外至多调用两次 heavy 源；步数上限 `MAX_ESCALATION_STEPS = 2` 只计 heavy 源，不计 SAG（`escalate.py:27,389-391,407,432-433`）。
 - **wiki 准入 fail-closed。** `src/memfw/wiki/job_builder.py:1-7`：抽取是确定性的，条目正文是某一节原文的前缀；clearance 之外的记忆只计数，不列 id。
 - **MCP wiki 工具默认关。** 开关 `mcp.wiki` 必须严格为 `True`（`tests/test_v085_fusion_e2e.py::test_wiki_tools_are_opt_in`）。
@@ -28,7 +28,7 @@
 
 ## 3. 请求与数据流、状态保存位置
 
-- **BM25S 增量。** `store.update()` 重读当前准入语料，算出变更集与隐藏集，写一个新的代际目录后 `os.rename` 发布；基座矩阵用硬链接复用。状态在适配器的数据目录里，不在 vault 的 Markdown 中。模型文件带完整性清单是 0.8.6 才加的（`INDEX_FORMAT = 4`，`store.py:73`）。
+- **BM25S 增量。** `store.update()` 重读当前准入语料，算出变更集与隐藏集，返回构建结果，不写盘（`store.py:716-814`）；`store.save()` 把它写成新的代际目录，再用 `os.rename` 原子发布（`store.py:853-977`）。有可用基座时，`save()` 优先用硬链接复用基座的模型文件，文件系统不支持时改为复制（`store.py:906-913`）。状态在适配器的数据目录里，不在 vault 的 Markdown 中。模型文件带完整性清单是 0.8.6 才加的（`INDEX_FORMAT = 4`，`store.py:73`）。
 - **分档召回。** `RecallBoundary.tier` 不是 `fast` 时，`kernel.py` 改调 `recall/escalate.py` 的 `tiered_search`：第一波 → SAG 1-hop →（仅 accurate）heavy 源。返回 `TieredOutcome`，比 `RecallOutcome` 多 `tier`、`segments` 等字段。每一跳的候选仍要过 `FilterPolicy` 和调用方准入。
 - **Wiki。** `stage` 从已放行的记忆生成候选；`check` 重新核对源哈希、源当前隐私级别、正文是否仍在源里；`approve` 对每个已检查条目再核对一次，任一失败整批拒绝（`src/memfw/wiki/intake.py`）。条目是 `wiki/` 下的 Markdown，这是权威状态；`wiki/.derived/` 是可删除的派生索引。
 - **读路径。** `WikiRecallProvider` 和 `runtime/wiki.py` 逐条核对源仍然可提供（`src/memfw/wiki/read.py` 的 `servable_source`）。MCP wiki 工具在 `runtime/wiki.py`，只读，受 `mcp.wiki` 控制。但 0.8.5 的 `WikiRecallProvider` 读路径不是只读的：`130dbe32` 的 `src/memfw/wiki/provider.py:50` 调 `index_rows()`，后者经 `ensure_index()` 在需要时重建 `wiki/.derived/`（`130dbe32` 的 `src/memfw/wiki/store.py:183-195`）。这一点由 #139 改掉。
@@ -55,7 +55,7 @@
 
 - **mmap 文件被截断。** 0.8.5 只在加载期兜底（`test_adapter_bm25s_delta.py::test_load`）；`score()` 阶段的损坏要到 0.8.6 的加载前校验才挡住。
 - **冻结套件。** 新增的 `wiki` 命令行让 `add-native-hooks` 的帮助文本规则多放行一行，`anh_support.py` 与其 MANIFEST 在同一提交里改动。审计见 `reports/frozen-suite-audit-0.8.4-0.8.5.md`。
-- **停止。** 关掉 `mcp.wiki`、不传 `tier`、不配 bm25s，三条线都不生效。
+- **停止。** 只就默认调用路径而言：关掉 `mcp.wiki`，MCP 的 wiki 工具不可用（`src/memfw/runtime/wiki.py:51-58`）；不传 `tier`，召回走 `fast`；不在 `runtime.recall.adapters` 里配 bm25s，它不参与召回。这三项不覆盖全部 wiki 入口：`WikiRecallProvider` 由 `runtime.recall.adapters` 单独启用，要另外移除（`src/memfw/wiki/provider.py:3`）；`memfw wiki` 命令和 `okf export --include-wiki` 不受 `mcp.wiki` 控制，不调用即不生效（`src/memfw/cli.py:4111-4193,4221-4242`）。
 
 ## 5. 用什么测试验证？结果能证明什么，还有什么没验证？
 
@@ -63,7 +63,7 @@
 
 这些测试证明（按用例名）：
 
-- 默认档的线上形状与分档之前一致；
+- 同一版本内，不传 `tier` 与显式 `fast` 的结果 id 列表和顶层键集合相同，回复没有 `tier` 键；`fast` 的内核结果序列化后没有 `tier` 和 `segments`。没有与分档之前的版本比较，也没有比较其余字段的值；
 - SAG 在扩展前后都过滤，调用方准入不能被第二个源绕过，heavy 源的步数上限与截止时间会拦住后续工作；
 - wiki 的状态机、源变更后阻止 check 与 approve、隐私收紧后阻止、撤回的源在所有出口下架；派生索引删掉后召回会重建它（`130dbe32` 的 `tests/test_llm_wiki.py:133-141`）；一次 MCP `wiki_search` 前后 `wiki/w-*.md` 的内容不变（`130dbe32` 的 `tests/test_v085_fusion_e2e.py:306-308`，只比对这些 Markdown 文件，不覆盖 `wiki/.derived/`）；
 - BM25S 叠加层的复用、掩码、重载、清除，以及只带 delta 的 id 在残留清理里可见。

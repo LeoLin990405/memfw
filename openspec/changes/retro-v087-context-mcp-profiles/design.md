@@ -28,12 +28,12 @@
 两处名实不符（〔事实〕，P0 核对时发现，PR 描述与 CHANGELOG 没有说明）：
 
 - `compile_graded_context` 和 `compile_context_pack_payload` 的函数默认值是 `True`（`src/memfw/context/compiler.py:295-296,419-420`），而 `compile_context_pack_payload` 由 `memfw.context` 导出。绕过入口直接调这两个函数，默认启用新行为。
-- `memory_context` 的 MCP `inputSchema` 只声明 `limit_tokens`、`v`、`policy`、`slots`、`if_version`（`src/memfw/mcp/schema.py:172-209`）。服务端还接受 `phase`、`query`、`session_ref`、`slot_budgets`、`graded_detail`、`cache_friendly_order`（`server.py:400-408`），按 schema 调用的客户端看不到后两个开关。
+- `memory_context` 的默认 MCP `inputSchema`（`runtime.context.extended` 关闭时）只声明 `limit_tokens`、`v`、`policy`、`slots`、`if_version`（`src/memfw/mcp/schema.py:172-209`）。服务端还接受 `phase`、`query`、`session_ref`、`slot_budgets`、`graded_detail`、`cache_friendly_order`（`server.py:400-408`）。`runtime.context.extended` 打开后，schema 会动态补上前四个（`src/memfw/mcp/tools_context.py:122-137`、`schema.py:735-755`；测试 `tests/test_gemini5_extend_memory_context_d11_golden.py:157-172`）；后两个编译开关在两种 schema 里都没有声明，按 schema 调用的客户端看不到。
 
 ## 3. 请求与数据流、状态保存位置
 
 - **Profile。** `--profile` / `--toolsets` 或两个环境变量 → 服务端启动时解析 → `tools/list` 经 `filter_tools` 过滤 → 调用被禁工具时在派发前回 `tool_not_enabled`。状态只在进程内。
-- **分级编译。** `memory_context` 的两个参数 → `runtime.py:4707` 的 `if graded_detail or cache_friendly_order:` → `compile_context_pack_payload`（`:4710`）→ 结果放进回复的 `compiled_context` 键。不落盘。只有 `v=2`、不是 `closing` 阶段、且 `if_version` 没有命中时才走到这个分支：`v=1`（schema 的默认值）、`closing` 和 `unchanged: true` 三种回复都提前返回（`:4647-4648,4651-4660,4686-4699`），这时传了开关也没有 `compiled_context`。
+- **分级编译。** `memory_context` 的两个参数 → `runtime.py:4707` 的 `if graded_detail or cache_friendly_order:` → `compile_context_pack_payload`（`:4710`）→ 结果放进回复的 `compiled_context` 键。不落盘。只有 `v=2`、校验后的 `checked.phase` 不是 `closing`、且 `if_version` 没有命中时才走到这个分支：`v=1`（schema 的默认值）、`checked.phase == "closing"` 和 `unchanged: true` 三种回复都提前返回（`:4647-4648,4651-4660,4686-4699`），这时传了开关也没有 `compiled_context`。`closing` 这一条只在 `runtime.context.extended` 打开时成立；它默认关闭，此时请求里的 `phase` 被忽略、归为 `None`（`:4609-4623`；测试 `tests/test_gemini5_extend_memory_context_d11_golden.py:78-103`），单凭 `phase="closing"` 不会提前返回。
 - **溯源同步。** `reconcile_source_update`、`replace_stale_atomically`、`sweep_expired_stale`、`detect_multi_source_conflicts`（`provenance_sync.py:175,255,292,314`）。〔事实〕`src/` 里没有调用方：`git grep provenance_sync -- src/ eval/ scripts/ packages/` 只命中 `eval/c5_bench.py:25`。`stale` 状态只存在于函数返回值里，没有持久化，也没有运行时入口。
 - **C5-Bench。** 读内置的合成用例，逐维打分，`composite` 低于 0.85 判不通过（`eval/c5_bench.py:248`）。不联网，不调模型。
 
@@ -52,7 +52,7 @@
 
 | 文件 | 测试函数数 | 证明 |
 |---|---|---|
-| `tests/test_mcp_toolset_profiles.py` | 8（其一参数化为 5 组，pytest 收集 12 例） | 默认不过滤且逐字节一致；lean 在 native 与 Fleet 兼容下精简 schema 并失败关闭；环境变量与显式参数的优先级；未知或空的 profile / toolset 抛 `ValueError`（`:152-166`）；命令行遇到未知 toolset 以退出码 2 结束（`:169-177`）；stdio 子进程下的 lean |
+| `tests/test_mcp_toolset_profiles.py` | 8（其一参数化为 5 组，pytest 收集 12 例） | 默认与 `full` 都不过滤：`gw.tools()` 与同版 `TOOLS` 相等，默认工具表按键排序后的 JSON 也一致（`:45-50`；不比较实际发送的协议字节，也不与旧版本比较）；lean 在 native 与 Fleet 兼容下精简 schema 并失败关闭；环境变量与显式参数的优先级；未知或空的 profile / toolset 抛 `ValueError`（`:152-166`）；命令行遇到未知 toolset 以退出码 2 结束（`:169-177`）；stdio 子进程下的 lean |
 | `tests/test_context_graded_compiler.py` | 6 | 缓存友好的排序与稳定的前缀指纹；三档细节与预算；CJK 摘录；取代标注；指针行；`memory_context` 不传开关时回复里没有 `compiled_context`（`:198-200`，只断言这一个键） |
 | `tests/test_provenance_zero_gap_sync.py` | 4 | 引文迁移不调模型；原子替换；多源冲突保留；版本回退失败关闭 |
 | `tests/test_eval_c5_bench.py` | 3 | 内置用例五维全过；每个降级维度可区分；CLI 的 JSON 输出 |
