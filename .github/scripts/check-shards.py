@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The `checks` gate: lint passed, every pytest shard passed, and together the
-shards ran the whole collected suite exactly once.
+shards ran the whole collected suite exactly once, including C1 without skips.
 
 Reads the `pytest-report-*` artifacts (one directory per shard, each with a
 `shard-I.json` manifest and junit reports written by run-pytest.py) and the
@@ -94,14 +94,53 @@ def junit_totals(reports: Path) -> dict[str, int]:
     return totals
 
 
+# v0.8.7 sync acceptance baseline. Review count changes with the affected tests.
+C1 = {
+    "tests/test_fleet_vault_sync_evidence.py": 147,
+    "tests/test_fleet_vault_sync_script.py": 79,
+}
+
+
+def c1_problems(reports: Path) -> list[str]:
+    """Check the xunit1 cases across shards, irrespective of skips outside C1."""
+    seen: dict[str, set[str]] = {file: set() for file in C1}
+    problems = []
+    for path in sorted(reports.rglob("junit-rest.xml")):
+        for case in ET.parse(path).iter("testcase"):
+            file = case.get("file", "")
+            if file not in C1:
+                continue
+            name = case.get("name", "")
+            if not name or name in seen[file]:
+                problems.append(f"C1 missing or duplicate name: {file}::{name}")
+            seen[file].add(name)
+            for child in case:
+                if child.tag in ("skipped", "failure", "error"):
+                    problems.append(f"C1 {child.tag}: {file}::{name}")
+    for file, expected in C1.items():
+        if len(seen[file]) != expected:
+            problems.append(f"C1 {file}: expected {expected} cases, found {len(seen[file])}")
+    if not problems:
+        print(f"C1: {sum(C1.values())} passed, 0 failed, 0 errors, 0 skipped")
+    return problems
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("--shards", type=int, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--shards", type=int)
+    mode.add_argument("--c1-only", action="store_true", help="check only local C1 JUnit results")
     parser.add_argument("--reports", type=Path, required=True)
     args = parser.parse_args(argv)
 
+    problems = c1_problems(args.reports)
+    if args.c1_only:
+        for problem in problems:
+            print(f"::error::{problem}")
+        return 1 if problems else 0
+
     needs = json.loads(os.environ.get("NEEDS_JSON") or "{}")
-    problems = job_problems(needs)
+    problems += job_problems(needs)
     manifests = load_manifests(args.reports) if args.reports.is_dir() else []
     problems += manifest_problems(manifests, args.shards)
 

@@ -64,9 +64,11 @@ def _all_nodes(runner: ModuleType) -> list[str]:
     return [*PLAIN_NODES, *runner.TIMING_NODES, *runner.RECORD_ONLY_NODES]
 
 
-def _write_junit(path: Path, tests: int, failures: int = 0, skipped: int = 0) -> None:
+def _write_junit(
+    path: Path, tests: int, failures: int = 0, skipped: int = 0, *, nodes: tuple[str, ...] = ()
+) -> None:
     root = ET.Element("testsuites")
-    ET.SubElement(
+    suite = ET.SubElement(
         root,
         "testsuite",
         tests=str(tests),
@@ -74,6 +76,9 @@ def _write_junit(path: Path, tests: int, failures: int = 0, skipped: int = 0) ->
         errors="0",
         skipped=str(skipped),
     )
+    for node in nodes:
+        file, name = node.split("::", 1)
+        ET.SubElement(suite, "testcase", file=file, name=name)
     path.parent.mkdir(parents=True, exist_ok=True)
     ET.ElementTree(root).write(path)
 
@@ -110,7 +115,8 @@ class FakePytest:
                     for node in _all_nodes(self.runner)
                     if self.runner.node_file(node) in files and node not in isolated
                 ]
-                _write_junit(junit, len(ran) - self.short)
+                count = len(ran) - self.short
+                _write_junit(junit, count, nodes=tuple(ran[:count]))
             else:
                 _write_junit(junit, 1)
         return 1 if self.fail_on is not None and self.fail_on in command else 0
@@ -347,6 +353,12 @@ def test_a_shard_that_reports_fewer_tests_than_collected_fails(
 def _run_shards(
     runner: ModuleType, monkeypatch: pytest.MonkeyPatch, reports: Path, shards: int
 ) -> Path:
+    c1 = tuple(
+        f"tests/test_fleet_vault_sync_{part}.py::test_case[{i}]"
+        for part, count in (("evidence", 147), ("script", 79))
+        for i in range(count)
+    )
+    monkeypatch.setattr(sys.modules[__name__], "PLAIN_NODES", PLAIN_NODES + c1)
     _fake(runner, monkeypatch)
     for shard in range(1, shards + 1):
         report = reports / f"pytest-report-{shard}"
@@ -385,6 +397,40 @@ def test_checks_passes_a_complete_run(
     monkeypatch.setenv("NEEDS_JSON", json.dumps(SUCCESS))
     assert checker.main(["--shards", "2", "--reports", str(reports)]) == 0
     assert "2 of 2 shard reports" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fault", ["skipped", "failure", "error", "missing", "duplicate", "other"])
+def test_checks_requires_every_c1_case_to_pass(
+    runner: ModuleType,
+    checker: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fault: str,
+) -> None:
+    reports = _run_shards(runner, monkeypatch, tmp_path, 2)
+    monkeypatch.setenv("NEEDS_JSON", json.dumps(SUCCESS))
+    target = "tests/test_alpha.py" if fault == "other" else "tests/test_fleet_vault_sync_script.py"
+    for path in reports.rglob("junit-rest.xml"):
+        xml = ET.parse(path)
+        suite = xml.getroot()[0]
+        cases = suite.findall(f"testcase[@file='{target}']")
+        if not cases:
+            continue
+        if fault == "missing":
+            cases[0].set("file", "tests/test_other.py")  # overall count still matches
+        elif fault == "duplicate":
+            cases[0].set("name", cases[1].attrib["name"])
+        else:
+            tag = "skipped" if fault == "other" else fault
+            ET.SubElement(cases[0], tag)
+            suite.set({"failure": "failures", "error": "errors"}.get(tag, tag), "1")
+        xml.write(path)
+        break
+    else:
+        pytest.fail(f"missing fixture for {target}")
+    expected = 0 if fault == "other" else 1
+    assert checker.main(["--shards", "2", "--reports", str(reports)]) == expected
+    assert checker.main(["--c1-only", "--reports", str(reports)]) == expected
 
 
 @pytest.mark.parametrize("job", REQUIRED_JOBS)
