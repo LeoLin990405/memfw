@@ -17,19 +17,13 @@ from privacy_probe_support import meta_resolve as meta_resolve
 from privacy_probe_support import resolve_payload
 from privacy_probe_support import vault as vault
 
+QMD_SWITCH = "MEMFW_CATALOG_ADMIT_QMD"
+
 
 def _documents(payload):
     return {doc["id"]: doc for doc in payload["documents"]}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "PROBE-Q2 memfw resolve privacy_class: the vault privacy field and "
-        "privacy: tags are ignored; local-private/unknown records are "
-        "reported as privacy_class 'none' with a body"
-    ),
-)
 def test_resolve_privacy_class_is_at_least_as_strict_as_contract(vault, meta_resolve):
     """Requirement: catalog-v1 §4/§6.4; resolve reports the canonical class.
 
@@ -52,29 +46,48 @@ def test_resolve_privacy_class_is_at_least_as_strict_as_contract(vault, meta_res
     assert all(documents[mid]["body"] for mid in RESOLVE_PRIVACY_EXPECTED)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "PROBE-Q2 memfw.projection.filter_resolved with clearance {'none'}: "
-        "a local-private/unknown record resolved as privacy_class 'none' is "
-        "kept and its body is released"
-    ),
-)
-def test_filter_resolved_excludes_local_and_unknown(vault, meta_resolve):
+def test_filter_resolved_excludes_local_and_unknown(vault, meta_resolve, monkeypatch):
     """Requirement: catalog-v1 §6.4 privacy step; unknown never passes.
 
     Scenario: resolve a batch of local-private/unknown records and run the
     documented consumer filter with the legacy ``{none}`` clearance (which
-    expands to public+shared).  None of them may survive with a body.
+    expands to public+shared).  None of them may survive with a body.  The
+    catalog switch is off, so the catalog admission path cannot hide a leak.
     """
     from memfw.projection import FilterSettings, filter_resolved
 
+    monkeypatch.delenv(QMD_SWITCH, raising=False)
     ids = sorted(LOCAL_OR_UNKNOWN_TENANT_EMPTY)
     payload = resolve_payload(vault, meta_resolve, ids)
     filtered = filter_resolved(payload, FilterSettings(clearance=frozenset({"none"})))
     kept = {doc["id"] for doc in filtered["documents"]}
     leaked = sorted(kept & LOCAL_OR_UNKNOWN_TENANT_EMPTY)
     assert leaked == [], f"filter_resolved kept local/unknown ids: {leaked}"
+
+
+@pytest.mark.parametrize("switch", [None, "1"], ids=["qmd-off", "qmd-on"])
+def test_filter_resolved_same_verdict_with_qmd_switch_on_and_off(
+    vault, meta_resolve, monkeypatch, switch
+):
+    """Requirement: catalog-v1 §4/§6.4; the QMD switch does not change privacy.
+
+    Scenario: every tenant ``""`` record goes through the consumer filter with
+    the switch off and on.  Both keep exactly the public and shared records,
+    with their bodies, and count every other record as ``filtered_privacy``.
+    """
+    from memfw.projection import FilterSettings, filter_resolved
+
+    monkeypatch.delenv("MEMFW_CATALOG_DB", raising=False)
+    if switch is None:
+        monkeypatch.delenv(QMD_SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(QMD_SWITCH, switch)
+    ids = sorted(mid for mid, case in CASES.items() if case.get("tenant", "") == "")
+    payload = resolve_payload(vault, meta_resolve, ids)
+    filtered = filter_resolved(payload, FilterSettings(clearance=frozenset({"none"})))
+    kept = {doc["id"] for doc in filtered["documents"] if doc["body"]}
+    assert kept == set(ids) - LOCAL_OR_UNKNOWN_TENANT_EMPTY
+    assert filtered["output_meta"]["filtered_privacy"] == len(LOCAL_OR_UNKNOWN_TENANT_EMPTY)
 
 
 def test_filter_resolved_default_tenants_reject_fleet(vault, meta_resolve):

@@ -5422,6 +5422,11 @@ These documentation updates leave runtime defaults and the vault format unchange
 
 ### Fixed
 
+- **`privacy:*` tags in `memfw resolve`** (`src/memfw/projection.py`): `resolve` now counts vault
+  `privacy:*` tags (catalog-v1 §4). Before, a `privacy: public` record tagged
+  `privacy:local-private` was reported as `privacy_class: none`, and `filter_resolved` released its
+  body unless `MEMFW_CATALOG_ADMIT_QMD=1`. `filter_resolved` also reads the payload's own tags, so
+  a payload from an older `resolve` is not released either. The projection export is unchanged.
 - **Notes index `end_line`** (`src/memfw/notes/index.py`): `sections.end_line` is now the line of
   the chunk's last non-whitespace character (heading line and leading blank lines counted, every
   chunk no longer restarting at `start_line`), and a preamble is anchored on its first body line
