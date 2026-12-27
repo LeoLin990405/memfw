@@ -28,8 +28,10 @@ A change with its own design note answers the same five questions in
 - [ ] A new switch is off by default, and the closed-state reply is byte-identical.
 - [ ] Timing tests carry `load_sensitive` when they cannot tell red from green
       on a loaded host.
-- [ ] No personal path, host name or credential in the diff
-      (`tests/test_docs_leak_scan.py` fails the run otherwise).
+- [ ] No personal path, host name or credential in the diff, checked by hand.
+      `tests/test_docs_leak_scan.py` catches only known patterns (some path
+      prefixes, one domain suffix, private IPv4 ranges, some credential
+      prefixes); it does not recognise bare host names or other paths.
 
 ### Frozen acceptance suites
 

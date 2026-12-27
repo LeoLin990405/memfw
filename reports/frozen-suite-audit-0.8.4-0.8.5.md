@@ -37,15 +37,21 @@ them to be listed. CI runs it as the first `run:` step of the
   OTHER_APPROVED_ROWS = (re.compile(r"^│ working\s"), re.compile(r"^│ wiki\s"))
   ```
 
-  `help_difference_is_allowed` (`anh_support.py:985-1007`) uses it to accept a
-  `--help` listing that gained exactly one more row. The new `memfw wiki`
-  sub-app adds the `wiki` row, so without this change
-  `test_t0_golden_closed_state.py::test_help_text_gains_exactly_one_line` and
-  `test_t6_device_selfcheck.py` fail.
+  `help_difference_is_allowed` (`anh_support.py:985-1007`) uses it to ignore
+  single inserted rows that match an approved pattern, and then requires that
+  the `hook` row is the only difference left. The new `memfw wiki` sub-app adds
+  the `wiki` row, which the recorded baseline does not have. As long as that
+  baseline stays as recorded, the T0 test
+  `test_t0_golden_closed_state.py::test_help_text_gains_exactly_one_line`
+  (`:152-168`) refuses the listing without this change, because it compares the
+  real `--help` output with the baseline.
+- `test_t6_device_selfcheck.py` does not depend on the `wiki` row. It compares
+  two real `--help` runs with each other (`:818-824`) and checks the rule itself
+  on invented help texts that contain no `wiki` row (`:829-988`).
 - No `test_*.py` in the suite changed and no test was added.
 - The manifest was updated in the same commit: the `anh_support.py` line went
   from `e01c2981…` (the hash at `5cbd58b0`) to `b2ba63df…`, which is the
-  hash of the file at `130dbe32`, at `be7d1d53` and in the working tree.
+  hash of the file at `130dbe32`, at `be7d1d53` and at `5eeb0d6b`.
 - `git diff be7d1d53 130dbe32 -- tests/acceptance/add-native-hooks/` is empty:
   the ten files changed after the review contain no suite file.
 - Precedent: `8023e096` (v0.8.2) made the same one-row extension for the

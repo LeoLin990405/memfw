@@ -2,17 +2,19 @@
 
 回溯记录，2026-12-20 按任务 P0-6 补写。对应 PR #139（提交 `19b3eadc`，2026-12-20 合并，13 个文件，+552/−29）。版本号由其后的 PR #140（`2daf910b`）改到 0.8.6，`v0.8.6` 指向 `2daf910b`。这个 PR 合并时没有 openspec，没有改 `docs/`，GitHub 上没有 review 记录。本文按仓库的五问格式事后补记，不授权任何改动。
 
-标注：〔事实〕来自提交、PR 描述、#138 终审和当前代码；〔推断〕是从条目对应读出来的，没有文字记录佐证；〔未知〕是当时没有留下的记录。
+标注：〔事实〕来自提交、PR 描述、历史任务摘要和固定快照的代码；〔推断〕是从条目对应读出来的，没有文字记录佐证；〔未知〕是当时没有留下的记录。#138 终审全文未取得，不作为事实来源；凡涉及终审编号的对应关系都是〔推断〕。
+
+快照：除另注外，本文的源码与测试行号以 `5eeb0d6b`（v0.8.7）为准，「当前」一类说法也指该快照；其后 `main` 上的行号已有漂移（例如 `d73287b1` 改过 `store.py` 和 `wiki/store.py`）。
 
 ## 1. 要解决什么问题？不改会怎样？
 
 〔事实〕PR 描述第一句是 "Hardens the v0.8.5 fusion stack"，分三条线：
 
 1. **BM25S 模型文件**（`packages/adapters/memfw-adapter-bm25s`）：`fsync` 每个 `*.index.*` 矩阵文件和目录；`manifest.json` 记 `{size, sha256}` 清单（`INDEX_FORMAT` 3 → 4，`store.py:73`）；加载前校验；损坏的代际自动隔离并重建。
-2. **Wiki 严格只读召回**（`src/memfw/wiki/`、`src/memfw/runtime/wiki.py`）：`index_rows(readonly=True)` 用 SQLite `mode=ro`（`wiki/store.py:203-217`），派生索引缺失、过期或 vault 只读时回退到内存扫描，不写任何文件；wiki 工具回报 `truncated`（`runtime/wiki.py:128,173`）。
+2. **Wiki 严格只读召回**（`src/memfw/wiki/`、`src/memfw/runtime/wiki.py`）：`index_rows(readonly=True)` 用 SQLite `mode=ro` 打开派生索引（`wiki/store.py:203-233`），指纹相符就直接读，只读挂载本身不触发回退；索引缺失、是符号链接、指纹不符或读取失败时，才回退到内存扫描。两条路都不写文件；wiki 工具回报 `truncated`（`runtime/wiki.py:128,173`）。
 3. **`balanced` 档可观测性与参数对齐**（`src/memfw/recall/`）：显式请求 heavy 源时记 `SourceScope(name, "skipped", "tier", 0, 0)`（`escalate.py:380`），`"tier"` 进 `SKIP_REASONS`（`boundary.py:20-22`）；固定波次的档拒绝非法 `rounds`，干净地忽略 `shadow_*`。
 
-〔推断〕这三条线对应 #138 终审的六条 P2：模型文件对应 P2-8，只读召回对应 P2-5，`balanced` 档对应 P2-3，`rounds` / `shadow_*` 对应 P2-10，`truncated` 对应 P2-11，「按 `mtime_ns` 选最新基座」（`store.py:712`）对应 P2-12。依据是 CHANGELOG 条目与终审条目一一对应，PR 描述没有引用终审编号。
+〔推断〕这三条线对应 #138 终审的六条 P2（编号沿用 `retro-v085-bm25s-sag-wiki-fusion/design.md` 第 4 节，终审原文未核对）：模型文件对应 P2-8，只读召回对应 P2-5，`balanced` 档对应 P2-3，`rounds` / `shadow_*` 对应 P2-10，`truncated` 对应 P2-11，「按 `mtime_ns` 选最新基座」（`store.py:712`）对应 P2-12。依据是 CHANGELOG 条目与该节的问题摘要一一对应，PR 描述没有引用终审编号。
 
 不改会怎样〔推断；依据代码路径与 PR 描述，#138 终审全文未取得，不能作为事实核对〕：截断的 npy 在 mmap 下可能在 `score()` 阶段触发无法捕获的 SIGBUS；作为 recall 适配器启用时，一次 `memory_search` 会往 `<vault>/wiki/.derived/` 写文件，只读挂载上抛 `sqlite3.Error`；`balanced` 查询的调用方分不清「本档不跑」和「没配」。
 
@@ -30,7 +32,7 @@
 ## 3. 请求与数据流、状态保存位置
 
 - **BM25S。** `store.save()` 写模型文件后逐个 `fsync`（`store.py:985,1010`），再原子发布；`store.load()` 先 `_verify_model_files`，失败抛 `ModelIntegrityError`（`store.py:89`）；`provider.refresh()` 捕获后走重建，把坏代际隔离。状态在适配器数据目录的代际目录里。
-- **Wiki 只读。** `WikiRecallProvider.search()` 调 `index_rows(readonly=True)`：以 `mode=ro` 打开派生索引；打不开或指纹不符就在内存里扫 Markdown。`wiki/.derived/` 可以不存在，也可以不可写。
+- **Wiki 只读。** `WikiRecallProvider.search()` 调 `index_rows(readonly=True)`：以 `mode=ro` 打开派生索引；索引缺失、是符号链接、指纹不符或读取失败，就在内存里扫 Markdown。`wiki/.derived/` 可以不存在，也可以不可写。
 - **`balanced` 档。** `tiered_search` 遇到显式写进 `boundary.sources` 的 heavy 源时，不执行，只追加一行 `skipped/tier`。
 
 ## 4. 可能失败的地方、如何发现、恢复或停止
@@ -43,7 +45,7 @@
 
 ## 5. 用什么测试验证？结果能证明什么，还有什么没验证？
 
-〔事实〕#139 在 #138 的四个测试文件里加了 13 个用例（`git show <sha>:<file>` 对比函数名）：
+〔事实〕#139 在 #138 的四个测试文件里加了 13 个测试函数（`git show <sha>:<file>` 对比函数名；参数化函数只计一次，不等于 pytest 收集的用例数）：
 
 - `tests/test_adapter_bm25s_delta.py`（7 个）：`test_sync_and_inventory_full_and_delta`、`test_integrity_before_loader`、`test_legacy_without_inventory_uses_eager_load`、`test_legacy_truncated_file_returns_none_without_mmap`、`test_provider_quarantines_and_rebuilds_corrupted_generation`、`test_newest_matching_base`、`test_model_sync_failure_aborts_publication`；
 - `tests/test_llm_wiki.py`（3 个）：`test_provider_reads_matching_index_without_rebuilding_or_scanning`、`test_readonly_index_fingerprint_mismatch_falls_back_without_writing`、`test_provider_search_on_readonly_wiki_dir_never_writes`；
@@ -58,4 +60,5 @@
 
 - PR 描述的「62 passed」「红绿差分」是作者自述，仓库里没有回执。
 - 没有针对「损坏代际在 `score()` 阶段触发 SIGBUS」的端到端复现；测试验证的是加载前的拦截。
-- 仓库外的评审记录无法核对。
+- 没有针对「只读挂载上存在有效索引」的测试：读有效索引的用例在可写目录上跑，只读目录的用例先删掉了 `.derived/`。
+- 仓库外的评审记录无法核对，包括 #138 终审全文。
