@@ -82,7 +82,7 @@ keyed by the `files/`-relative `path`. [`join_meta`](#join-rule) connects them.
 | `superseded_by` | vault frontmatter, else lifecycle source | frontmatter (vault value) | yes (either source) |
 | `valid_to` | vault frontmatter | frontmatter | yes |
 | `valid_until` | lifecycle source `items[].valid_until` | never | yes |
-| `privacy` | lifecycle source `items[].privacy` + vault tag `sensitivity:private` | never | raw value + `privacy_class` |
+| `privacy` | lifecycle source `items[].privacy` + vault `privacy` / `sensitivity` fields, `sensitivity:*` tags and, in `resolve`, `privacy:*` tags | never | raw value + `privacy_class` |
 | `tenant` | vault `MemoryDocument.tenant` (never derived from `scope`) | frontmatter | yes |
 | `scope` | lifecycle source `items[].scope` | never | yes (not filtered on) |
 | `layer`, `tier`, `is_stub` | vault | frontmatter (`layer`, `tier`) | yes |
@@ -194,8 +194,16 @@ lifecycle-source fields.
 - Vault `sensitivity:*` tags (prefix matched case-insensitively): none →
   `none`; only `sensitivity:private` (any case) → `local-private`; any other
   value (`secret`, `local-private`, …) → `unknown` (fail closed).
-- The stricter of the two wins (`none` < `local-private` < `unknown`).
-  `privacy_source_mismatch` is true when exactly one source says `none`.
+- Vault `privacy:*` tags (whole tag trimmed, prefix case-insensitive, class
+  literal, catalog-v1 §4): `public`, `none`, `null`, `shared`, `fleet` →
+  `none`; `local-private` → `local-private`; any other class, including an
+  empty one, a case variant or a space after the colon → `unknown`. `resolve`
+  and `filter_resolved` always count them. The export may withhold a document
+  because of them, but its manifest `privacy_class` does not count them.
+- The vault `privacy` and `sensitivity` fields count too. The strictest source
+  wins (`none` < `local-private` < `unknown`).
+  `privacy_source_mismatch` is true when exactly one of the lifecycle source
+  and the vault says `none`.
 
 ## Lifecycle source status
 
@@ -337,7 +345,7 @@ drops it and increments one counter:
 |---|---|---|---|
 | 1 | `join_status != ok` | `filtered_unjoined` | no |
 | 2 | `is_stub` or `tier == cold` | `filtered_archived` | no |
-| 3 | `privacy_class` not in clearance (`unknown` unless listed) | `filtered_privacy` | no |
+| 3 | the stricter of `privacy_class` and the payload's own privacy fields and tags is `unknown` or not in clearance | `filtered_privacy` | no |
 | 4 | `tenant` not in tenants | `filtered_tenant` | no |
 | 5 | `lifecycle` not `active` / `retired` / `superseded` (incl. missing) | `filtered_lifecycle_unknown` | no |
 | 6 | `valid_to` or `valid_until` set but unparsable | `filtered_expiry_unparsable` | no |

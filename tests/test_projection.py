@@ -1773,6 +1773,63 @@ def test_sensitivity_tags_fail_closed(
     assert not any(tag.lower().startswith("sensitivity:") for tag in doc["tags"])
 
 
+_PRIVACY_TAG_CLASSES = [
+    (["privacy:local-private"], "local-private"),
+    (["Privacy:local-private"], "local-private"),
+    ([" privacy:local-private"], "local-private"),
+    ([" sensitivity:private"], "local-private"),
+    (["privacy:PUBLIC"], "unknown"),
+    (["privacy:"], "unknown"),
+    (["privacy: public"], "unknown"),
+    (["privacy:private"], "unknown"),
+    (["privacy:local-private", "privacy:secret"], "unknown"),
+    (["privacy:public", "sensitivity:private"], "local-private"),
+    (["privacy:public"], "none"),
+    (["privacy:shared"], "none"),
+    (["x-privacy:local-private"], "none"),
+]
+
+
+@pytest.mark.parametrize(("tags", "expected"), _PRIVACY_TAG_CLASSES)
+def test_privacy_tags_set_the_resolved_class(
+    vault: tuple[Path, Path], tags: list[str], expected: str
+) -> None:
+    """``privacy:`` tags count in resolve, and the filter acts on the result."""
+
+    root, meta = vault
+    path = _mem_path(root, "active")
+    data = yaml.safe_load(path.read_text(encoding="utf-8").split("---\n", 2)[1])
+    patch_frontmatter(path, {"tags": [*data["tags"], *tags]})
+    payload = _resolve_ok(root, meta, ["active"])
+    doc = payload["documents"][0]
+    assert doc["privacy_class"] == expected
+    assert doc["privacy_source_mismatch"] is (expected != "none")
+    kept = filter_resolved(payload, SETTINGS)["documents"]
+    assert [item["id"] for item in kept] == ([ID["active"]] if expected == "none" else [])
+
+
+@pytest.mark.parametrize("switch", [None, "1"], ids=["qmd-off", "qmd-on"])
+@pytest.mark.parametrize("key", ["admission_tags", "tags"])
+@pytest.mark.parametrize(("tags", "expected"), _PRIVACY_TAG_CLASSES)
+def test_filter_reads_tags_when_the_class_is_too_weak(
+    monkeypatch: pytest.MonkeyPatch,
+    switch: str | None,
+    key: str,
+    tags: list[str],
+    expected: str,
+) -> None:
+    """A payload from an older resolve says ``none``; its own tags still count."""
+
+    monkeypatch.delenv("MEMFW_CATALOG_DB", raising=False)
+    if switch is None:
+        monkeypatch.delenv("MEMFW_CATALOG_ADMIT_QMD", raising=False)
+    else:
+        monkeypatch.setenv("MEMFW_CATALOG_ADMIT_QMD", switch)
+    record = _record(id="alpha", privacy_class="none", privacy_raw="public", **{key: tags})
+    counter = _decide(record)[0]
+    assert counter == (None if expected == "none" else "filtered_privacy")
+
+
 def test_export_skip_privacy_opt_in(vault: tuple[Path, Path], tmp_path: Path) -> None:
     root, meta = vault
     default = export_projection(root, tmp_path / "a", lifecycle_source=meta, now=NOW)

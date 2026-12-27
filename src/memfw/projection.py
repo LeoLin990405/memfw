@@ -58,6 +58,7 @@ from memfw.ports.privacy import (
     malformed_privacy,
     reset_unified,
     strictest,
+    tag_levels,
     unified_read_level,
 )
 from memfw.searchable import ChangeEventMarker
@@ -863,11 +864,26 @@ def _vault_legacy_class(
     tags: Iterable[str],
     doc_privacy_class: str | None,
     doc_sensitivity_class: str | None,
+    *,
+    every_tag: bool = False,
 ) -> PrivacyClass:
-    """Strictest vault-side legacy privacy class across tags, privacy and sensitivity."""
+    """Strictest vault-side legacy privacy class across tags, privacy and sensitivity.
 
-    best: PrivacyClass = tag_privacy_class(tags)
-    for level in (doc_privacy_class, doc_sensitivity_class):
+    :func:`tag_privacy_class` reads only tags that start with ``sensitivity:``.
+    ``every_tag`` sends the other tags through the catalog-v1 §4 tag rules,
+    which cover ``privacy:*`` and a ``sensitivity:`` tag with leading
+    whitespace. Resolve and its filter set it. The export does not: its
+    switch-off classes are frozen (admit-everywhere-v1 §2).
+    """
+
+    source_tags = tuple(tags)
+    best: PrivacyClass = tag_privacy_class(source_tags)
+    levels = [doc_privacy_class, doc_sensitivity_class]
+    if every_tag:
+        levels.extend(
+            tag_levels(tag for tag in source_tags if not tag.lower().startswith(SENSITIVITY_PREFIX))
+        )
+    for level in levels:
         candidate = _contract_to_legacy_class(level)
         if _PRIVACY_STRICTNESS[candidate] > _PRIVACY_STRICTNESS[best]:
             best = candidate
@@ -907,9 +923,16 @@ def _merge_legacy_privacy(
 
 
 def joined_record(
-    document: MemoryDocument, join: JoinResult, policy: ProjectionPolicy
+    document: MemoryDocument,
+    join: JoinResult,
+    policy: ProjectionPolicy,
+    *,
+    every_tag: bool = False,
 ) -> dict[str, Any]:
-    """The authoritative metadata of one joined document (no body)."""
+    """The authoritative metadata of one joined document (no body).
+
+    ``every_tag`` counts ``privacy:*`` tags too; see :func:`_vault_legacy_class`.
+    """
 
     item = join.item if join.status == "ok" else None
     doc_privacy_raw = getattr(document, "privacy", None)
@@ -920,7 +943,9 @@ def joined_record(
     privacy_class: PrivacyClass | None = None
     mismatch = False
     if item is not None:
-        vault_class = _vault_legacy_class(document.tags, doc_privacy_class, doc_sensitivity_class)
+        vault_class = _vault_legacy_class(
+            document.tags, doc_privacy_class, doc_sensitivity_class, every_tag=every_tag
+        )
         privacy_class, mismatch = classify_privacy(item.get("privacy"), tag_class=vault_class)
     meta_superseded = item.get("superseded_by") if item is not None else None
     return {
@@ -2084,7 +2109,7 @@ def resolve(
                     withheld["admission_unified_level"] = None
             documents.append(withheld)
             continue
-        record = joined_record(document, join, policy)
+        record = joined_record(document, join, policy, every_tag=True)
         if unified_on:
             # Absent key and YAML null take the vault default. The catalog
             # verdict still calls that public. Stamp the outlet level so a
@@ -2294,6 +2319,19 @@ def _legacy_filter_decision(
         record.get("admission_sensitivity"),
         record.get("privacy_raw"),
     )
+    if isinstance(privacy, str):
+        # The payload may come from a resolve that did not count every tag.
+        # Read the same tags as catalog admission; they can only tighten.
+        tags = record.get("admission_tags")
+        if not isinstance(tags, (list, tuple)):
+            tags = record.get("tags")
+        if not isinstance(tags, (list, tuple)):
+            tags = ()
+        tag_class = _vault_legacy_class(
+            (tag for tag in tags if isinstance(tag, str)), None, None, every_tag=True
+        )
+        if _PRIVACY_STRICTNESS[tag_class] > _PRIVACY_STRICTNESS[privacy]:
+            privacy = tag_class
     if (
         not isinstance(privacy, str)
         or privacy == "unknown"
