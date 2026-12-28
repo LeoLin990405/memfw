@@ -111,6 +111,18 @@ def _write_vault_yaml(repo: Repository, text: str) -> None:
     (repo.root / "vault.yaml").write_text(text, encoding="utf-8")
 
 
+def _wait_inflight_drained(gw: Gateway, timeout: float = 15.0) -> None:
+    """Wait until background recall worker threads on ``gw`` release all inflight slots."""
+    registry = gw._engine()._runtime.recall_inflight
+    deadline = time.monotonic() + timeout
+    with registry._changed:
+        while sum(registry.counts.values()) > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            registry._changed.wait(min(remaining, 0.25))
+
+
 # --- Unit tests for _collect_visible_concept_latest and TimeoutError mapping ---
 
 
@@ -259,7 +271,7 @@ def test_m9_rollback_switch_false_restores_v082_busy_and_non_bool_stays_on(
         if _is_busy(res):
             busy_off += 1
     assert busy_off >= 1
-    time.sleep(0.5)
+    _wait_inflight_drained(gw_off)
 
     # 2. Non-boolean values ("false", 0, null) keep metadata deadline ON, no config_error
     for raw_val in ('"false"', "0", "null"):
@@ -279,6 +291,7 @@ def test_m9_rollback_switch_false_restores_v082_busy_and_non_bool_stays_on(
             assert res["ok"] is True
             if _is_busy(res):
                 busy += 1
+        _wait_inflight_drained(gw)
         assert busy == 0, f"expected 0 busy for {raw_val}, got {busy}"
 
 
@@ -313,7 +326,7 @@ def test_m9_switch_takes_effect_without_restart(tmp_path: Path) -> None:
         if _is_busy(res):
             busy_after += 1
     assert busy_after >= 1
-    time.sleep(0.5)
+    _wait_inflight_drained(gw)
 
 
 def test_memory_metadata_deadline_yaml_1_1_booleans_and_non_bools(
